@@ -18,17 +18,19 @@ export function groups<T>(items: T[], size: number): T[][] {
  * A single dense chapter remains intact and is never silently truncated. */
 function outputGroups(state: ScriptSourceAnalysis, kind: 'timeline' | 'threads' | 'uncertainties' | 'characters', scopedThreads: boolean, taskPlanVersion = 1): number[][] {
   const result: number[][] = []
-  let current: number[] = [], size = 0, sourceSize = 0
+  let current: number[] = [], size = 0, sourceSize = 0, indexSize = 0
   for (const [id, section] of state.sections.entries()) {
     const events = section.events.reduce((total, event) => total + Math.max(180, event.summary.length * 2 + 80), 0)
     const threads = (section.open_threads || []).reduce((total, thread) => total + Math.max(240, thread.length * 2 + 100), 0)
     const estimate = kind === 'characters' ? 120 + section.characters.length * 260 : kind === 'timeline' ? 120 + events : kind === 'threads' ? 180 + threads + events / 2
       : 160 + section.summary.length / 2 + events / 4
+    const indexEstimate = kind === 'characters' ? section.characters.length * 260 : 0
     const exceedsEvidenceWindow = (scopedThreads && kind !== 'timeline' || taskPlanVersion >= 2) && sourceSize + section.length > 24_000
-    if (current.length && (size + estimate > 12_000 || current.length >= 32 || exceedsEvidenceWindow)) {
-      result.push(current); current = []; size = 0; sourceSize = 0
+    const exceedsCharacterIndexBudget = kind === 'characters' && indexSize + indexEstimate > 15_000
+    if (current.length && (size + estimate > 12_000 || current.length >= 32 || exceedsEvidenceWindow || exceedsCharacterIndexBudget)) {
+      result.push(current); current = []; size = 0; sourceSize = 0; indexSize = 0
     }
-    current.push(id); size += estimate; sourceSize += section.length
+    current.push(id); size += estimate; sourceSize += section.length; indexSize += indexEstimate
   }
   if (current.length) result.push(current)
   return result

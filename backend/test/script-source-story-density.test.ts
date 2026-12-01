@@ -26,6 +26,37 @@ function denseManuscript() {
     status: 'running', phase: 'synthesis', total_chunks: 2, completed_chunks: 2, sections, error: null, updated_at: 'now' }
   return { state, source: { filename: 'dense-short.txt', content } }
 }
+
+function characterPlanningState(sectionCount: number, charactersPerSection: number, sectionLength = 1_000): ScriptSourceAnalysis {
+  return {
+    id: 'character-planning', source_version: 'v1', model_id: 'model', status: 'running', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, error: null, updated_at: 'now',
+    sections: Array.from({ length: sectionCount }, (_, id) => ({
+      offset: id * sectionLength, length: sectionLength, title: `场${id + 1}`, episode_number: id + 1,
+      summary: `场${id + 1}的摘要`,
+      characters: Array.from({ length: charactersPerSection }, (_, character) => ({
+        name: `人物${id}-${character}`, description: '原文人物', evidence: { offset: id * sectionLength, quote: `人物${id}-${character}` },
+      })),
+      events: [], open_threads: [],
+    })),
+  }
+}
+
+test('character index budgeting splits nineteen sections into bounded batches', () => {
+  const state = characterPlanningState(19, 5)
+  const batches = sourceStoryTasks(state, false, false, false, 3).filter(task => task.kind === 'characters')
+  assert.ok(batches.length >= 3)
+  assert.deepEqual(batches.flatMap(task => task.section_ids!), Array.from({ length: 19 }, (_, id) => id))
+  assert.ok(batches.every(task => task.section_ids!.length <= 8))
+})
+
+test('character index budgeting keeps an oversized section in its own batch', () => {
+  const state = characterPlanningState(3, 1)
+  state.sections[0]!.length = 30_000
+  const batches = sourceStoryTasks(state, false, false, false, 3).filter(task => task.kind === 'characters')
+  assert.deepEqual(batches.map(task => task.section_ids), [[0], [1, 2]])
+})
+
 const signal = () => new AbortController().signal
 const marker = '【全剧整合资料】\n'
 type PartInput = { source: { content?: string }; materials: unknown[]; evidence_input?: { selected_section_ids: number[] };
