@@ -23,7 +23,7 @@ function answer(protocol: TextApiProtocol) { return protocol === 'responses'
   ? { status: 'completed', output_text: '完整答案', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '完整答案' }] }] }
   : { choices: [{ message: { content: '完整答案' }, finish_reason: 'stop' }] } }
 
-test('source directory requests send an explicit default output limit through Responses', async t => {
+test('source normalization and directory requests send an explicit default output limit through Responses', async t => {
   const limits: unknown[] = []
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
@@ -31,19 +31,20 @@ test('source directory requests send an explicit default output limit through Re
     assert.equal(body.max_tokens, undefined)
     return Response.json(answer('responses'))
   })
-  const model = { id: 'source-directory-test', remote_id: 'gemini-fixture', modality: 'text' as const,
+  const model = { id: 'source-analysis-test', remote_id: 'gemini-fixture', modality: 'text' as const,
     protocol: 'responses' as const, settings: standardTextSettings('responses') }
   const run = (name: string, settings = model.settings) => streamText({ ...model, settings }, provider, {
-    prompt: '原稿目录', structured_output: { name, schema: { type: 'object', properties: {} } },
+    prompt: '原稿分析', structured_output: { name, schema: { type: 'object', properties: {} } },
   })
 
+  await run('script_source_normalize')
   await run('script_source_map')
   await run('script_source_map_page')
   await run('script_source_story_overview')
-  await run('script_source_map', { text_api: { mode: 'standard', output_mode: 'fixed', max_output_tokens: 8192 } })
-  await run('script_source_map', { text_api: { mode: 'standard', output_mode: 'upstream' } })
-  await run('script_source_map', { ...model.settings, text_capabilities: { version: 1, override: { output_tokens: 12_000 } } })
-  assert.deepEqual(limits, [16_384, 16_384, undefined, 8192, undefined, 12_000])
+  await run('script_source_normalize', { text_api: { mode: 'standard', output_mode: 'fixed', max_output_tokens: 8192 } })
+  await run('script_source_normalize', { text_api: { mode: 'standard', output_mode: 'upstream' } })
+  await run('script_source_normalize', { ...model.settings, text_capabilities: { version: 1, override: { output_tokens: 12_000 } } })
+  assert.deepEqual(limits, [16_384, 16_384, 16_384, undefined, 8192, undefined, 12_000])
 })
 
 test('safe legacy forms migrate without losing limits, thinking, pricing or extensions and survive protocol round trips', () => {
