@@ -1,5 +1,20 @@
+import { isSourceAnalysisContract } from './source-analysis-contracts.js'
+
 type RecordValue = Record<string, unknown>
 const record = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value)
+
+const arrayFields = new Set(['items', 'sections', 'characters', 'timeline', 'threads', 'uncertainties', 'events', 'verdicts', 'roles'])
+function recoverSerializedArrays(value: RecordValue): RecordValue {
+  const result = { ...value }
+  for (const field of arrayFields) {
+    if (typeof result[field] !== 'string') continue
+    try {
+      const parsed = JSON.parse(result[field] as string)
+      if (Array.isArray(parsed)) result[field] = parsed
+    } catch { /* Keep malformed text for the strict schema to report. */ }
+  }
+  return result
+}
 
 /** Rename only a known scalar alias. Conflicting or unknown data remains for
  * the original contract/business validation; no fact is silently discarded. */
@@ -36,6 +51,8 @@ function normalizeEventEvidence(value: unknown): unknown {
  * existing trim/default behavior cannot appear to change unrelated fields
  * after a valid patch. This code-owned path allowlist never relaxes schemas. */
 export function normalizeSourceOutput(name: string, value: unknown): unknown {
+  if (!record(value)) return value
+  if (isSourceAnalysisContract(name)) value = recoverSerializedArrays(value)
   if (!record(value)) return value
   if (name === 'script_source_map_boundary_repair') {
     // A missing operation list means no operation of that kind. This is not a

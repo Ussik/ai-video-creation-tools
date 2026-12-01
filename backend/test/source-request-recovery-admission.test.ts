@@ -8,8 +8,8 @@ const dataDir = await mkdtemp(join(tmpdir(), 'studio-explicit-source-admission-'
 process.env.VIDEO_STUDIO_DATA_DIR = dataDir
 const { db, initDb } = await import('../src/infrastructure/database/db.js')
 const { initSourceModelRecovery, sourceModelRecovery } = await import('../src/modules/script/source-model-recovery.js')
-const { initSourceRequestRecovery } = await import('../src/modules/script/source-request-recovery.js')
-const { sourceRequestRecoveryDetails, admitSourceRequestRecovery, reconcileSourceRequestRecovery, sourceRequestRecoveryBinding, assertSourceRequestRecoveryBinding } = await import('../src/modules/script/source-request-recovery-admission.js')
+const { initSourceRequestRecovery, supersedePreparedSourceEpochs } = await import('../src/modules/script/source-request-recovery.js')
+const { sourceRequestRecoveryDetails, admitSourceRequestRecovery, preparedSourceInitialRetry, reconcileSourceRequestRecovery, sourceRequestRecoveryBinding, assertSourceRequestRecoveryBinding } = await import('../src/modules/script/source-request-recovery-admission.js')
 const { initSourceModelAdmission, recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { sourceFeedbackContext, validateSourceFeedbackChecks, saveSourceFeedbackReviewProof, hasSourceFeedbackReviewProof } = await import('../src/modules/script/script-source-feedback-review.js')
@@ -66,6 +66,49 @@ test('explicit continuation persists one successor, preserves old bytes and all 
   assert.throws(() => admitSourceRequestRecovery(f.id, another, f.load), /已变化/)
   assert.equal(f.count('source_request_recovery_actions'), 1)
 })
+test('an unused retry permit releases only its exact initial checkpoint', () => {
+  const f = fixture(), state = f.load().state
+  delete state.story
+  const input_hash = 'a'.repeat(64)
+  const checkpoint = (intent_id: string) => ({ input_hash, initial_started: { input_hash, intent_id } })
+  state.story_work = { input_hash, tasks: ['authorized', 'other'].map(intent_id => ({
+    key: 'fact_verify:' + intent_id,
+    output_candidate: { context_hash: input_hash, checkpoint: checkpoint(intent_id) },
+  })) }
+  db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), f.id)
+  recordSourceModelAdmission(f.id, state.id, 'scope-' + f.id, 'key',
+    { intent_id: 'authorized', input_hash, initial_input_hash: input_hash, phase: 'initial' }, 'dispatched')
+  assert.equal(preparedSourceInitialRetry(f.id, state), undefined)
+  const { analysis, action_id } = admitSourceRequestRecovery(f.id, f.input(), f.load)
+  const pending = preparedSourceInitialRetry(f.id, analysis)
+  assert.equal(pending, analysis.story_work!.tasks[0]!.output_candidate!.checkpoint)
+  assert.ok(analysis.story_work!.tasks[1]!.output_candidate!.checkpoint.initial_started)
+  db.prepare("UPDATE source_request_recovery_epochs SET state='dispatched', consumed_at='now', local_request_id='sent' WHERE action_id=?").run(action_id)
+  assert.equal(preparedSourceInitialRetry(f.id, analysis), undefined)
+})
+
+test('a checkpoint successor retires only unsent permits from older runs', () => {
+  const f = fixture(), stamp = '2026-11-14T00:00:00.000Z', oldRun = 'old-run-' + f.id
+  db.prepare('INSERT INTO source_model_runs (id,project_id) VALUES (?,?)').run(oldRun, f.id)
+  const actionId = 'action-' + f.id
+  db.prepare(`INSERT INTO source_request_recovery_actions
+    (id,project_id,client_action_id,request_digest,original_digest,original_snapshot,analysis_binding,target_run_id,decision,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(actionId, f.id, 'client-' + f.id, 'digest', 'original', '{}', 'binding', oldRun, 'abandon_and_resume', stamp)
+  const epochId = 'epoch-' + f.id
+  db.prepare(`INSERT INTO source_request_recovery_epochs
+    (id,action_id,project_id,scope,request_key,run_id,state,delivery,result,response_key,updated_at)
+    VALUES (?,?,?,?,?,?,'prepared','not_sent',NULL,NULL,?)`).run(epochId, actionId, f.id, 'old-scope', 'old-key', oldRun, stamp)
+  const dispatchedEpochId = 'dispatched-epoch-' + f.id
+  db.prepare(`INSERT INTO source_request_recovery_epochs
+    (id,action_id,project_id,scope,request_key,run_id,state,delivery,result,response_key,updated_at,consumed_at,local_request_id)
+    VALUES (?,?,?,?,?,?,'dispatched','unknown',NULL,NULL,?,?,?)`).run(dispatchedEpochId, actionId, f.id, 'sent-scope', 'sent-key', oldRun, stamp, stamp, 'local-request')
+
+  assert.equal(supersedePreparedSourceEpochs(f.id, [oldRun], f.context.state.id), 1)
+  assert.equal((db.prepare('SELECT state FROM source_request_recovery_epochs WHERE id=?').get(epochId) as { state: string }).state, 'superseded')
+  assert.equal((db.prepare('SELECT state FROM source_request_recovery_epochs WHERE id=?').get(dispatchedEpochId) as { state: string }).state, 'dispatched')
+  assert.equal((db.prepare('SELECT state FROM source_model_requests WHERE project_id=?').get(f.id) as { state: string }).state, 'dispatched')
+})
+
 test('source/config/analysis/feedback/budget/unknown drift rejects stale CAS without decisions', () => {
   for (const drift of ['source', 'config', 'feedback', 'budget', 'unknown', 'active']) {
     const f = fixture(), input = f.input()

@@ -260,6 +260,7 @@ export interface Provider {
 }
 export interface Model {
   task_reasoning_options?: ReturnType<typeof import('../models/task-reasoning.js').taskReasoningOptions>
+  structured_output_check?: import('../models/text-capabilities.js').StructuredOutputCheck
   id: string
   provider_id: string
   name: string
@@ -412,7 +413,7 @@ export interface VisualProjectData {
   scene_visual_bindings: SceneVisualBinding[]
   shot_visual_bindings: ShotVisualBinding[]
 }
-export interface ScriptCanvasCheck { signature: string; scene_ids: string[]; needs_analysis: string[]; unit_status?: Array<{ unit_key: string; name: string; status: 'complete' | 'missing' | 'blocked' | 'processing'; failure_code: string | null; checkpoint_source: 'original_raw' | 'correction' | 'validated_unit' | 'none'; is_new_model_call: boolean; attempt: number }> }
+export interface ScriptCanvasCheck { signature: string; scene_ids: string[]; needs_analysis: string[]; unit_status?: Array<{ unit_key: string; name: string; status: 'complete' | 'missing' | 'blocked' | 'processing'; failure_code: string | null; failure_kind?: 'transport' | 'unknown_result' | 'invalid_json' | 'invalid_schema' | 'business' | 'quality' | 'version_conflict' | 'cancelled' | 'configuration' | 'unknown'; checkpoint_source: 'original_raw' | 'correction' | 'validated_unit' | 'none'; is_new_model_call: boolean; attempt: number }> }
 /** Prospective action; historical is_new_model_call does not predict retry cost. */
 export interface CanvasUnitRecovery {
   action: 'continue' | 'retry' | 'inspect' | 'none'
@@ -573,9 +574,18 @@ export interface CutReviewReport {
 
 /** Provider diagnostics contain no prompt, API key or private reasoning. */
 export type ModelRequestTask = {
-  id: string; model_id: string|null; label: string; owner: 'request'|'job'|'director';
+  id: string; project_id?: string|null; model_id: string|null; provider_id?: string|null; route?: string; operation_stage?: string|null;
+  label: string; owner: 'request'|'job'|'director';
   state: 'running'|'succeeded'|'failed'|'cancelled'|'interrupted'; can_cancel: boolean;
   created_at: string; updated_at: string; usage: import('../script/script-request-usage.js').ScriptRequestUsage;
+  trace_context?: Record<string, unknown>;
+  job_result?: { job_id: string; status: JobStatus; result_asset_id: string | null; asset_kind: Asset['kind'] | null; asset_deleted_at: string | null };
   progress?: Array<{ phase_id: string; label: string; completed_units: number; total_units: number|null }>;
+  results?: Array<{
+    phase: 'structure' | 'quality';
+    status: 'valid' | 'invalid_json' | 'invalid_contract' | 'invalid_business' | 'passed' | 'needs_work' | 'inconclusive';
+    stage?: string; failure_code?: string; field_path?: string; field_paths?: string[];
+    scene_id?: string; shot_id?: string; unit_key?: string;
+  }>;
   attempts: Array<{ id: string; state: string; metrics: Record<string,unknown> }>;
 }

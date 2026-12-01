@@ -201,7 +201,7 @@ export async function synthesizeSpeech(rawInput: SpeechSynthesisInput, fetchImpl
     if (audioBytes === 0) throw new SpeechProviderError('语音服务已结束，但没有返回音频。', 'field_contract', 'completed')
     // A validated terminal frame confirms synthesis even when the vendor leaves
     // its stream open. Record completion before finally cancels the unused tail.
-    completeObservedProviderResponse(response)
+    completeObservedProviderResponse(response, JSON.stringify({ audio_bytes: audioBytes, subtitles, usage_characters: usageCharacters }))
     // The API documents word offsets, not an audio-duration field. Actual duration is probed after storage.
     return { audio: Buffer.concat(audioChunks, audioBytes), duration_ms: null,
       subtitles, usage_characters: usageCharacters, request_id: requestId }

@@ -5,10 +5,13 @@ type Result = Record<string, unknown>
 type Item = { section_ids: number[] }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
-/** Referenced sections determine ownership and transfer.
- * - If ANY cited section belongs to this batch, keep it (supports cross-batch threads from expanded reads)
- * - Otherwise, if EVERY cited section belongs to exactly one sibling, transfer to that sibling
- * - Otherwise, it's ambiguous and requires local repair */
+/** The primary section determines ownership. Other cited sections are evidence
+ * for the same fact and may cross batch boundaries.
+ *
+ * Older checkpoints have no primary section and use their first citation as a
+ * compatibility owner. New output is required to provide the explicit owner
+ * before it reaches this boundary.
+ */
 export function splitSourceStoryScope(task: SourceStoryTask, input: unknown, tasks: SourceStoryTask[], sectionCount: number) {
   if (task.kind === 'timeline' && task.scope_version !== 2 || !['timeline', 'threads', 'uncertainties'].includes(task.kind)) return { owned: input, transfers: [] }
   const field = task.kind, root = input as Result, items = root[field] as Item[]
@@ -19,15 +22,19 @@ export function splitSourceStoryScope(task: SourceStoryTask, input: unknown, tas
       item.section_ids.some(id => !Number.isSafeInteger(id) || id < 0 || id >= sectionCount)) { invalid.push(index); return }
     const primary = (item as Item & { primary_section_id?: number }).primary_section_id
     if (field === 'timeline' && (primary === undefined || !item.section_ids.includes(primary))) { invalid.push(index); return }
+    if (field === 'threads' && primary !== undefined && !item.section_ids.includes(primary)) { invalid.push(index); return }
 
-    // NEW: Keep item if ANY section belongs to this batch (supports cross-batch threads)
-    if (field === 'timeline' ? own.has(primary!) : item.section_ids.some(id => own.has(id))) {
+    // Threads use an explicit primary owner. Older checkpoints fall back to
+    // the first cited section until they are regenerated.
+    const owner = field === 'timeline' ? primary! : (item as Item & { primary_section_id?: number }).primary_section_id ?? item.section_ids[0]
+    if (own.has(owner!)) {
       kept.push(structuredClone(item))
       return
     }
 
-    // Try to transfer to a sibling that owns ALL sections
-    const owners = tasks.filter(sibling => sibling.kind === task.kind && sibling.key !== task.key && item.section_ids.every(id => sibling.section_ids?.includes(id)))
+    // Try to transfer to the one sibling that owns the primary section.
+    const owners = tasks.filter(sibling => sibling.kind === task.kind && sibling.key !== task.key &&
+      sibling.section_ids?.includes(owner!))
     if (owners.length !== 1) { invalid.push(index); return }
     transfers.push({ id: hash([task.key, owners[0]!.key, field, item]), from: task.key, to: owners[0]!.key, field, item: structuredClone(item) })
   })

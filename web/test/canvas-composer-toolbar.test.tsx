@@ -194,7 +194,9 @@ test('expanded editor collapses below its node and returns input focus without c
   try {
     const viewport = view.instance.getViewport()
     await act(() => view.container.querySelector<HTMLButtonElement>('[aria-label="放大创作区"]')!.click()); await settle()
-    assert.ok(view.container.querySelector('[role="dialog"][aria-label="创作区"]'))
+    const dialog = view.container.querySelector<HTMLElement>('[role="dialog"][aria-label="创作区"]')!
+    assert.ok(dialog)
+    assert.equal(dialog.parentElement?.style.insetInline, '0px', 'the fixed modal aligns to the viewport even inside an offset canvas')
     assert.equal(view.container.querySelector('.pc-node-toolbar'), null)
     await act(() => view.container.querySelector<HTMLButtonElement>('[aria-label="缩小创作区"]')!.click()); await settle()
     checkAttachment(view.container, view.instance)

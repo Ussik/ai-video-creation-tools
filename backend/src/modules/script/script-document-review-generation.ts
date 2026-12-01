@@ -9,6 +9,7 @@ import type { ToolDocument } from './script-document-tools.js'
 import { documentReviewInput, documentReviewSchema, projectReferences } from './script-document-review.js'
 import { generationCheckpointStore } from './script-generation-checkpoints.js'
 import { createGenerationSteps } from './script-generation-steps.js'
+import { documentParagraphs, resolveDocumentEvidence } from './script-revision.js'
 import { generatePagedReviewItems } from './script-review-pagination.js'
 
 type ReviewTools = {
@@ -97,15 +98,16 @@ export function createDocumentReviewRecovery(options: {
         const validateFinding = (finding: z.infer<typeof schema>) => {
           assertCurrent()
           const document = selected.find(item => item.id === finding.document_id && item.version === finding.document_version)
-          if (!document || !document.content.includes(finding.quote)) throw new Error('审读证据必须逐字来自本轮选定文档的当前原文')
+          if (!document || !finding.paragraph_id && !resolveDocumentEvidence(document.content, document.version, finding)) throw new Error('审读证据必须逐字来自本轮选定文档的当前原文')
           if (finding.related.some(related => !references.some(item => item.kind === related.kind && item.id === related.id))) throw new Error('审读关联对象不存在或不属于当前项目')
         }
         const prompt = options.prompt + '\n【输出超限后的文档审读】\n' +
           '之前截断的工具参数未执行。本轮只审读，不修订、保存正文或提出操作函数。完整阅读所给目标文档和上下文，按照下方质量规则逐项返回有原文证据的实质问题。' +
-          '问题条目不包含报告summary或documents外壳；仅使用指定目标的真实document_id和document_version，quote逐字摘录，关联对象使用真实目录。' +
+          '问题条目不包含报告summary或documents外壳；仅使用指定目标的真实document_id和document_version，证据使用目标文档的paragraph_id，程序从该版本取回原文，关联对象使用真实目录。' +
           '按事实、因果、人物、结构、对白和已明确的创作者要求核查；不为凑数编造问题，不将未授权的创作偏好升级为错误。\n' +
           scriptReviewGuidance + '\n已加载的审读规则及参考资料：\n' + loadedRules + '\n' +
-          JSON.stringify({ documents: selected, complete_context: recoveryContext, review_context: reviewContext, references })
+          JSON.stringify({ documents: selected.map(doc => ({ ...doc, paragraphs: documentParagraphs(doc.content, doc.version)
+            .filter(item => item.text.length <= 4000).map(({ id, start, end }) => ({ id, start, end })) })), complete_context: recoveryContext, review_context: reviewContext, references })
         const findings = await generatePagedReviewItems({ id: 'document-review:pages', name: 'script_document_review', itemSchema: schema,
           prompt, maxItems: 80, signal: options.signal, steps, parentId: parent.id, validateItem: validateFinding,
           generate: async (text, contract) => {

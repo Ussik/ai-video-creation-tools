@@ -17,6 +17,8 @@ import { installedSkills, skillTaskPolicies, skillIdsInput } from '../skills/ski
 import { resolveCreationSkillContext, type CreationSkillSelector } from '../skills/model-skill-selection.js'
 import { inheritSceneVisualBindings, sceneVisualDesignIds, visualProjectData } from '../visuals/visual-profiles.js'
 import { checkScriptCanvasPreparation } from '../canvas/script-canvas-preparation.js'
+import { assertImportedSceneSources } from '../script/script-source-production.js'
+import { effectiveManuscriptContext } from '../script/script-source-versions.js'
 import { storyboardReferenceBudget, storyboardReferenceBudgetInstructions } from './storyboard-reference-budget.js'
 import { savedDesignStoryboardSources, savedStoryboardSources, saveDesignStoryboardSource, saveStoryboardSource, storyboardSourceFingerprint } from './storyboard-freshness.js'
 import { invalidateStoryboardShot } from './storyboard-invalidation.js'
@@ -176,9 +178,11 @@ function snapshot(projectId: string, sceneIds: string[], context: Context, desig
   const motionPolicy = skillTaskPolicies(projectId).find(policy => policy.task === 'video_prompt')!
   const referenceBudget = storyboardReferenceBudget()
   const creativeContext = storyboardCreativeContext(projectId, { kind: 'scenes', scenes })
+  const manuscript = effectiveManuscriptContext(projectId)
   // Reference preparation touches project.updated_at without changing any
   // planning input. Only creative project fields belong to this version.
   const signature = hash({ project: { name: project.name, brief: project.brief, ratio: project.ratio }, scenes, shots,
+    ...(manuscript ? { manuscript_version: manuscript.version } : {}),
     ...storyboardCreativeContextVersion(creativeContext),
     documents: documents.map(({ id, version }) => ({ id, version })), style: style.version, referenceBudget,
     skills: skills.map(({ id, revision, updated_at }) => ({ id, revision, updated_at })), policy,
@@ -214,7 +218,7 @@ function snapshot(projectId: string, sceneIds: string[], context: Context, desig
     return true
   }).map(scene => scene.id))
   return { project, scenes, shots, documents, style, skills, policy, signature, plannedScenes, sourceFingerprints, staleScenes, replanReasons, referenceBudget, creativeContext,
-    previousScenes, sceneDesigns, redesignScenes }
+    previousScenes, sceneDesigns, redesignScenes, manuscript }
 }
 function requireAvailableCanvas(state: ReturnType<typeof snapshot>, mode: DesignMode) {
   if (mode === 'update' && state.redesignScenes.size) fail('此方案的专属画布已删除，请选择「重新设计新方案」重新规划，确认后自动创建新画布', 409)
@@ -387,6 +391,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     const input = planning.parse(raw), identity = planningIdentity(id, input)
     if (input.scene_ids.length > 10) fail('一次最多规划 10 个场次，请缩小范围')
     const state = snapshot(id, input.scene_ids, context)
+    assertImportedSceneSources(id, state.scenes)
     const target = storyboardTargetModel(input.target_video_model_id)
     if (state.signature !== input.signature) fail('资料、镜头或技能配置已更新，请刷新规划资料', 409)
     requireAvailableCanvas(state, input.mode)
@@ -470,6 +475,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     }
     const checkCurrent = () => {
       controller.signal.throwIfAborted()
+      assertImportedSceneSources(id, state.scenes)
       if (snapshot(id, input.scene_ids, context).signature !== state.signature) fail('规划期间资料、镜头或技能配置已更新，请重新规划', 409)
       if (target && storyboardTargetModel(target.id)?.signature !== target.signature) fail('规划期间目标视频模型已更新，请重新规划', 409)
       if (planningIdentity(id, input) !== identity) fail('规划期间模型或提供商配置已更新，请重新规划', 409)
@@ -482,7 +488,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     })).length(state.scenes.length) })
     const generate = (prompt: string, contract?: OutputContract) => {
       controller.signal.throwIfAborted()
-      return context.generateText(id, input.model_id, prompt, contract, controller.signal)
+      return context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, controller.signal)
     }
     const compilePlan = (inputPlan: z.infer<typeof schema>) => {
       validatePlan(inputPlan, state, input.target_duration, input.mode, input.instructions, input.duration_mode)
@@ -521,7 +527,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         batchSize: 1, structuralRepair: true,
         namespace, prompt, outlinePrompt, outlineSchema, correctionInstructions: sceneScopeInstruction,
         expansionSchema: fullShotSchema.pick({ image_prompt: true, video_prompt: true, directing: true }),
-        generate, control,
+        generate, generateExpansion: (_scene, prompt, contract) =>
+          context.generateText(id, input.model_id, prompt, contract, controller.signal), control,
         validateOutline: value => { checkCurrent(); validateSchedule(structuredClone(value)) },
         recoverOutline: async (value, issue, key) => {
           const code = String((issue as { code?: string }).code || '')
@@ -546,7 +553,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           validate: value => { checkCurrent(); validateSchedule(structuredClone(value)) }, generate, control,
           context: { ...compactContext, source_scenes: state.scenes.map(compactSceneSource), source_documents: sources.map(compactStoryboardSource), storyboard_rules: prepared.rules.text,
             reference_budget: target?.budget ? storyboardReferenceBudgetInstructions(target.budget) : storyboardReferenceBudgetInstructions(state.referenceBudget),
-            ...(target ? { target_model: storyboardTargetInstructions(target) } : {}) }, sourceTexts })
+            ...(target ? { target_model: storyboardTargetInstructions(target) } : {}) },
+          reviewRules: boundedContextText(prepared.rules.text, 4000), sourceTexts })
         },
         expansionPrompt: (scene, offset, count, outline) => {
           const sequence = outline.scenes.flatMap(item => item.shots.map((shot, shot_index) => ({ scene_id: item.scene_id, shot_index, shot })))
@@ -560,7 +568,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
             '\n大纲已经独立复核。以下只提供当前镜头、上一镜终点和下一镜起点；邻镜只读，不重写原文、不重分台词、不改变镜头边界。\n' +
             JSON.stringify({ project: compactContext.project, style: boundedContextText(compactContext.style, 2400),
               creator_instructions: boundedContextText(compactContext.creator_instructions, 1800), source_policy: compactContext.source_policy,
-              storyboard_rules: boundedContextText(prepared.rules.text, 6000), motion_rules: boundedContextText(prepared.motionRules.text, 6000),
+              storyboard_rules: boundedContextText(prepared.rules.text, 3000), motion_rules: boundedContextText(prepared.motionRules.text, 3000),
               target_model: target ? storyboardTargetInstructions(target) : undefined, scene_id: scene.scene_id,
               scene_direction: scene.scene_direction, scene_duration: scene.scene_duration,
               current_shot: current, previous_end_state: previous ? boundedContextText(previous.end_state, 900) : undefined,
@@ -584,7 +592,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         scene_count: candidate.planned.scenes.length, shot_count: candidate.planned.scenes.reduce((sum, scene) => sum + scene.shots.length, 0) })
       const reviewDocuments = sources.map(document => ({ ...compactStoryboardSource(document), content: boundedContextText(document.content, 2400) }))
       const report = await withDirectorReviewDeadline(controller.signal, signal => generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
-        (prompt, contract) => context.generateText(id, input.model_id, prompt, contract, signal),
+        (prompt, contract) => context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, signal),
         storyboardDirectingReviewPrompt({ project: { name: state.project.name, brief: state.project.brief, ratio: state.project.ratio },
           creative_context: state.creativeContext, creative_authority: storyboardCreativeAuthority,
           creator_instructions: input.instructions, timing_policy: timingInstruction, source_scenes: state.scenes.map(compactSceneSource),
@@ -751,7 +759,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     try {
       const report = await withModelOperationStage('director_review', () => withDirectorReviewDeadline(controller.signal, signal =>
         generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
-        (prompt, contract) => withReasoning(() => context.generateText(id, input.model_id, prompt, contract, signal)),
+        (prompt, contract) => withReasoning(() => context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, signal)),
         storyboardDirectingReviewPrompt({ creator_instructions: input.instructions,
           timing_policy: input.duration_mode === 'reestimate' ? '当前草稿已按剧情重新估时，以当前场次和逐镜时长判断可执行性；源场次duration是历史估计，不能用它覆盖当前时长。仍须尊重创作者明确要求，不删改台词或遗漏必要动作。' : '复核创作者当前草稿的时长与完整内容是否相容，不重写当前时长。',
           creative_context: state.creativeContext, creative_authority: storyboardCreativeAuthority,
@@ -815,7 +823,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         shots: scene.shots.map(({ continuity_plan, ...shot }) => ({ ...shot, directing: continuity_plan?.shot })),
       })) })
       const normalizedReport = normalizeStoryboardDirectingReview(report, raw.scenes as never, sourceTexts, true)
-      const generate = (prompt: string, contract?: OutputContract) => withReasoning(() => context.generateText(id, input.model_id, prompt, contract, controller.signal))
+      const generate = (prompt: string, contract?: OutputContract) => withReasoning(() =>
+        context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, controller.signal))
       const repairPrompt = storyboardCreativeContextPrompt(state.creativeContext) + '\n本次创作者要求：' + input.instructions + '\n' + JSON.stringify({
         project: { name: state.project.name, brief: state.project.brief, ratio: state.project.ratio },
         source_scenes: state.scenes.filter(scene => report.issues.some(issue => issue.scene_id === scene.id)).map(compactSceneSource), source_documents: sources.map(compactStoryboardSource),
@@ -852,7 +861,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       validatePlan({ scenes }, state, input.duration_mode === 'reestimate' ? undefined : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
       const checked = await withModelOperationStage('recheck', () => withDirectorReviewDeadline(controller.signal, signal =>
         generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
-        (prompt, contract) => withReasoning(() => context.generateText(id, input.model_id, prompt, contract, signal)),
+        (prompt, contract) => withReasoning(() => context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, signal)),
         storyboardDirectingReviewPrompt({ creator_instructions: input.instructions, source_scenes: state.scenes.map(compactSceneSource),
           source_documents: sources.map(compactStoryboardSource), source_policy: storyboardSourcePolicy, creative_authority: storyboardCreativeAuthority,
           timing_policy: input.duration_mode === 'reestimate' ? '当前候选按剧情重新估时，按修复后的场次与逐镜时长核对，不以修复前总时长或历史时长覆盖当前结果。' : '保留当前草稿时长。',
@@ -897,6 +906,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           mode: input.mode, instructions: input.instructions, replayed: true }
       }
       const state = snapshot(id, sceneIds, context)
+      assertImportedSceneSources(id, state.scenes)
       const target = storyboardTargetModel(input.target_video_model_id)
       if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料、方案模式、时长方式、目标视频模型或规划要求已更新，请重新规划后保存', 409)
       requireAvailableCanvas(state, input.mode)

@@ -10,13 +10,30 @@ process.env.VIDEO_STUDIO_DATA_DIR=directory
 const { db,initDb,run,one,now }=await import('../src/infrastructure/database/db.js');initDb()
 const { registerAiOperations }=await import('../src/modules/generation/ai-operations.js')
 const { registerBusinessTaskHistory,projectBusinessTasks,businessTaskDetails }=await import('../src/modules/jobs/business-task-history.js')
-const { initModelRequestObservation }=await import('../src/modules/generation/model-request-observation.js');initModelRequestObservation()
+const { createModelRequestObservation, initModelRequestObservation, observeModelTask }=await import('../src/modules/generation/model-request-observation.js');initModelRequestObservation()
+const { currentModelRequestContext }=await import('../src/modules/generation/model-task-policy.js')
 const app=Fastify();registerAiOperations(app);registerBusinessTaskHistory(app)
 app.post('/api/projects/:id/canvas/video-audio-plan',async (_request,reply)=>{reply.header('x-model-task-id','exact-model-task');return{status:'complete'}})
 app.post('/api/projects/:id/script/replies/classify',async()=>({intent:'continue'}))
 app.post('/api/projects/:id/skills/refine-prompt',async()=>({prompt:'结果'}))
 app.post('/api/projects/:id/new-unknown-route',async()=>({result:'unknown'}))
 app.post('/api/projects/:id/script/canvas/prepare',async()=>({preparation:{run_id:'exact-run',state:'partial'}}))
+app.post('/api/projects/:id/script/source/analysis', async (request, reply) => {
+ const projectId = (request.params as { id: string }).id
+ const parent = createModelRequestObservation({ projectId, owner: 'request', label: '原稿分析' })
+ reply.header('x-model-task-id', parent.id)
+ await parent.run(() => observeModelTask({ projectId, taskId: 'source:' + projectId, owner: 'request', label: '原稿整合' }, async () => {
+  const context = currentModelRequestContext()!
+  context.onDispatch?.({ request_id: 'source-request' })
+  context.onMetrics?.({ request_id: 'source-request', delivery: 'completed' })
+ }))
+ parent.finish('succeeded')
+ return { status: 'complete' }
+})
+app.post('/api/projects/:id/script/canvas/commit', async (request, reply) => {
+ const { fail } = request.body as { fail?: boolean }
+ return fail ? reply.code(409).send({ detail: '资料已变化' }) : { visual_profiles: [] }
+})
 after(async()=>{await app.close();db.close();await rm(directory,{recursive:true,force:true})})
 function project(){const id=randomUUID();run('INSERT INTO projects(id,name,created_at,updated_at) VALUES(?,?,?,?)',id,'夜巡人',now(),now());return id}
 function shot(p:string){const id=randomUUID();run('INSERT INTO shots(id,project_id,position,title,created_at) VALUES(?,?,0,?,?)',id,p,'雨夜站台',now());return id}
@@ -46,6 +63,17 @@ test('unknown routes and parentless historical technical data never create gener
  assert.deepEqual(one('SELECT * FROM ai_operations WHERE id=?',legacy),before)
 })
 
+test('an observed source analysis child is visible under the exact initiating business task', async () => {
+ const p=project(), other=project()
+ await app.inject({ method:'POST', url:`/api/projects/${p}/script/source/analysis`, payload:{} })
+ await app.inject({ method:'POST', url:`/api/projects/${other}/script/source/analysis`, payload:{} })
+ const history=projectBusinessTasks(p), task=history.tasks[0]!
+ assert.ok(task.model_task_ids.includes('source:' + p))
+ assert.ok(!task.model_task_ids.includes('source:' + other))
+ assert.equal(history.legacy_unlinked_count,0)
+ assert.deepEqual(businessTaskDetails(p,task.id)!.details!.models.map(model=>model.id),['source:' + p])
+})
+
 test('planning history is grouped only by its durable task ID and names the episode scope',()=>{
  const p=project(),scene=randomUUID(),task=randomUUID()
  run("INSERT INTO script_scenes(id,project_id,position,heading,action,dialogue,narration,episode_number,created_at,updated_at) VALUES(?,?,0,'站台','','','',1,?,?)",scene,p,now(),now())
@@ -62,4 +90,22 @@ test('separate explicit actions stay separate and partial/unknown preparation is
  const history=projectBusinessTasks(p);assert.equal(history.tasks.length,2)
  assert.ok(history.tasks.every(task=>task.status==='interrupted'))
  assert.ok(history.tasks.every(task=>task.domain_task_id==='exact-run'))
+ const details = businessTaskDetails(p,history.tasks[0]!.id)!
+ assert.equal(details.operation_ids.length,2)
+})
+
+test('reference save results are linked by project and run, and retain a successful commit', async () => {
+ const p=project(), other=project()
+ await app.inject({ method:'POST', url:`/api/projects/${p}/script/canvas/prepare`, payload:{} })
+ const task=projectBusinessTasks(p).tasks[0]!
+ const readSave=()=>businessTaskDetails(p,task.id)!.details?.reference_save
+ const commit=(id:string,fail:boolean)=>app.inject({ method:'POST', url:`/api/projects/${id}/script/canvas/commit`, payload:{run_id:'exact-run',fail} })
+ await commit(other,false)
+ assert.equal(readSave(),undefined)
+ await commit(p,true)
+ assert.equal(readSave()?.state,'failed')
+ await commit(p,false)
+ assert.equal(readSave()?.state,'saved')
+ await commit(p,true)
+ assert.equal(readSave()?.state,'saved')
 })

@@ -108,6 +108,29 @@ test('journal and observer denial roll back dispatch identity before fetch and p
   }
 })
 
+test('a terminal prior attempt does not hide proof that the next dispatch was denied', async () => {
+  const runId = 'terminal-before-denial'
+  let calls = 0
+  const h = harness(runId, async () => {
+    notifyTextRequest('dispatch', { request_id: runId + '-' + calls })
+    calls++
+    notifyTextRequest('metrics', { delivery: 'accepted' })
+    const error = new TextProviderError('fixture terminal error', true, 'api_error')
+    error.delivery = 'accepted'
+    error.responseTerminated = true
+    throw error
+  })
+  await assert.rejects(h.run(), /fixture terminal error/)
+  assert.equal(h.checkpoint.initial_started, undefined)
+  const priorCalls = calls
+  await assert.rejects(withModelRequestContext({ policy: modelTaskPolicies.generation,
+    onDispatch: () => { throw new Error('fixture successor denied') } }, () => h.run()), /fixture successor denied/)
+  assert.equal(calls, priorCalls)
+  assert.equal(h.checkpoint.initial_started, undefined)
+  const blocked = h.snapshots.filter(saved => saved.initial_started).at(-1)!
+  assert.equal(sourceModelAdmissionFact('p', intentQuery(runId, blocked)).verdict, 'trusted_not_sent')
+})
+
 test('a failed denial audit fails closed and cannot release the structured guard', async () => {
   const h = harness('audit-fails', async () => assert.fail('provider must not enter'), { ordinaryRepairDispatch: () => false })
   db.exec("CREATE TRIGGER reject_local_audit BEFORE INSERT ON source_model_admission_events WHEN NEW.run_id='audit-fails' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END")

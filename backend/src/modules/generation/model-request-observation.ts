@@ -7,7 +7,7 @@ import { createScriptRequestUsage, withTextRequestUsage, type ScriptRequestUsage
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext, type ModelTaskPolicy, type ModelUnitProgress } from './model-task-policy.js'
 
 type Owner = 'request' | 'job' | 'director'
-type ObservationOptions = { taskId?: string; projectId?: string; modelId?: string; label: string; owner: Owner; signal?: AbortSignal; policy?: ModelTaskPolicy; operationStage?: ModelOperationStage }
+type ObservationOptions = { taskId?: string; projectId?: string; modelId?: string; providerId?: string; route?: string; label: string; owner: Owner; signal?: AbortSignal; policy?: ModelTaskPolicy; operationStage?: ModelOperationStage }
 const active = new Map<string, AbortController>()
 // Only a live observation may write a reusable durable task ID. Entries are
 // removed on finish/abort, so historical task IDs do not accumulate here.
@@ -22,6 +22,7 @@ export function stopObservedModelTask(id: string): boolean {
   return true
 }
 const numericFields = ['request_bytes', 'response_chars', 'first_event_ms', 'first_text_ms', 'queue_latency_ms', 'model_latency_ms', 'input_tokens', 'output_tokens', 'reasoning_tokens', 'output_limit',
+  'request_elapsed_ms', 'received_events', 'last_event_ms', 'event_silence_ms',
   'cache_read_tokens', 'cache_write_tokens', 'estimated_input_tokens', 'context_window_tokens', 'reserved_output_tokens', 'http_status', 'framing_reserve_tokens', 'input_source_chars', 'input_index_chars', 'encoded_image_bytes', 'duplicate_image_occurrences', 'correction_items', 'reused_items', 'unit_index', 'unit_count']
 const protocolCountFields = ['request_tool_count', 'response_text_blocks', 'response_thinking_blocks', 'response_tool_use_blocks', 'response_other_blocks']
 const stringFields = ['kind', 'transport_kind', 'task_id', 'step_id', 'attempt_id', 'request_id', 'model_id', 'remote_id', 'failure_reason', 'raw_reason', 'delivery',
@@ -67,13 +68,25 @@ function safeModelActivity(value: unknown): Record<string, unknown> | undefined 
 }
 export function initModelRequestObservation() {
   db.exec(`CREATE TABLE IF NOT EXISTS model_request_tasks (
-    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, model_id TEXT,
+    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, model_id TEXT, provider_id TEXT,
+    route TEXT, operation_stage TEXT,
     label TEXT NOT NULL, owner TEXT NOT NULL, state TEXT NOT NULL, usage TEXT NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, progress TEXT NOT NULL DEFAULT '[]');
     CREATE TABLE IF NOT EXISTS model_request_attempts (
     task_id TEXT NOT NULL REFERENCES model_request_tasks(id) ON DELETE CASCADE,
     id TEXT NOT NULL, state TEXT NOT NULL, metrics TEXT NOT NULL, updated_at TEXT NOT NULL,
     PRIMARY KEY(task_id,id));
+    CREATE TABLE IF NOT EXISTS model_request_content (
+      task_id TEXT NOT NULL, request_id TEXT NOT NULL, part TEXT NOT NULL,
+      text TEXT NOT NULL, truncated INTEGER NOT NULL,
+      PRIMARY KEY(task_id,request_id,part),
+      FOREIGN KEY(task_id,request_id) REFERENCES model_request_attempts(task_id,id) ON DELETE CASCADE);
+    CREATE TABLE IF NOT EXISTS model_request_task_links (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      parent_id TEXT NOT NULL,
+      child_id TEXT NOT NULL REFERENCES model_request_tasks(id) ON DELETE CASCADE,
+      PRIMARY KEY(project_id,parent_id,child_id)
+    );
     CREATE INDEX IF NOT EXISTS idx_model_request_tasks_project ON model_request_tasks(project_id,created_at);`)
   if (!(db.prepare('PRAGMA table_info(model_request_tasks)').all() as Array<{ name: string }>).some(column => column.name === 'progress')) {
     db.exec("ALTER TABLE model_request_tasks ADD COLUMN progress TEXT NOT NULL DEFAULT '[]'")
@@ -84,14 +97,20 @@ export function initModelRequestObservation() {
   if (!(db.prepare('PRAGMA table_info(model_request_tasks)').all() as Array<{ name: string }>).some(column => column.name === 'trace_context')) {
     db.exec("ALTER TABLE model_request_tasks ADD COLUMN trace_context TEXT NOT NULL DEFAULT '{}'")
   }
+  const columns = db.prepare('PRAGMA table_info(model_request_tasks)').all() as Array<{ name: string }>
+  if (!columns.some(column => column.name === 'provider_id')) db.exec('ALTER TABLE model_request_tasks ADD COLUMN provider_id TEXT')
+  if (!columns.some(column => column.name === 'route')) db.exec('ALTER TABLE model_request_tasks ADD COLUMN route TEXT')
+  if (!columns.some(column => column.name === 'operation_stage')) db.exec('ALTER TABLE model_request_tasks ADD COLUMN operation_stage TEXT')
 }
 export function createModelRequestObservation(options: ObservationOptions, tracer: LangfuseTracer = getLangfuseTracer()) {
   const id = options.taskId || randomUUID()
+  const parentId = currentModelRequestContext()?.taskId
+  let parentLinked = false
   // Export is subordinate to the existing local observation. A failed client
   // or exporter cannot prevent dispatch, change its result or create a retry.
   const quietTrace = (work: () => void) => { try { work() } catch { /* Tracing never owns execution. */ } }
   let trace: ReturnType<LangfuseTracer['observation']> | undefined
-  quietTrace(() => { trace = tracer.observation({ taskId: id, projectId: options.projectId, modelId: options.modelId, owner: options.owner, label: options.label }) })
+  quietTrace(() => { trace = tracer.observation({ taskId: id, projectId: options.projectId, modelId: options.modelId, providerId: options.providerId, route: options.route, operationStage: options.operationStage, owner: options.owner, label: options.label }) })
   const previous = options.taskId ? db.prepare('SELECT usage,progress,results FROM model_request_tasks WHERE id=?').get(id) as {usage: string; progress: string; results: string} | undefined : undefined
   let usage = createScriptRequestUsage()
   if (previous) { try { usage = JSON.parse(previous.usage) as ScriptRequestUsage } catch { throw new Error('任务用量记录损坏，不能丢弃后重新派发') } }
@@ -115,9 +134,16 @@ export function createModelRequestObservation(options: ObservationOptions, trace
     if (!isCurrent()) return
     if (!recorded && !usage.requests && !usage.transport_requests) return
     recorded = true
-    db.prepare(`INSERT INTO model_request_tasks (id,project_id,model_id,label,owner,state,usage,created_at,updated_at,progress,results) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET state=excluded.state,usage=excluded.usage,updated_at=excluded.updated_at,progress=excluded.progress,results=excluded.results`)
-      .run(id, options.projectId || null, options.modelId || null, options.label, options.owner, state, JSON.stringify(usage), now(), now(), JSON.stringify([...progress.values()]), JSON.stringify(results))
+    db.prepare(`INSERT INTO model_request_tasks (id,project_id,model_id,provider_id,route,operation_stage,label,owner,state,usage,created_at,updated_at,progress,results) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET state=excluded.state,usage=excluded.usage,updated_at=excluded.updated_at,progress=excluded.progress,results=excluded.results,
+      model_id=coalesce(excluded.model_id,model_request_tasks.model_id),provider_id=coalesce(excluded.provider_id,model_request_tasks.provider_id),
+      route=coalesce(excluded.route,model_request_tasks.route),operation_stage=coalesce(excluded.operation_stage,model_request_tasks.operation_stage)`)
+      .run(id, options.projectId || null, options.modelId || null, options.providerId || null, options.route || null, options.operationStage || null, options.label, options.owner, state, JSON.stringify(usage), now(), now(), JSON.stringify([...progress.values()]), JSON.stringify(results))
+    if (!parentLinked && options.projectId && parentId && parentId !== id) {
+      db.prepare('INSERT OR IGNORE INTO model_request_task_links(project_id,parent_id,child_id) VALUES(?,?,?)')
+        .run(options.projectId, parentId, id)
+      parentLinked = true
+    }
   }
   const observe = (value: unknown, complete: boolean) => {
     if (!canObserve()) return
@@ -133,7 +159,7 @@ export function createModelRequestObservation(options: ObservationOptions, trace
     recorded = true; persist()
     if (!requestId) return
     db.prepare(`INSERT INTO model_request_attempts (task_id,id,state,metrics,updated_at) VALUES (?,?,?,?,?)
-      ON CONFLICT(task_id,id) DO UPDATE SET state=excluded.state,metrics=excluded.metrics,updated_at=excluded.updated_at`)
+      ON CONFLICT(task_id,id) DO UPDATE SET state=excluded.state,metrics=json_patch(model_request_attempts.metrics,excluded.metrics),updated_at=excluded.updated_at`)
       .run(id, requestId, complete ? 'settled' : 'dispatched', JSON.stringify(metrics), now())
   }
   // Logging after a remote side effect must never turn a valid result into a
@@ -168,12 +194,11 @@ export function createModelRequestObservation(options: ObservationOptions, trace
         onDispatch: value => {
           if (!canObserve()) return
           const context = currentModelRequestContext()
-          const metrics = safeModelMetrics({ ...safeModelMetrics(value), operation_stage: context?.operationStage === 'format_correction' && context.correctionKind === 'business' ? 'content_repair' : context?.operationStage,
-            unit_index: context?.operationUnit?.unit_index, unit_count: context?.operationUnit?.unit_count,
-            scene_id: context?.operationUnit?.scene_id, shot_id: context?.operationUnit?.shot_id, field_path: context?.operationUnit?.field_path,
-            checkpoint_reused: context?.operationUnit?.checkpoint_reused })
+          const stage = context?.operationStage === 'format_correction' && context.correctionKind === 'business' ? 'content_repair' : context?.operationStage
+          const unit = Object.fromEntries(Object.entries(context?.operationUnit || {}).filter(([, value]) => value !== undefined))
+          const metrics = safeModelMetrics({ ...safeModelMetrics(value), ...unit, ...(stage ? { operation_stage: stage } : {}) })
           if (typeof metrics.request_id === 'string') dispatchedRequests.add(metrics.request_id)
-          safely(() => observe(metrics, false)); quietTrace(() => { const stage = currentModelRequestContext()?.traceStage; trace?.dispatch({ ...metrics, ...(stage ? { trace_stage: stage } : {}) }); persistTrace() })
+          safely(() => observe(metrics, false)); quietTrace(() => { const traceStage = context?.traceStage; trace?.dispatch({ ...metrics, ...(traceStage ? { trace_stage: traceStage } : {}) }); persistTrace() })
         },
         onActivity: value => {
           if (!canObserve()) return
@@ -183,6 +208,16 @@ export function createModelRequestObservation(options: ObservationOptions, trace
             WHERE task_id=? AND id=? AND state='dispatched'`)
             .run(JSON.stringify(activity), now(), id, activity.request_id))
         },
+        onContent: value => {
+          if (!dispatchedRequests.has(value.request_id)) return
+          safely(() => {
+            db.prepare(`INSERT INTO model_request_content(task_id,request_id,part,text,truncated)
+              VALUES(?,?,?,?,?) ON CONFLICT(task_id,request_id,part) DO UPDATE SET text=excluded.text,truncated=excluded.truncated`)
+              .run(id, value.request_id, value.part, value.text, Number(value.truncated))
+            db.exec(`DELETE FROM model_request_content WHERE rowid <=
+              (SELECT rowid FROM model_request_content ORDER BY rowid DESC LIMIT 1 OFFSET 1999) - 1`)
+          })
+        },
         onMetrics: value => {
           const metrics = safeModelMetrics(value)
           if (canObserve()) safely(() => observe(value, true))
@@ -191,7 +226,7 @@ export function createModelRequestObservation(options: ObservationOptions, trace
             // usage. Settle only that attempt; never save the stale aggregate
             // over a resumed execution or create a new rejected dispatch.
             if (typeof metrics.request_id !== 'string' || !dispatchedRequests.has(metrics.request_id)) return
-            safely(() => db.prepare(`UPDATE model_request_attempts SET state='settled',metrics=?,updated_at=?
+            safely(() => db.prepare(`UPDATE model_request_attempts SET state='settled',metrics=json_patch(metrics,?),updated_at=?
               WHERE task_id=? AND id=? AND (state='dispatched' OR json_extract(metrics,'$.delivery')='unknown')`)
               .run(JSON.stringify(metrics), now(), id, metrics.request_id))
           }
@@ -227,6 +262,8 @@ export async function observeModelTask<T>(options: ObservationOptions, work: () 
   finally { signal.removeEventListener('abort', releaseActive); releaseActive() }
 }
 function requestStage(path: string, body: unknown): ModelOperationStage | undefined {
+  if (/\/models\/[^/]+\/structured-output-check$/.test(path)) return 'model_configuration'
+  if (/model-catalog/.test(path)) return 'model_configuration'
   if (/speech/.test(path)) return 'speech_generation'
   if (/source/.test(path)) return 'source_analysis'
   if (/visual-profiles|themes\/visuals|canvas\/prepare/.test(path)) return 'visual_organization'
@@ -240,12 +277,19 @@ function requestStage(path: string, body: unknown): ModelOperationStage | undefi
   return undefined
 }
 function requestLabel(path: string) {
-  const names: Array<[string,string]> = [['plan-shots','场次分镜'], ['storyboard','分镜规划'], ['visual','视觉设定'], ['prepare','画布准备'], ['refine','提示词精炼'], ['optim','提示词优化'], ['video','视频分析'], ['image','图片分析'], ['source','原稿分析'], ['classif','回复分类'], ['continuity','连续性检查'], ['script','剧本处理'], ['skill','创作技能'], ['generate','素材生成']]
+  const names: Array<[string,string]> = [['model-catalog','模型目录检查'], ['structured-output-check','结构化输出检查'], ['plan-shots','场次分镜'], ['storyboard','分镜规划'], ['visual','视觉设定'], ['prepare','画布准备'], ['refine','提示词精炼'], ['optim','提示词优化'], ['video','视频分析'], ['image','图片分析'], ['source','原稿分析'], ['classif','回复分类'], ['continuity','连续性检查'], ['speech','配音处理'], ['script','剧本处理'], ['skill','创作技能'], ['generate','素材生成']]
   return names.find(([part]) => path.includes(part))?.[1] || '模型处理'
 }
 function projectId(request: FastifyRequest) {
-  const params = request.params as { id?: string } | undefined
-  return request.routeOptions.url?.startsWith('/api/projects/:id/') ? params?.id : undefined
+  const params = request.params as Record<string, string> | undefined
+  const route = request.routeOptions.url || ''
+  const directParam = /^\/api\/projects\/:([a-zA-Z_][a-zA-Z_0-9]*)(?:\/|$)/.exec(route)?.[1]
+  if (directParam) return params?.[directParam]
+  const table = route.startsWith('/api/visual-profiles/:id/') ? 'visual_profiles'
+    : route.startsWith('/api/asset-tasks/:id/') ? 'asset_tasks'
+    : route.startsWith('/api/jobs/:id/') ? 'jobs' : undefined
+  if (!table || !params?.id) return undefined
+  return (db.prepare(`SELECT project_id FROM ${table} WHERE id=?`).get(params.id) as { project_id: string } | undefined)?.project_id
 }
 /** Check runtime ownership too: historical running rows after restart must
  * not permanently lock model settings. Include auxiliary model attempts. */
@@ -263,16 +307,24 @@ export function registerModelRequestObservation(app: FastifyInstance, tracer: La
     const current = tracer as LangfuseTracer & { status?: () => unknown }
     return current.status?.() || { enabled: false, reason: 'status_unavailable' }
   })
-  const observations = new WeakMap<FastifyRequest, { observation: ReturnType<typeof createModelRequestObservation>; controller: AbortController; cleanup: () => void }>()
+  const observations = new WeakMap<FastifyRequest, {
+    observation: ReturnType<typeof createModelRequestObservation>; controller: AbortController; cleanup: () => void; incomplete?: boolean
+  }>()
   app.addHook('preHandler', (request, reply, done) => {
     // Durable tasks own their controller. Losing an SSE subscriber must not
     // cancel a server-owned run or finish its usage ledger early.
     if (request.routeOptions.url?.includes('/script/director/tasks/') || request.routeOptions.url?.endsWith('/script/director/chat/stream') && !!(request.body as { task?: unknown } | undefined)?.task) { done(); return }
     const controller = new AbortController()
-    const body = request.body as { model_id?: unknown } | undefined
-    const observation = createModelRequestObservation({ projectId: projectId(request), modelId: typeof body?.model_id === 'string' ? body.model_id : undefined,
-      operationStage: requestStage(request.routeOptions.url || request.url, request.body),
-      label: requestLabel(request.routeOptions.url || request.url), owner: 'request', signal: controller.signal }, tracer)
+    const body = request.body as { model_id?: unknown; provider_id?: unknown } | undefined
+    const route = request.routeOptions.url || ''
+    const params = request.params as { id?: unknown } | undefined
+    const modelFromPath = route.startsWith('/api/models/:id/') && typeof params?.id === 'string'
+      ? db.prepare('SELECT id,provider_id FROM models WHERE id=?').get(params.id) as { id: string; provider_id: string } | undefined : undefined
+    const providerFromPath = route.startsWith('/api/providers/:id/') && typeof params?.id === 'string' ? params.id : undefined
+    const providerId = typeof body?.provider_id === 'string' ? body.provider_id : modelFromPath?.provider_id || providerFromPath
+    const observation = createModelRequestObservation({ projectId: projectId(request), modelId: typeof body?.model_id === 'string' ? body.model_id : modelFromPath?.id,
+      providerId, route: route.split('?')[0] || undefined, operationStage: requestStage(route, request.body),
+      label: requestLabel(route), owner: 'request', signal: controller.signal }, tracer)
     const abort = () => { if (!reply.raw.writableEnded) { controller.abort(new DOMException('请求已停止；远端计费结果仍以提供商记录为准', 'AbortError')); observation.finish('cancelled'); active.delete(observation.id) } }
     request.raw.once('aborted', abort); reply.raw.once('close', abort)
     active.set(observation.id, controller)
@@ -280,26 +332,82 @@ export function registerModelRequestObservation(app: FastifyInstance, tracer: La
     reply.header('x-model-task-id', observation.id)
     observation.run(done)
   })
+  app.addHook('onSend', (request, reply, payload, done) => {
+    const item = observations.get(request)
+    if (item && reply.statusCode >= 200 && reply.statusCode < 300 && typeof payload === 'string'
+      && request.routeOptions.url === '/api/projects/:id/script/canvas/prepare'
+      && String(reply.getHeader('content-type')).includes('application/json')) {
+      try {
+        const result = JSON.parse(payload) as { status?: string; failed_units?: unknown[]; preparation?: { state?: string } } | null
+        item.incomplete = result?.status === 'partial' || !!result?.failed_units?.length
+          || ['partial', 'unknown', 'running', 'failed', 'cancelled'].includes(result?.preparation?.state || '')
+      } catch { /* The observation does not change the response. */ }
+    }
+    done(null, payload)
+  })
   app.addHook('onResponse', (request, reply, done) => {
     const item = observations.get(request)
-    if (item) { item.observation.finish(item.controller.signal.aborted ? 'cancelled' : reply.statusCode >= 400 ? 'failed' : 'succeeded'); item.cleanup() }
+    if (item) { item.observation.finish(item.controller.signal.aborted ? 'cancelled' : reply.statusCode >= 400 || item.incomplete ? 'failed' : 'succeeded'); item.cleanup() }
     done()
   })
   app.addHook('onError', (request, _reply, _error, done) => { const item = observations.get(request); if (item) item.observation.finish(item.controller.signal.aborted ? 'cancelled' : 'failed'); done() })
+  type TaskRow = { id: string; project_id: string | null; owner: Owner; state: string; usage: string; progress: string; results: string; trace_context: string }
+  const jobResult = (row: TaskRow) => {
+    if (row.owner !== 'job' || !row.project_id || !row.id.startsWith('job:')) return
+    return db.prepare(`SELECT jobs.id AS job_id,jobs.status,jobs.result_asset_id,
+      assets.kind AS asset_kind,assets.deleted_at AS asset_deleted_at FROM jobs
+      LEFT JOIN assets ON assets.id=jobs.result_asset_id AND assets.project_id=jobs.project_id
+      WHERE jobs.id=? AND jobs.project_id=? AND jobs.job_type='generation'`)
+      .get(row.id.slice(4), row.project_id) as { job_id: string; status: string; result_asset_id: string | null; asset_kind: string | null; asset_deleted_at: string | null } | undefined
+  }
+  const serialize = (row: TaskRow) => ({ ...row, usage: JSON.parse(row.usage) as ScriptRequestUsage, progress: JSON.parse(row.progress) as ModelUnitProgress[], results: JSON.parse(row.results || '[]') as ModelResultEvent[], trace_context: JSON.parse(row.trace_context || '{}'),
+    job_result: jobResult(row),
+    state: row.state === 'running' && !active.has(row.id) ? 'interrupted' : row.state,
+    can_cancel: active.has(row.id), attempts: all<{ id: string; state: string; metrics: string }>('SELECT id,state,metrics FROM model_request_attempts WHERE task_id=? ORDER BY rowid', row.id).map(attempt => ({ ...attempt, metrics: JSON.parse(attempt.metrics) as Record<string, unknown> })) })
+  const rowsFor = (request: FastifyRequest, project: string | null) => {
+    const selection = (request.query as { task_id?: unknown }).task_id
+    const taskIds = (Array.isArray(selection) ? selection : [selection])
+      .filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(id)).slice(0, 100)
+    if (selection !== undefined && !taskIds.length) return []
+    const filter = taskIds.length ? 'AND id IN (SELECT value FROM json_each(?))' : ''
+    return all<TaskRow>(`SELECT * FROM model_request_tasks WHERE project_id IS ? ${filter} ORDER BY created_at DESC,rowid DESC LIMIT 100`,
+      project, ...(taskIds.length ? [JSON.stringify(taskIds)] : [])).map(serialize)
+  }
   app.get('/api/projects/:id/model-requests', async request => {
     const id = (request.params as { id: string }).id
     required<Project>('projects', id)
-    return all<{ id: string; model_id: string | null; label: string; owner: Owner; state: string; usage: string; progress: string; results: string; created_at: string; updated_at: string }>(
-      'SELECT * FROM model_request_tasks WHERE project_id=? ORDER BY created_at DESC LIMIT 50', id).map(row => ({ ...row, usage: JSON.parse(row.usage) as ScriptRequestUsage, progress: JSON.parse(row.progress) as ModelUnitProgress[], results: JSON.parse(row.results || '[]') as ModelResultEvent[], trace_context: JSON.parse((row as unknown as { trace_context?: string }).trace_context || '{}'),
-        state: row.state === 'running' && !active.has(row.id) ? 'interrupted' : row.state,
-        can_cancel: active.has(row.id), attempts: all<{ id: string; state: string; metrics: string }>('SELECT id,state,metrics FROM model_request_attempts WHERE task_id=? ORDER BY updated_at,id', row.id)
-          .map(attempt => ({ ...attempt, metrics: JSON.parse(attempt.metrics) as Record<string, unknown> })) }))
+    return rowsFor(request, id)
+  })
+  app.get('/api/model-requests', async request => rowsFor(request, null))
+  const readContent = (project: string | null, taskId: string, requestId: string) => ({
+    parts: all<{ part: 'request' | 'response'; text: string; truncated: number }>(`SELECT content.part,content.text,content.truncated
+      FROM model_request_content content JOIN model_request_tasks task ON task.id=content.task_id
+      WHERE task.project_id IS ? AND task.id=? AND content.request_id=? ORDER BY content.part`, project, taskId, requestId)
+      .map(part => ({ ...part, truncated: !!part.truncated })),
+  })
+  app.get('/api/projects/:id/model-requests/:taskId/attempts/:requestId/content', async (request, reply) => {
+    const { id, taskId, requestId } = request.params as { id: string; taskId: string; requestId: string }
+    reply.header('Cache-Control', 'no-store')
+    return readContent(id, taskId, requestId)
+  })
+  app.get('/api/model-requests/:taskId/attempts/:requestId/content', async (request, reply) => {
+    const { taskId, requestId } = request.params as { taskId: string; requestId: string }
+    reply.header('Cache-Control', 'no-store')
+    return readContent(null, taskId, requestId)
   })
   app.post('/api/projects/:id/model-requests/:taskId/stop', async (request, reply) => {
     const { id, taskId } = request.params as { id: string; taskId: string }
     const row = db.prepare('SELECT project_id,owner FROM model_request_tasks WHERE id=?').get(taskId) as { project_id: string; owner: Owner } | undefined
     if (!row || row.project_id !== id) return reply.code(404).send({ detail: '模型任务不存在' })
     if (row.owner === 'director') return reply.code(409).send({ detail: '请从剧本任务停止当前任务' })
+    active.get(taskId)?.abort(new DOMException('本地已停止；远端是否计费仍需核对提供商记录', 'AbortError'))
+    return { stopped: true, remote_cancelled: false }
+  })
+  app.post('/api/model-requests/:taskId/stop', async (request, reply) => {
+    const { taskId } = request.params as { taskId: string }
+    const row = db.prepare('SELECT owner FROM model_request_tasks WHERE id=? AND project_id IS NULL').get(taskId) as { owner: Owner } | undefined
+    if (!row) return reply.code(404).send({ detail: '模型任务不存在' })
+    if (row.owner === 'director') return reply.code(409).send({ detail: '请从原任务停止当前任务' })
     active.get(taskId)?.abort(new DOMException('本地已停止；远端是否计费仍需核对提供商记录', 'AbortError'))
     return { stopped: true, remote_cancelled: false }
   })

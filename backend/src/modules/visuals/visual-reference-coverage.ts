@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { modelEvidenceReferences } from '../generation/model-evidence-references.js'
 import type { ScriptScene, Shot } from '../../infrastructure/database/db.js'
 
 export const visualReferenceCoverageSchema = z.array(z.object({
@@ -17,17 +18,25 @@ export type CoverageProfile = { kind: string; name: string; variant: string; sce
   shot_usage?: Array<{ shot_id: string; usage: string }> }
 const identity = (profile: Pick<CoverageProfile, 'kind' | 'name' | 'variant'>) => JSON.stringify([profile.kind, profile.name, profile.variant])
 const parentheses = (name: string) => name.replace(/[（）]/g, character => character === '（' ? '(' : ')')
+const labelPart = (text: string) => text.normalize('NFKC').replace(/^[\p{P}\p{Z}\s]+|[\p{P}\p{Z}\s]+$/gu, '')
+
+function matchesSplitLabel(profile: CoverageProfile, object: ReferenceCoverage[number]['objects'][number]) {
+  if (profile.variant !== '默认' || object.variant === '默认') return false
+  const label = profile.name.normalize('NFKC'), name = object.name.normalize('NFKC')
+  const tail = label.slice(name.length)
+  return label.startsWith(name) && /^[\p{P}\p{Z}\s]/u.test(tail) && labelPart(tail) === labelPart(object.variant)
+}
 
 export function canonicalizeCoverageObjects(coverage: ReferenceCoverage, profiles: CoverageProfile[]): ReferenceCoverage {
   return coverage.map(item => ({ ...item, objects: item.objects.map(object => {
-    const candidates = profiles.filter(profile => profile.scene_ids.includes(item.scene_id)
-      && profile.kind === object.kind && profile.variant === object.variant)
+    const candidates = profiles.filter(profile => profile.scene_ids.includes(item.scene_id) && profile.kind === object.kind)
     const exact = candidates.filter(profile => identity(profile) === identity(object))
-    const matches = exact.length ? exact : candidates.filter(profile => parentheses(profile.name) === parentheses(object.name))
+    const sameLabel = exact.length ? exact : candidates.filter(profile => profile.variant === object.variant && parentheses(profile.name) === parentheses(object.name))
+    const matches = sameLabel.length || !object.requires_profile ? sameLabel : candidates.filter(profile => matchesSplitLabel(profile, object))
     if (matches.length > 1) throw Object.assign(new Error(`「${object.name} · ${object.variant}」对应多个同场档案。请核对本场的同名档案。`), {
       code: 'visual_coverage_identity_ambiguous', statusCode: 422,
     })
-    return matches.length ? { ...object, name: matches[0]!.name } : object
+    return matches.length ? { ...object, name: matches[0]!.name, variant: matches[0]!.variant } : object
   }) }))
 }
 const modes = (usage: string) => usage === 'both' ? ['image', 'video'] : usage === 'none' ? [] : [usage]
@@ -40,6 +49,44 @@ export function referenceCoverageTargets(scenes: ScriptScene[], shots: Shot[]) {
       sources: [shot.title, shot.prompt, shot.image_prompt, shot.video_prompt, shot.start_state, shot.end_state].filter((value): value is string => !!value) }))
       : [{ scene_id: scene.id, shot_id: null, sources: [scene.heading, scene.characters, scene.action, scene.dialogue, scene.narration].filter((value): value is string => !!value) }]
   })
+}
+
+export const visualCoverageReferenceSchema = z.array(visualReferenceCoverageSchema.element.omit({ source_excerpt: true }).extend({
+  source_ref: z.string().min(1).max(120),
+})).max(1000)
+
+export function visualCoverageReferences(scenes: ScriptScene[], shots: Shot[]) {
+  const key = (item: { scene_id: string; shot_id: string | null }) => JSON.stringify([item.scene_id, item.shot_id])
+  const catalogs = referenceCoverageTargets(scenes, shots).map(target => ({
+    scene_id: target.scene_id, shot_id: target.shot_id,
+    refs: modelEvidenceReferences(key(target), target.sources),
+  }))
+  const byTarget = new Map(catalogs.map(entry => [key(entry), entry.refs]))
+  return {
+    entries: catalogs.map(({ refs, ...target }) => ({ ...target, references: refs.entries })),
+    normalize(value: unknown): unknown {
+      if (!value || typeof value !== 'object' || !('visual_coverage' in value) || !Array.isArray(value.visual_coverage)) return value
+      return { ...value, visual_coverage: value.visual_coverage.map(item => {
+        if (!item || typeof item !== 'object') return item
+        const sourceRef = typeof item.source_ref === 'string' ? item.source_ref : undefined
+        const { source_ref: _sourceRef, ...rawRow } = item as Record<string, unknown>
+        const row = { ...rawRow }
+        if (sourceRef) {
+          const sourceExcerpt = byTarget.get(key(row as { scene_id: string; shot_id: string | null }))?.resolve(sourceRef)
+          if (sourceExcerpt) row.source_excerpt = sourceExcerpt
+        }
+        if (Array.isArray(row.objects) && row.objects.length) {
+          row.objects = row.objects.map(object => {
+            if (!object || typeof object !== 'object') return object
+            const { shot_usage: _shotUsage, ...canonicalObject } = object as Record<string, unknown>
+            return canonicalObject
+          })
+          if (typeof row.no_reference_reason !== 'string') row.no_reference_reason = ''
+        }
+        return row
+      }) }
+    },
+  }
 }
 
 /** Check model-owned identities and source evidence before any binding/cache writes.

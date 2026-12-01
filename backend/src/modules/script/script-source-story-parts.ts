@@ -15,18 +15,21 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ScriptSourceAnalysis, ScriptSourceStory, ScriptSourceCharacterEvidenceIssue } from '@video-studio/shared/script/script-source-document'
 import { CompletedOutputReplayMiss, generateStructuredOutput, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator } from '../generation/model-output.js'
+import { completeStructuredRoot } from '../generation/structured-output.js'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 import { createGenerationSteps } from './script-generation-steps.js'
 import { generatePagedReviewItems } from './script-review-pagination.js'
 import { recoverArrayStream } from './script-streamed-units.js'
 import { modelStepSignal, runModelStep } from '../generation/model-execution.js'
 import { createSourceCharacterEvidence } from './script-source-character-evidence.js'
+import { createScriptSourceFactWorkflow, SourceEventVerificationPending, sourceEventTimeline } from './script-source-facts.js'
 import { buildScriptCharacterSourceContext, type ScriptCharacterSourceContext } from './script-character-source-context.js'
 import { groups, sourceStoryTasks, type SourceStoryTask } from './script-source-story-plan.js'
 import { independentOutputFailure } from '../generation/automatic-output-recovery.js'
 import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
-import { sourceStoryReplayVersion } from './script-source-story-progress.js'
+import { rejectedSourceStoryResponse, sourceStoryReplayVersion } from './script-source-story-progress.js'
+import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 
 const ids = z.array(z.number().int().min(0)).min(1).max(1000)
@@ -34,15 +37,22 @@ export const sourceStorySchema = z.object({
   summary: z.string().trim().min(1).max(6000),
   settings: z.array(z.object({ description: z.string().min(1).max(1200), section_ids: ids }).strict()).max(200).optional(),
   characters: z.array(z.object({ name: z.string().min(1).max(80), aliases: z.array(z.string().max(80)).max(8),
+    roles: z.array(z.object({ text: z.string().min(1).max(160), section_ids: ids }).strict()).max(12).optional(),
     description: z.string().max(600), section_ids: ids }).strict()).max(200),
   timeline: z.array(sourceTimelineItemSchema).max(400),
-  threads: z.array(z.object({ setup: z.string().min(1).max(600), payoff: z.string().max(600).nullable(), section_ids: ids }).strict()).max(300),
+  threads: z.array(z.object({ setup: z.string().min(1).max(600), payoff: z.string().max(600).nullable(), section_ids: ids, primary_section_id: z.number().int().min(0).optional() }).strict()).max(300),
   ending: z.object({ summary: z.string().min(1).max(2400), section_ids: ids }).strict(),
   uncertainties: z.array(z.object({ description: z.string().min(1).max(600), section_ids: ids }).strict()).max(200),
 }).strict()
 
 const overviewSchema = sourceStorySchema.pick({ summary: true, ending: true, settings: true }).extend({ covered_section_ids: ids }).strict()
 const charactersSchema = sourceStorySchema.pick({ characters: true }).strict()
+const characterRoleReferenceSchema = sourceStorySchema.shape.characters.element.extend({
+  roles: z.array(z.union([
+    sourceStorySchema.shape.characters.element.shape.roles.unwrap().element,
+    z.object({ text: z.string().min(1).max(160), unit_id: z.number().int().nonnegative() }).strict(),
+  ])).max(12).optional(),
+})
 const scopedCharactersSchema = charactersSchema.extend({ needs_full_source: z.boolean(), reason: z.string().max(600) }).strict()
 const timelineSchema = sourceStorySchema.pick({ timeline: true }).extend({ covered_section_ids: ids }).strict()
 const threadsSchema = sourceStorySchema.pick({ threads: true }).strict()
@@ -55,8 +65,8 @@ type Result = z.infer<typeof overviewSchema> | z.infer<typeof charactersSchema> 
 
 const normalizeFact = (value: string) => value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
 
-function sourceStoryConcurrency(): number {
-  const configured = Number(process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY || 2)
+function sourceStoryConcurrency(compactPlan: boolean): number {
+  const configured = Number(process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY || (compactPlan ? 2 : 1))
   return Number.isFinite(configured) ? Math.max(1, Math.min(2, Math.trunc(configured))) : 2
 }
 
@@ -73,7 +83,10 @@ function normalizeItems<T extends { section_ids: number[] }>(items: T[], keyOf: 
 
 function normalizeStoryFacts(story: ScriptSourceStory): ScriptSourceStory {
   return { ...story,
-    threads: normalizeItems(story.threads, item => `${Math.min(...item.section_ids)}\n${normalizeFact(item.setup)}\n${normalizeFact(item.payoff || '')}`),
+    characters: story.characters.map(character => ({ ...character,
+      ...(character.roles?.length ? { roles: normalizeItems(character.roles, role => normalizeFact(role.text)) } : {}),
+    })),
+    threads: normalizeItems(story.threads, item => `${item.primary_section_id ?? item.section_ids[0]}\n${normalizeFact(item.setup)}\n${normalizeFact(item.payoff || '')}`),
     uncertainties: normalizeItems(story.uncertainties, item => `${Math.min(...item.section_ids)}\n${normalizeFact(item.description)}`),
   }
 }
@@ -92,7 +105,7 @@ function assertCoverage(actual: number[], expected: number[]) {
   }
 }
 
-function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, evidence: ReturnType<typeof createSourceCharacterEvidence>, taskPlan?: Task[]): Result {
+function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, evidence: ReturnType<typeof createSourceCharacterEvidence>, taskPlan?: Task[], roleOptions?: { sections?: ReadonlySet<number>; legacy?: boolean; pending?: ScriptSourceCharacterEvidenceIssue[]; deferFacts?: boolean }): Result {
   const allIds = state.sections.map((_, id) => id)
   if (task.kind === 'overview') {
     const value = overviewSchema.parse(input)
@@ -105,11 +118,59 @@ function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, e
     const known = new Map<string, number[]>()
     state.sections.forEach((section, id) => section.characters.forEach(character => known.set(nameKey(character.name), [...known.get(nameKey(character.name)) || [], id])))
     assertIds(state, value.characters)
+    const roleIssues: ScriptSourceCharacterEvidenceIssue[] = []
+    for (const character of value.characters) {
+      if (!character.roles) continue
+      if (roleOptions?.deferFacts) {
+        assertIds(state, character.roles)
+        if (roleOptions.sections && character.roles.some(role => role.section_ids.some(id => !roleOptions.sections!.has(id)))) {
+          throw new Error('人物身份引用了本批尚未读取的章节')
+        }
+        continue
+      }
+      character.roles = character.roles.filter(role => {
+        if (roleOptions?.legacy) {
+          assertIds(state, [role])
+          if (evidence.supports(role.text, role.section_ids)) return true
+        } else {
+          const located = evidence.locateRole(character, role, roleOptions?.sections)
+          if (located) {
+            role.section_ids = [located.section_id]
+            return true
+          }
+        }
+        const issue = evidence.issue(task.key, character.name, role.text, role.section_ids).details
+        if (roleOptions?.pending) {
+          roleOptions.pending.push(issue)
+          return false
+        }
+        roleIssues.push(issue)
+        return true
+      })
+    }
+    const firstRoleIssue = roleIssues[0]
+    if (firstRoleIssue) throw Object.assign(new Error(`人物任务「${task.key}」中「${firstRoleIssue.character_name}」的身份描述「${firstRoleIssue.name}」没有所引章节的原文证据`), {
+      sourceEvidenceIssue: firstRoleIssue, sourceRoleEvidenceIssues: roleIssues,
+    })
     const represented = new Set<string>()
+    const nameCounts = new Map<string, number>()
+    for (const character of value.characters) for (const name of [character.name, ...character.aliases].map(nameKey)) {
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1)
+    }
     for (const character of value.characters) {
       const names = [character.name, ...character.aliases].map(nameKey)
       if (names.some(name => !name) || new Set(names).size !== names.length) throw new Error(`人物任务「${task.key}」中「${character.name}」的姓名和别名必须非空且不重复`)
       if (task.kind === 'characters_merge' && names.some(name => !targets.has(name))) throw new Error(`人物归并任务「${task.key}」中「${character.name}」使用了未给出的姓名或别名；只能整理已给出的姓名与别名，不能新增身份`)
+      const primaryName = nameKey(character.name)
+      if (nameCounts.get(primaryName) === 1 && !evidence.supports(primaryName, character.section_ids)) {
+        const directorySections = (known.get(primaryName) || []).filter(id => !roleOptions?.sections || roleOptions.sections.has(id))
+        character.section_ids = [...new Set([...character.section_ids, ...directorySections])]
+      }
+      for (const alias of character.aliases) {
+        if (nameCounts.get(nameKey(alias)) !== 1 || evidence.supports(alias, character.section_ids)) continue
+        const section = evidence.explicitAliasSection(character.name, alias, roleOptions?.sections)
+        if (section !== undefined) character.section_ids = [...new Set([...character.section_ids, section])]
+      }
       const related = task.target_names!.some(name => evidence.coversDirectoryName(character, name))
       // A full-source read may repeat a known person assigned to another batch.
       // Keep their verified facts for the final merge instead of rejecting this
@@ -150,7 +211,7 @@ function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, e
     if (scoped.timeline.some(item => !item.section_ids.some(id => requested.has(id)))) throw new Error('本次时间线条目必须与指定章节相关，可引用其他章节说明完整因果')
     const covered = new Set(scoped.timeline.flatMap(item => task.scope_version === 2 ? [item.primary_section_id!] : item.section_ids))
     const missing = task.section_ids!.filter(id => state.sections[id]!.events.length && !covered.has(id))
-    if (missing.length) throw new Error(`本次时间线遗漏了目录已有关键事件的章节：${missing.join('、')}`)
+    if (missing.length && !roleOptions?.deferFacts) throw new Error(`本次时间线遗漏了目录已有关键事件的章节：${missing.join('、')}`)
     return value
   }
   if (task.kind === 'uncertainties') {
@@ -164,23 +225,28 @@ function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, e
   const value = threadsSchema.parse(input)
   assertIds(state, value.threads)
   const requested = new Set(task.section_ids)
+  for (const thread of value.threads) {
+    const primary = thread.primary_section_id ?? thread.section_ids[0]!
+    thread.primary_section_id = primary
+    if (!state.sections[primary] || !thread.section_ids.includes(primary)) throw Object.assign(new Error('伏笔的主要归属章节必须是该伏笔引用的真实章节'), { code: 'source_story_primary_section_invalid' })
+  }
   if (taskPlan) splitSourceStoryScope(task, value, taskPlan, state.sections.length)
-  else if (value.threads.some(thread => !thread.section_ids.some(id => requested.has(id)))) throw Object.assign(new Error('伏笔必须引用本次范围内的铺垫或回收章节，可跨范围说明关联'), { field_path: `threads[${value.threads.findIndex(thread => !thread.section_ids.some(id => requested.has(id)))}].section_ids` })
+  else if (value.threads.some(thread => !requested.has(thread.primary_section_id!))) throw Object.assign(new Error('伏笔的主要归属章节必须落在本批范围内，其他铺垫或回收章节可跨范围引用'), { field_path: `threads[${value.threads.findIndex(thread => !requested.has(thread.primary_section_id!))}].primary_section_id` })
   return value
 }
 
 function instruction(task: Task, local = false): string {
   if (task.kind === 'overview') return '本次只产出全剧summary、ending、settings和covered_section_ids；settings整理原文明示的背景、规则、限制与例外，必须附section_ids，未知则空数组。，不输出人物表、时间线、伏笔表和不确定事项表。covered_section_ids必须恰好覆盖全部目录。结合全文尤其后半部判断最终状态；资料没有结局则如实说明。'
   if (task.kind === 'characters') return '本次只产出characters。完整覆盖part.target_names中的每个人名；可把有明确证据的别名放进同一个人物的aliases，不能根据名字相似合并身份。每个人名和别名必须在所引section_ids中有原文或目录证据，别名涉及其他章节时一并引用。' +
-    '人物name和aliases字段只填写真实姓名或称呼，不要添加职业、身份等后缀（如"林清晏(第七科实习调查员)"是错误的，应写name:"林清晏"，职业信息写在description中）。' +
+    '人物name和aliases字段只填写原文真实姓名或称呼，不要添加职业、身份、部门或职位。职业、身份、部门和职位统一写入roles，每个roles.text必须逐字来自原文并带对应section_ids；description只做基于这些证据的整理（如"林清晏(第七科实习调查员)"是错误的，应写name:"林清晏"，roles中保留原文身份）。' +
     '姓名与每个别名分别定位证据，不能仅引用主姓名出现的章节来替代别名来源；目录未列出某次称呼时仍以该章节原文为准。名称实际出现仅证明称呼存在。' +
     (local ? '同一身份关系须由已读原文明示，否则请求全文核实。' : '同一身份关系须结合完整原文确认。') +
     '其他批次的目录人物无需重复输出，但目标人物的跨章节别名必须保留，不能因属于其他批次而丢弃。' +
-    (task.include_additional_characters ? '这是首次人物任务，还须检查全文中目录漏记的人物，补充有明确原文证据的其他人物，必须引用实际包含该姓名的章节；不为补齐数量添加人物。' : '目录之外的其他独立人物由首次人物任务负责，不在本批新增。')
-  if (task.kind === 'characters_merge') return '本次只产出characters，归并part.merge_candidates中重复的人物表述。候选来自已校验任务，但同名或别名关系仍须依据已读原文确认；局部资料不足须needs_full_source请求扩读，不能把两个独立人物误合并。完整保留part.target_names中的所有姓名与别名及各自合法来源；只能使用这些名字。去重整理人物描述，完整保留身份、关系和关键状态事实，每份描述仍须不超过600字符，每个人物别名不超过8项。不要机械拼接导致超限，不得截断事实或随意丢弃别名；不能由原文支持的身份合并应纠正为独立人物。'
+    (task.include_additional_characters ? (task.section_ids ? '检查本批负责章节中目录漏记的人物。' : '这是首次人物任务，还须检查全文中目录漏记的人物，') + '补充有明确原文证据的其他人物，必须引用实际包含该姓名的章节；不为补齐数量添加人物。' : '目录之外的其他独立人物由首次人物任务负责，不在本批新增。')
+  if (task.kind === 'characters_merge') return '本次只产出characters，归并part.merge_candidates中重复的人物表述。候选来自已校验任务，但同名或别名关系仍须依据已读原文确认；局部资料不足须needs_full_source请求扩读，不能把两个独立人物误合并。完整保留part.target_names中的所有姓名与别名及各自合法来源；只能使用这些名字。完整合并roles及其section_ids，roles只保留原文逐字身份、职位、部门或职业，不要把roles转成aliases。去重整理人物描述，完整保留身份、关系和关键状态事实，每份描述仍须不超过600字符，每个人物别名不超过8项。不要机械拼接导致超限，不得截断事实或随意丢弃别名；不能由原文支持的身份合并应纠正为独立人物。'
   if (task.kind === 'timeline') return (task.scope_version === 2 ? '每条timeline必须返回primary_section_id，表示主要发生或披露的负责章节，必须在part.section_ids内且同时属于该条section_ids。section_ids可包含跨章辅助依据；不得用辅助引用冒充主要归属。兄弟任务的完整责任范围在sibling_coverage中，独立事件由主要归属任务产出。' : '') + '本次只产出timeline和covered_section_ids。covered_section_ids必须恰好等于part.section_ids，timeline须覆盖其中每个已有关键事件的章节并完整保留其关键事实，不能用覆盖ID代替事实梳理。【重要】目录中标记有events的章节必须在timeline的section_ids中至少被引用一次，不能遗漏任何有关键事件的章节。通读全剧后按剧情顺序写这些章节的事件、因果与人物状态变化，可在section_ids中引用其他章节说明前因后果；其他章节的独立事件不重复输出。'
   if (task.kind === 'uncertainties') return '本次只产出uncertainties。结合完整原文和完整目录确认真实不确定事项，尚未向角色或观众揭示但后文已经解释的身份、规则和伏笔不当成作者缺口。仅返回至少一个真实来源章节落在part.section_ids中的事项，可引用全剧其他章节说明最终状态。不虚构资料未提出的问题，不要求为纯设定案补写剧情或结局。'
-  return '本次只产出threads，结合完整原文与全部目录连接跨章节的伏笔和回收。仅返回至少一个真实铺垫或回收来源章节落在part.section_ids中的伏笔；其他章节起源的事项由其对应范围处理。setup记录铺垫，payoff记录原文明示的回收；没有回收则null，不能补写。section_ids保留实际铺垫和回收的来源，可跨本次范围引用后半部及结局，不能因返回范围限制遗漏远处回收。'
+  return '本次只产出threads，结合完整原文与全部目录连接跨章节的伏笔和回收。每条伏笔必须返回primary_section_id，表示主要铺垫或首次明确出现的章节，由该章节所属批次负责保存；section_ids保留全部铺垫、线索和回收章节，可跨批次引用。primary_section_id必须属于section_ids且落在part.section_ids中；不要用最终回收章节替代主要归属章节。setup记录铺垫，payoff记录原文明示的回收；没有回收则null，不能补写。'
 }
 
 /** Full source stays present once; repeated directory annotations are only a
@@ -196,7 +262,7 @@ export function compactSourceStoryMaterials(materials: Material[]): Material[] {
 }
 
 function partPrompt(task: Task, source: Source, materials: Material[],
-  failure: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]['failure'], context?: ScriptCharacterSourceContext, compact = false, evidenceInput?: ReturnType<typeof sourceStoryEvidenceInput>): string {
+  failure: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]['failure'], context?: ScriptCharacterSourceContext, compact = false, evidenceInput?: ReturnType<typeof sourceStoryEvidenceInput>, siblingTasks?: Task[], normalizedSource?: ScriptSourceAnalysis['normalized_source']): string {
   const taskInstruction = evidenceInput ? instruction(task, !!context)
     .replaceAll('完整原文', '已提供原文证据').replaceAll('完整目录', '位置索引').replaceAll('全部目录', '位置索引')
     .replaceAll('通读全剧后', '核对已读证据并在资料不足时扩读后').replaceAll('结合全文', '结合已读证据')
@@ -213,8 +279,9 @@ function partPrompt(task: Task, source: Source, materials: Material[],
     `【全剧整合资料】\n${JSON.stringify({ final: false, complete_source: !context && !evidenceInput, part: task,
       source: context || evidenceInput ? { filename: source.filename, total_length: source.content.length } : source,
       ...(evidenceInput ? { evidence_input: evidenceInput } : {}),
+      ...(normalizedSource ? { normalized_source: normalizedSource.flatMap(chunk => chunk.spans || []) } : {}),
       materials: evidenceInput ? [] : context ? materials.map(material => ({ covered_section_ids: material.covered_section_ids, section: { id: material.section.id, offset: material.section.offset, length: material.section.length, title: material.section.title, episode_number: material.section.episode_number } })) : compact ? compactSourceStoryMaterials(materials) : materials,
-      ...(task.scope_version === 2 ? { sibling_coverage: sourceStoryTasks({ sections: materials.map(m => m.section) } as unknown as ScriptSourceAnalysis, false, true).filter(item => item.kind === 'timeline').map(item => ({ key: item.key, section_ids: item.section_ids })) } : {}),
+      ...(task.scope_version === 2 ? { sibling_coverage: (siblingTasks ?? sourceStoryTasks({ sections: materials.map(m => m.section) } as unknown as ScriptSourceAnalysis, false, true)).filter(item => item.kind === 'timeline').map(item => ({ key: item.key, section_ids: item.section_ids })) } : {}),
       ...(context ? { character_context: context, knowledge: knowledgeContext(materials.map(m => m.section) as unknown as ScriptSourceAnalysis['sections'], scriptSourcePassages(source.content).flatMap(p => p.units)) } : {}), ...(failure ? { previous_failure: failure } : {}) })}`
 }
 
@@ -232,7 +299,7 @@ function characterClusters(parts: Array<z.infer<typeof charactersSchema>>): Arra
 
 function distinctCharacters(cluster: ScriptSourceStory['characters']): ScriptSourceStory['characters'] {
   const fingerprint = (item: ScriptSourceStory['characters'][number]) => JSON.stringify([
-    nameKey(item.name), item.aliases.map(nameKey).sort(), item.description.trim(), [...item.section_ids].sort((a, b) => a - b),
+    nameKey(item.name), item.aliases.map(nameKey).sort(), item.roles || [], item.description.trim(), [...item.section_ids].sort((a, b) => a - b),
   ])
   return [...new Map(cluster.map(item => [fingerprint(item), item])).values()]
 }
@@ -269,24 +336,36 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const legacyTasks = sourceStoryTasks(state, true)
   const isLegacyCheckpoint = state.story_work?.input_hash === legacyInputHash && Array.isArray(state.story_work.tasks) &&
     JSON.stringify(state.story_work.tasks.slice(0, legacyTasks.length).map(task => task?.key)) === JSON.stringify(legacyTasks.map(task => task.key))
-  const evidenceMode = !state.story_work || state.story_work.policy === 'source-story-v7'
+  const scopedThreads = (!state.story_work && state.analysis_mode === 'extract') || state.story_work?.policy === 'source-story-v8'
+  const evidenceMode = !state.story_work || state.story_work.policy === 'source-story-v7' || scopedThreads
   const compact = evidenceMode || state.story_work?.policy === 'source-story-v6'
   const enhanced = compact || state.story_work?.policy === 'source-story-v5'
-  const tasks = sourceStoryTasks(state, isLegacyCheckpoint, enhanced)
-  // Preserve legacy full results; new scoped results also bind their package
-  // below, without invalidating unrelated completed work.
-  const inputHash = isLegacyCheckpoint ? legacyInputHash : createHash('sha256').update(JSON.stringify([evidenceMode ? 'source-story-parts-v7' : compact ? 'source-story-parts-v6' : enhanced ? 'source-story-parts-v5' : 'source-story-parts-v4', state.source_version, source, state.sections])).digest('hex')
+  const policy = scopedThreads ? 'v8' : evidenceMode ? 'v7' : compact ? 'v6' : enhanced ? 'v5' : 'v4'
+  const hashPlan = (version?: number) => createHash('sha256').update(JSON.stringify([
+    'source-story-parts-' + policy, ...(version === undefined ? [] : [version]), state.source_version, source, state.sections,
+  ])).digest('hex')
+  const savedHash = state.story_work?.input_hash
+  const taskPlanVersion = state.story_work
+    ? state.story_work.plan_version ?? (savedHash === hashPlan(2) ? 2 : 1)
+    : scopedThreads && (state.story_fact_policy === 'evidence-first' || source.content.length > 32_000) ? 5 : 2
+  const tasks = sourceStoryTasks(state, isLegacyCheckpoint, enhanced, scopedThreads, taskPlanVersion)
+  const inputHash = isLegacyCheckpoint ? legacyInputHash
+    : taskPlanVersion === 1 && savedHash !== hashPlan(1) ? hashPlan() : hashPlan(taskPlanVersion)
   if (state.story_work?.input_hash !== inputHash || !Array.isArray(state.story_work.tasks) ||
     JSON.stringify(state.story_work.tasks.slice(0, tasks.length).map(task => task?.key)) !== JSON.stringify(tasks.map(task => task.key))) {
-    state.story_work = { ...(enhanced ? { policy: evidenceMode ? 'source-story-v7' as const : compact ? 'source-story-v6' as const : 'source-story-v5' as const } : {}), input_hash: inputHash, tasks: tasks.map(task => ({ key: task.key })) }
+    delete state.story_pending_roles
+    state.story_work = { ...(enhanced ? { policy: scopedThreads ? 'source-story-v8' as const : evidenceMode ? 'source-story-v7' as const : compact ? 'source-story-v6' as const : 'source-story-v5' as const } : {}),
+      ...(taskPlanVersion >= 2 ? { plan_version: taskPlanVersion, evidence_pack_version: state.story_work ? state.story_work.evidence_pack_version ?? 1 : 2 } : {}), input_hash: inputHash, tasks: tasks.map(task => ({ key: task.key })) }
     persist()
   }
   const checkpoint = state.story_work
   // A saved complete sibling can be checked locally even while another task
   // has an unknown delivery. Do not dispatch queued siblings during this pass.
   const localValidationOnly = isLocalModelReplayOnly()
-  const localReplayOnly = checkpoint.tasks.some(task => task.result === undefined &&
-    sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response')
+  const deliveryUnknown = (task: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]) =>
+    task.result === undefined && sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response'
+  const interruptedTasks = checkpoint.tasks.filter(deliveryUnknown)
+  const hasUnknownDelivery = () => interruptedTasks.some(deliveryUnknown)
   const pendingRequest = () => {
     const unknown = checkpoint.tasks.some(task => task.result === undefined &&
       sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response')
@@ -297,27 +376,65 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     })
   }
   const evidence = createSourceCharacterEvidence(state, source)
+  const evidenceFirst = state.story_fact_policy === 'evidence-first'
+  const facts = state.story_fact_policy
+    ? createScriptSourceFactWorkflow(state, source.content, generate, persist, signal, hasUnknownDelivery, evidence) : undefined
+  const roleReferences = new Map(facts ? evidence.roleReferences().map(unit => [unit.unit_id, unit.section_id]) : [])
+  const referencesByTask = new Map<string, Map<string, number>>()
   const results: Result[] = []
   const completeTaskImpl = async (task: Task, index: number): Promise<Result> => {
     signal.throwIfAborted()
     let saved = checkpoint.tasks.find(item => item?.key === task.key)
     if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved); persist() }
-    if (localReplayOnly && saved.result === undefined && !generate.readCompleted &&
+    // An explicit extraction recovery must issue a fresh request for pending
+    // tasks. Include the round only for tasks without a validated result so
+    // completed siblings keep their original replay identity.
+    const retryRound = state.story_retry_by_task ? saved.retry_round : state.automatic_recovery_round
+    const requestTask: Task = saved.result === undefined && retryRound
+      ? { ...task, recovery_round: retryRound }
+      : task
+    if (hasUnknownDelivery() && saved.result === undefined && !generate.readCompleted &&
       (!sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).saved ||
         sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response === 'unknown_response')) throw pendingRequest()
-    // Cross-chapter synthesis must see the complete manuscript. Timeline
-    // batches can remain section-scoped because ownership is chronological.
-    // Threads and uncertainties need distant setup/payoff and final-state
-    // evidence, so section batches only partition their output ownership.
-    const usesEvidence = evidenceMode && (task.kind === 'timeline' ||
-      task.kind === 'characters' && !task.include_additional_characters || task.kind === 'characters_merge')
-    const evidenceInput = () => usesEvidence ? sourceStoryEvidenceInput(state, source, task, saved!.evidence_expansion?.section_ids) : undefined
+    // Scoped tasks can request distant evidence through the global locator index.
+    const localThreadEvidence = (scopedThreads || state.story_work?.policy === 'source-story-v7' && saved.scoped_retry === true) &&
+      (task.kind === 'threads' || task.kind === 'uncertainties')
+    const overviewEvidence = taskPlanVersion >= 4 && task.kind === 'overview'
+    const overviewMap = overviewEvidence ? compactSourceStoryMaterials(materials).map(item => ({
+      ...item.section, knowledge: item.covered_section_ids.flatMap(id => (state.sections[id]?.knowledge || [])
+        .map(({ kind, statement, status }) => ({ section_id: id, kind, statement, status }))),
+    })) : undefined
+    const usesEvidence = evidenceMode && (overviewEvidence || task.kind === 'timeline' ||
+      task.kind === 'characters' && (!task.include_additional_characters || task.section_ids !== undefined) || task.kind === 'characters_merge' ||
+      localThreadEvidence)
+    // Keep persisted request identities stable for work created before version 2.
+    const compactMerge = usesEvidence && task.kind === 'characters_merge' && checkpoint.evidence_pack_version === 2
+    let cachedEvidence: { expansion: typeof saved.evidence_expansion; input: ReturnType<typeof sourceStoryEvidenceInput> } | undefined
+    const evidenceInput = () => {
+      if (!usesEvidence) return
+      const expansion = saved!.evidence_expansion
+      if (cachedEvidence && cachedEvidence.expansion === expansion) return cachedEvidence.input
+      const evidence = sourceStoryEvidenceInput(state, source, task, expansion?.section_ids, taskPlanVersion >= 5, compactMerge)
+      if ((localThreadEvidence || overviewEvidence) &&
+        evidence.source_ranges.reduce((size, range) => size + range.length, 0) > 48_000) {
+        throw Object.assign(new Error('本批原文证据超过 4.8 万字符，需要缩小核对范围。'), {
+          code: 'source_story_evidence_scope_limit', statusCode: 422, delivery: 'not_sent',
+        })
+      }
+      cachedEvidence = { expansion, input: evidence }
+      return evidence
+    }
     const requestedEvidenceSchema = z.object({ needs_section_ids: z.array(z.number().int().min(0)).min(1).max(1000), reason: z.string().min(1).max(600) }).strict()
+    const selectionRetry = () => localThreadEvidence && !saved!.evidence_expansion ? saved!.evidence_selection_retry : undefined
     const parseExpansion = (input: unknown) => {
       if (!usesEvidence || !input || typeof input !== 'object' || !('needs_section_ids' in input)) return
       const value = requestedEvidenceSchema.parse(input), read = evidenceInput()!.selected_section_ids
-      if (saved.evidence_expansion || value.needs_section_ids.some(id => !state.sections[id]) || value.needs_section_ids.every(id => read.includes(id))) throw new Error('扩读范围无效或一次扩读已用尽；保留请求，不猜测缺失事实')
-      return value
+      if (saved.evidence_expansion) throw new Error('本批已完成一次原文补读，仍需要更多证据。')
+      if (value.needs_section_ids.some(id => !state.sections[id]) || value.needs_section_ids.every(id => read.includes(id))) {
+        throw Object.assign(new Error('补读申请包含无效章节编号，或未指定尚未读取的章节。'), { code: 'source_evidence_selection_invalid' })
+      }
+      const ids = [...new Set([...(selectionRetry()?.ids || []), ...value.needs_section_ids])].filter(id => !read.includes(id))
+      return { ...value, needs_section_ids: ids }
     }
     const overview = results[0] as z.infer<typeof overviewSchema> | undefined
     const discovery = results[1] as z.infer<typeof charactersSchema> | undefined
@@ -328,7 +445,12 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         enabled: process.env.VIDEO_STUDIO_SCRIPT_CHARACTER_CONTEXT !== '0' && process.env.VIDEO_STUDIO_SCRIPT_TARGETED_CONTEXT !== '0',
       }) : undefined
     const scoped = context?.mode === 'targeted' ? context : undefined
-    const fullHash = createHash('sha256').update(JSON.stringify(['whole-source-v1', inputHash, task])).digest('hex')
+    const hashFullContext = (boundTask: Task) => createHash('sha256').update(JSON.stringify(['whole-source-v1', inputHash, boundTask])).digest('hex')
+    const stableFullHash = hashFullContext(task)
+    const fullHash = hashFullContext(requestTask)
+    const priorRoundFullHash = retryRound && hashFullContext({ ...task, recovery_round: retryRound })
+    const compatibleFullContext = saved.context?.input_hash === fullHash || saved.result !== undefined &&
+      (saved.context?.input_hash === stableFullHash || saved.context?.input_hash === priorRoundFullHash)
     const fullContext = { strategy: 'whole-source-v1' as const, input_hash: fullHash }
     const desiredContext = scoped ? { strategy: 'character-evidence-v1' as const, input_hash: scoped.context_hash } : fullContext
     if (saved.recovery && (task.kind !== 'characters' || task.target_names!.length <= 1)) {
@@ -345,14 +467,14 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     // checkpoint. New local results must match their exact current package.
     const compatible = !saved.context || (saved.context.strategy === 'character-evidence-v1'
       ? !!scoped && saved.context.input_hash === scoped.context_hash
-      : saved.context.strategy === 'whole-source-v1' && saved.context.input_hash === fullHash &&
+      : saved.context.strategy === 'whole-source-v1' && compatibleFullContext &&
         (saved.result !== undefined || !saved.context.fallback_from_hash || saved.context.fallback_from_hash === scoped?.context_hash))
     if (!compatible) { delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist() }
     let useScoped = !!scoped && (saved.context?.strategy === 'character-evidence-v1' || !saved.context && saved.result === undefined)
     let value: Result | undefined
     if (saved.result !== undefined) {
       try {
-        value = validatePart(task, saved.result, state, evidence, tasks)
+        value = validatePart(task, saved.result, state, evidence, tasks, { deferFacts: !!facts })
         if (useScoped) validateCharacterScope(value as z.infer<typeof charactersSchema>, scoped!)
         reportModelResult({ phase: 'structure', status: 'valid', task_key: task.key, reused_items: 1, request_category: 'local_reuse', repair_type: 'local_reuse' })
       }
@@ -361,11 +483,162 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     const schema = task.kind === 'overview' ? overviewSchema : task.kind === 'characters' || task.kind === 'characters_merge' ? charactersSchema
       : task.kind === 'timeline' ? timelineSchema : task.kind === 'threads' ? threadsSchema : uncertaintiesSchema
     const candidateHash = (local: boolean) => createHash('sha256').update(JSON.stringify([
-      'source-story-part-output-v1', state.source_version, state.model_id, state.configuration_hash, inputHash, task,
+      'source-story-part-output-v1', state.source_version, state.model_id, state.configuration_hash, inputHash, requestTask,
       local ? scoped!.context_hash : fullHash, ...(usesEvidence ? [saved.evidence_expansion?.section_ids || []] : []),
+      ...(compactMerge ? ['merge-evidence-pack-v2'] : []),
     ])).digest('hex')
     const normalization = task.kind === 'uncertainties'
       ? (input: unknown) => normalizeSourceUncertainties(input, task.section_ids!, state.sections.length) : undefined
+    const localRepairOptions = (candidate: NonNullable<typeof saved.output_candidate>) => {
+      if (evidenceMode) {
+        const cp = candidate.checkpoint, frozen = cp.correction_request
+        const repairs = (frozen?.contract.schema.properties as { repairs?: { properties?: object } } | undefined)?.repairs?.properties
+        const legacyRoleRepair = !!repairs && Object.keys(repairs).some(key => /^characters_\d+_aliases$/.test(key)) &&
+          !Object.keys(repairs).some(key => /^characters_\d+_roles$/.test(key))
+        return { localRepairOnly: true, planLocalRepair: storyPartLocalRepair(schema, state.sections.length, evidenceInput() || source, {
+          legacyRoleRepair, rejectLegacyRoleRepair: legacyRoleRepair && !cp.correction_started && !cp.correction,
+        }) }
+      }
+      if (task.kind === 'timeline' && task.scope_version === 2) return { planLocalRepair: (candidate: unknown) => planTimelineLocalRepair(candidate, task, state.sections.length, source) }
+      if (task.kind === 'threads' || task.kind === 'uncertainties') return { planLocalRepair: storyPartLocalRepair(schema, state.sections.length, source) }
+      return {}
+    }
+    const characterTask = task.kind === 'characters' || task.kind === 'characters_merge'
+    const roleSections = (local: boolean) => usesEvidence ? new Set(evidenceInput()!.selected_section_ids)
+      : local ? new Set(scoped!.selected_section_ids) : undefined
+    const requestInput = (local: boolean, candidate: NonNullable<typeof saved.output_candidate>) => {
+      const evidencePackage = evidenceInput()
+      const retry = selectionRetry()
+      const choices = candidate.constrained_evidence_selection && evidencePackage
+        ? evidencePackage.position_index.filter(item => !evidencePackage.selected_section_ids.includes(item.id))
+          .map(({ id, title, episode_number }) => ({ section_id: id, title, episode_number }))
+        : undefined
+      const constrained = choices?.length
+        ? requestedEvidenceSchema.extend({ needs_section_ids: z.array(z.literal(choices.map(item => item.section_id))).min(1).max(choices.length) })
+        : requestedEvidenceSchema
+      const expansionAllowed = usesEvidence && (choices === undefined || choices.length > 0)
+      const responseSchema = (local ? scopedCharactersSchema : retry ? requestedEvidenceSchema
+        : expansionAllowed ? z.union([schema, requestedEvidenceSchema]) : schema) as z.ZodType<Result>
+      let prompt = partPrompt(requestTask, source, materials, candidate.previous_failure, local ? scoped : undefined, compact, evidencePackage, taskPlanVersion >= 3 ? tasks : undefined, compactMerge ? undefined : state.normalized_source)
+      if (taskPlanVersion >= 5 && localThreadEvidence) {
+        prompt = '每项只写判断所需的事实，避免复述背景和重复同一条目。保留关键限定条件及原文引用。\n' + prompt
+      }
+      if (overviewMap) {
+        const marker = '【全剧整合资料】\n'
+        const index = prompt.lastIndexOf(marker)
+        const payload = JSON.parse(prompt.slice(index + marker.length))
+        const { position_index: _positionIndex, facts: _facts, ...sourceEvidence } = payload.evidence_input
+        prompt = prompt.slice(0, index) +
+          '全剧概览以 source_map 中已保存的各段摘要、事件和设定为基础。可引用这些条目的章节；涉及摘要未证实的身份、规则、因果或结局时，先用 needs_section_ids 补读原文。\n' +
+          marker + JSON.stringify({ ...payload, evidence_input: sourceEvidence, source_map: overviewMap })
+      }
+      if (choices) {
+        const marker = '【全剧整合资料】\n'
+        const index = prompt.lastIndexOf(marker)
+        const payload = JSON.parse(prompt.slice(index + marker.length))
+        prompt = prompt.slice(0, index) +
+          '补读只能从 unread_sections 的 section_id 选择。episode_number 是集数，不能作为目录编号使用。\n' +
+          (retry ? '只修正上一份补读申请，返回需要补读的真实目录编号及原因。保留的有效编号由程序合并。\n' : '') +
+          marker + JSON.stringify({ ...payload, unread_sections: choices, ...(retry ? { previous_evidence_selection: retry } : {}) })
+      }
+      if (!candidate.role_reference_input) {
+        const wireSchema = retry ? constrained : choices && expansionAllowed ? z.union([schema, constrained]) : responseSchema
+        return { responseSchema, prompt, wireSchema, normalize: normalization }
+      }
+      const roleCatalog = evidence.roleReferences(roleSections(local))
+      const wire = (local ? scopedCharactersSchema : charactersSchema).extend({ characters: z.array(characterRoleReferenceSchema).max(200) })
+      const wireSchema = usesEvidence ? z.union([wire, requestedEvidenceSchema]) : wire
+      const marker = '【全剧整合资料】\n'
+      const index = prompt.lastIndexOf(marker)
+      const payload = JSON.parse(prompt.slice(index + marker.length))
+      const withReferences = prompt.slice(0, index) +
+        '身份roles.text允许使用保留原事实的简称。优先用unit_id选择原文人物身份依据，程序校验并推导章节。\n' +
+        marker + JSON.stringify({ ...payload, role_references: roleCatalog })
+      const normalize = (raw: unknown) => {
+        if (!raw || typeof raw !== 'object' || !('characters' in raw) || !Array.isArray(raw.characters)) return raw
+        return { ...raw, characters: raw.characters.map(character => ({
+          ...character, ...(Array.isArray(character?.roles) ? { roles: character.roles.map((role: { text: string; unit_id?: number }) => {
+            if (role?.unit_id === undefined || typeof role.text !== 'string') return role
+            const { unit_id, text } = role
+            const cited = typeof character.name === 'string' && Array.isArray(character.aliases) &&
+              character.aliases.every((alias: unknown) => typeof alias === 'string')
+              ? evidence.locateRole(character, { text, section_ids: [] }, roleSections(local), unit_id) : undefined
+            const section = cited?.section_id ?? (facts ? roleReferences.get(unit_id) : undefined)
+            if (section === undefined || roleSections(local) && !roleSections(local)!.has(section)) return role
+            const normalized = { text, section_ids: [section] }
+            if (facts) {
+              const references = referencesByTask.get(task.key) || new Map<string, number>()
+              references.set(JSON.stringify([character.name, text, normalized.section_ids]), unit_id)
+              referencesByTask.set(task.key, references)
+            }
+            return normalized
+          }) } : {}),
+        })) }
+      }
+      return { responseSchema, prompt: withReferences, wireSchema, normalize }
+    }
+    let pendingRoles: ScriptSourceCharacterEvidenceIssue[] = []
+    const validateResponse = (input: Result, local: boolean, legacyRoleCheck = false, retainPendingRoles = false) => {
+      pendingRoles = []
+      if (usesEvidence && !overviewEvidence) {
+        const read = new Set(task.kind === 'timeline'
+          ? state.sections.map((_, id) => id)
+          : evidenceInput()!.selected_section_ids)
+        const items = Object.values(input as object).flat().filter(v => v && typeof v === 'object' && 'section_ids' in v) as Array<{ section_ids: number[] }>
+        const outOfRange = items.flatMap((v, index) => {
+          const invalid = v.section_ids.filter(id => !read.has(id))
+          return invalid.length ? [{ index, item: v, invalid_ids: invalid }] : []
+        })
+        if (outOfRange.length) {
+          const firstBad = outOfRange[0]!
+          const field = task.kind === 'characters_merge' ? 'characters' : task.kind
+          throw Object.assign(new Error(`整合引用包含尚未读取的原文；必须先明确请求扩读。已提供章节ID：${[...read].slice(0, 5).join(',')}${read.size > 5 ? '等' : ''}；越界引用：${firstBad.invalid_ids.slice(0, 3).join(',')}${firstBad.invalid_ids.length > 3 ? '等' : ''}`), {
+            code: 'source_evidence_out_of_range',
+            sourceEvidenceRangeIssue: { field, indices: outOfRange.map(v => v.index), provided_section_ids: [...read], items: outOfRange.map(v => ({ index: v.index, invalid_ids: v.invalid_ids, item: v.item })) },
+          })
+        }
+      }
+      if (local) {
+        const envelope = input as z.infer<typeof scopedCharactersSchema>
+        if (envelope.needs_full_source) throw new CharacterScopeRequired(envelope.reason || '人物资料不足，需要全文核实')
+        validateCharacterScope(envelope, scoped!)
+      }
+      const allowedRoleSections = usesEvidence && evidenceInput()
+        ? new Set(evidenceInput()!.selected_section_ids)
+        : local ? new Set(scoped!.selected_section_ids) : undefined
+      const validated = validatePart(task, local ? { characters: (input as z.infer<typeof charactersSchema>).characters } : input,
+        state, evidence, tasks, { sections: allowedRoleSections, legacy: legacyRoleCheck, deferFacts: !!facts,
+          ...(retainPendingRoles ? { pending: pendingRoles } : {}) })
+      if ('characters' in input && 'characters' in validated) {
+        if (local) validateCharacterScope({ ...input, characters: validated.characters } as z.infer<typeof scopedCharactersSchema>, scoped!)
+        input.characters = validated.characters
+      }
+    }
+    // A previous bounded retry may have saved a complete candidate before a
+    // later retry replaced the active checkpoint with malformed bytes. Replay
+    // those immutable bytes locally before buying another model request.
+    if (!value && saved.retry_history?.length && characterTask &&
+      sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response !== 'unknown_response') {
+      for (const history of [...saved.retry_history].reverse()) {
+        const raw = history.candidate?.raw
+        if (!raw) continue
+        try {
+          const candidate = { context_hash: candidateHash(false), checkpoint: history.candidate! }
+          const request = requestInput(false, candidate)
+          const parsed = completeStructuredRoot(raw, { allowFenceExplanation: true })?.value
+          const normalized = request.normalize?.(parsed) ?? parsed
+          const checked = (request.responseSchema as z.ZodType<Result>).parse(normalized)
+          validateResponse(checked, false)
+          value = checked
+          saved.result = checked
+          delete saved.failure
+          delete saved.output_candidate
+          delete saved.output_checkpoint
+          persist()
+          break
+        } catch { /* Try the next immutable candidate, then use normal recovery. */ }
+      }
+    }
     if (!value && (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
       const candidates = retained ? [retained] : []
@@ -390,32 +663,35 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       for (const candidate of candidates) {
         let failure: unknown
+        let replayAttempt = 1
         try {
-          value = await generateStructuredOutput(`script_source_story_${task.kind}`,
-            (useScoped ? scopedCharactersSchema : usesEvidence ? z.union([schema, requestedEvidenceSchema]) : schema) as z.ZodType<Result>, generate,
-            partPrompt(task, source, materials, candidate.previous_failure, useScoped ? scoped : undefined, compact, evidenceInput()), {
+          const input = requestInput(useScoped, candidate)
+          value = await generateStructuredOutput(`script_source_story_${task.kind}`, input.responseSchema, generate, input.prompt, {
               signal, completedOnly: true, checkpoint: candidate.checkpoint, preserveInputIdentity: true, localRepairOnly: evidenceMode,
               context: { ...currentModelRequestContext(), policy: currentModelRequestContext()?.policy || modelTaskPolicies.generation, resultDetails: { task_key: task.key, section_ids: task.section_ids || [], request_category: 'local_reuse' } },
-              ...sourceStructuredPolicy(evidenceMode), normalize: normalization,
+              ...sourceStructuredPolicy(evidenceMode), ...localRepairOptions(candidate), requestSchema: input.wireSchema, normalize: input.normalize,
               persistCheckpoint: () => {
                 // An exact completed response is durable even when its schema
                 // or syntax fails. Do not retain an empty historical probe.
                 if (candidate.checkpoint.raw !== undefined) { saved.output_candidate = candidate; persist() }
               },
+              onAttempt: attempt => { replayAttempt = attempt },
               validate: input => {
                 const expansion = parseExpansion(input); if (expansion) throw new EvidenceExpansionRequested(expansion)
-                if (useScoped) {
-                  const envelope = input as z.infer<typeof scopedCharactersSchema>
-                  if (envelope.needs_full_source) throw new CharacterScopeRequired(envelope.reason || '人物资料不足，需要全文核实')
-                  validateCharacterScope(envelope, scoped!)
-                }
-                validatePart(task, useScoped ? { characters: (input as z.infer<typeof charactersSchema>).characters } : input, state, evidence, tasks)
+                const spent = !!candidate.checkpoint.correction
+                const original = candidate.checkpoint.raw === candidate.checkpoint.original_raw
+                validateResponse(input, useScoped, spent && original && !candidate.role_reference_input && replayAttempt === 1, spent && replayAttempt > 1)
               },
             })
           if (useScoped) value = { characters: (value as z.infer<typeof charactersSchema>).characters }
+          if (referencesByTask.has(task.key)) saved.fact_role_units = [...referencesByTask.get(task.key)!]
           archiveStorySyntax(state, task.key, candidate.checkpoint)
           if (task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties') value = retainSourceScopeTransfers(state, task, value, tasks) as Result
           saved.result = value
+          if (saved.context?.strategy === 'whole-source-v1') saved.context.input_hash = stableFullHash
+          if (pendingRoles.length || state.story_pending_roles?.some(item => item.task_key === task.key)) {
+            state.story_pending_roles = [...(state.story_pending_roles || []).filter(item => item.task_key !== task.key), ...pendingRoles]
+          }
           if (!candidate.checkpoint.correction_started || candidate.checkpoint.correction) delete saved.output_candidate
           delete saved.output_checkpoint; delete saved.failure; delete saved.recovery
           persist()
@@ -433,18 +709,26 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         // checkpoint. Only untouched initial bytes can resume this instruction;
         // pending/spent correction envelopes never grant an expansion.
         if (usesEvidence && candidate.checkpoint.raw !== undefined && !candidate.checkpoint.correction && !candidate.checkpoint.correction_started && !candidate.checkpoint.correction_request) {
-          try { const request = parseExpansion(JSON.parse(candidate.checkpoint.original_raw || candidate.checkpoint.raw)); if (request) failure = new EvidenceExpansionRequested(request) } catch { /* original validation failure remains authoritative */ }
+          try {
+            const raw = JSON.parse(candidate.checkpoint.original_raw || candidate.checkpoint.raw)
+            const request = parseExpansion(raw?.result ?? raw)
+            if (request) failure = new EvidenceExpansionRequested(request)
+          } catch { /* original validation failure remains authoritative */ }
         }
         if (failure instanceof EvidenceExpansionRequested && failure.request) {
           saved.evidence_expansion = { reason: failure.request.reason, section_ids: [...new Set(failure.request.needs_section_ids)].sort((a,b) => a-b), checkpoint: structuredClone(candidate.checkpoint) }
           delete saved.output_candidate; delete saved.failure; persist(); break
         }
         if (failure instanceof CompletedOutputReplayMiss) {
-          if (candidate.checkpoint.raw !== undefined) break // resume only its unfinished correction
+          if (candidate.checkpoint.raw !== undefined) {
+            if (localValidationOnly) throw failure
+            break // resume only its unfinished correction
+          }
           continue
         }
         if (isStructuredOutputError(failure)) {
           saved.failure = { message: failure.message.slice(0, 3000),
+            ...rejectedSourceStoryResponse(saved, failure),
             ...('code' in failure && typeof failure.code === 'string' ? { code: failure.code } : {}),
             ...(saved.failure?.evidence ? { evidence: saved.failure.evidence } : {}) }
           persist()
@@ -457,7 +741,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
     }
     if (!value) {
-      if (localReplayOnly) throw pendingRequest()
+      if (hasUnknownDelivery()) throw pendingRequest()
       // A legacy full result that fails validation can adopt the current
       // package; a recorded fallback always resumes directly with full source.
       if (!saved.context) { saved.context = desiredContext; useScoped = !!scoped; persist() }
@@ -509,7 +793,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             } })
             const envelope = (items: unknown[]) => ({ [listKey]: items, ...(task.kind === 'timeline' ? { covered_section_ids: task.section_ids } : {}) })
             const items = await generatePagedReviewItems({ id: `source-story:${task.key}:pages`, name: `script_source_story_${task.kind}`, itemSchema,
-              prompt: partPrompt(task, source, materials, undefined, undefined, compact, evidenceInput()) + '\n【列表输出分页】只将本任务的完整条目分批返回；完整原稿和跨章规则仍有效，最终覆盖校验保持不变。',
+            prompt: partPrompt(requestTask, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source) + '\n【列表输出分页】只将本任务的完整条目分批返回；完整原稿和跨章规则仍有效，最终覆盖校验保持不变。',
               generate, signal: stepSignal, steps, maxItems, syntaxRecovery: true, localRepairOnly: evidenceMode,
               initialItems: recoverArrayStream(partialText, listKey).map(item => itemSchema.parse(item)),
               validateItem: item => assertIds(state, [item as { section_ids: number[] }]),
@@ -523,13 +807,17 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             let expansion: z.infer<typeof requestedEvidenceSchema> | undefined
             const binding = candidateHash(local)
             if (saved.output_candidate?.context_hash !== binding) {
+              const lastRetry = saved.retry_history?.at(-1)
+              const previousFailure = saved.failure || (retryRound && (lastRetry?.rejected_response || lastRetry?.code === 'source_character_coverage_missing') && lastRetry.message
+                ? { message: lastRetry.message } : undefined)
               saved.output_candidate = { context_hash: binding,
-                ...(saved.failure ? { previous_failure: structuredClone(saved.failure) } : {}), checkpoint: {} }
+                ...(characterTask && evidenceMode ? { role_reference_input: true } : {}),
+                ...(localThreadEvidence && !saved.evidence_expansion ? { constrained_evidence_selection: true } : {}),
+                ...(previousFailure ? { previous_failure: structuredClone(previousFailure) } : {}), checkpoint: {} }
               persist()
             }
             const retained = saved.output_candidate
-            const requestSchema = (local ? scopedCharactersSchema : usesEvidence ? z.union([schema, requestedEvidenceSchema]) : schema) as z.ZodType<Result>
-            const requestPrompt = partPrompt(task, source, materials, retained.previous_failure, local ? scoped : undefined, compact, evidenceInput())
+            const { responseSchema: requestSchema, prompt: requestPrompt, wireSchema, normalize } = requestInput(local, retained)
             const correctionAvailable = !retained.checkpoint.correction && !retained.checkpoint.correction_started
             let formatRound = 0
             const initialGenerate: StructuredGenerator = (prompt, contract, context) => {
@@ -541,7 +829,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                 cp.raw !== undefined && cp.original_raw === cp.raw && !cp.initial_started && !cp.correction && frozen &&
                 cp.correction_started?.input_hash === frozen.input_hash &&
                 frozen.input_hash === createHash('sha256').update(JSON.stringify([prompt, contract])).digest('hex')) {
-                const initial = initialStructuredOutputRequest(`script_source_story_${task.kind}`, requestSchema, requestPrompt)
+                const initial = initialStructuredOutputRequest(`script_source_story_${task.kind}`, wireSchema, requestPrompt)
                 if (cp.input_hash === initial.input_hash && frozen.base_input_hash === initial.input_hash)
                   return withDerivedSourceCorrectionRequest({ task_key: task.key, candidate_hash: binding,
                     base_input_hash: initial.input_hash, initial_request_key: sourceDispatchRequestKey(state.model_id, initial.prompt, initial.contract),
@@ -555,47 +843,21 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               requestSchema, initialGenerate, requestPrompt, {
                 signal: stepSignal, checkpoint: retained.checkpoint, persistCheckpoint: persist, preserveInputIdentity: true,
                 context: { ...currentModelRequestContext(), policy: currentModelRequestContext()?.policy || modelTaskPolicies.generation,
-                  resultDetails: { task_key: task.key, section_ids: task.section_ids || [], request_category: local || usesEvidence ? 'targeted' : 'full_source', input_source_chars: evidenceInput()?.source_ranges.reduce((n, r) => n + r.content.length, 0) ?? (local ? scoped!.coverage.selected_length : source.content.length), input_index_chars: JSON.stringify(evidenceInput()?.position_index || []).length, evidence_expanded: !!saved.evidence_expansion },
+                  resultDetails: { task_key: task.key, section_ids: task.section_ids || [], request_category: local || usesEvidence ? 'targeted' : 'full_source', input_source_chars: evidenceInput()?.source_ranges.reduce((n, r) => n + r.content.length, 0) ?? (local ? scoped!.coverage.selected_length : source.content.length), input_index_chars: JSON.stringify(overviewMap || evidenceInput()?.position_index || []).length, evidence_expanded: !!saved.evidence_expansion,
+                    ...(retryRound && { attempt: retryRound, recovery_type: 'unit_resume' as const }) },
                 },
                 recoveryContext: {
                   evidenceFingerprint: evidenceInput()?.source_ranges.map(({ offset, length }) => [offset, length]),
                   upstreamVersions: { source_version: state.source_version },
+                  reuseUndispatchedReservation: saved.failure?.code === 'source_request_sibling_pending' &&
+                    hasSourceStoryCorrectionContinuation(state, saved),
                 },
-                guardInitialDispatch: true, ...sourceStructuredPolicy(evidenceMode), normalize: normalization,
-                ...(evidenceMode ? { localRepairOnly: true, planLocalRepair: storyPartLocalRepair(schema, state.sections.length, evidenceInput() || source) } : task.kind === 'timeline' && task.scope_version === 2 ? { planLocalRepair: (candidate: unknown) => planTimelineLocalRepair(candidate, task, state.sections.length, source) } : {}),
+                guardInitialDispatch: true, ...sourceStructuredPolicy(evidenceMode), ...localRepairOptions(retained), requestSchema: wireSchema, normalize,
                 onAttempt: attempt => { formatRound = attempt; if (expansion) throw new EvidenceExpansionRequested(); if (scopeRequired) throw scopeRequired }, validate: input => {
                   try {
                     expansion = parseExpansion(input)
                     if (expansion) throw new EvidenceExpansionRequested(expansion)
-                    if (usesEvidence) {
-                      // Semantic check: synthesis tasks (overview, timeline, threads, uncertainties) need to reference
-                      // all generated sections, not just the "read" evidence range from adjacent-evidence mode.
-                      // Industry best practice: semantic validation beyond schema checks.
-                      const isSynthesisTask = task.kind === 'overview' || task.kind === 'timeline' ||
-                                            task.kind === 'threads' || task.kind === 'uncertainties'
-                      const read = isSynthesisTask
-                        ? new Set(state.sections.map((_, id) => id))  // Synthesis: all generated sections
-                        : new Set(evidenceInput()!.selected_section_ids)  // Paged generation: only provided evidence
-                      const items = Object.values(input as object).flat().filter(v => v && typeof v === 'object' && 'section_ids' in v) as Array<{ section_ids: number[] }>
-                      const outOfRange = items.flatMap((v, index) => {
-                        const invalid = v.section_ids.filter(id => !read.has(id))
-                        return invalid.length ? [{ index, item: v, invalid_ids: invalid }] : []
-                      })
-                      if (outOfRange.length) {
-                        const firstBad = outOfRange[0]!
-                        const field = task.kind
-                        throw Object.assign(new Error(`整合引用包含尚未读取的原文；必须先明确请求扩读。已提供章节ID：${[...read].slice(0, 5).join(',')}${read.size > 5 ? '等' : ''}；越界引用：${firstBad.invalid_ids.slice(0, 3).join(',')}${firstBad.invalid_ids.length > 3 ? '等' : ''}`), {
-                          code: 'source_evidence_out_of_range',
-                          sourceEvidenceRangeIssue: { field, indices: outOfRange.map(v => v.index), provided_section_ids: [...read], items: outOfRange.map(v => ({ index: v.index, invalid_ids: v.invalid_ids, item: v.item })) },
-                        })
-                      }
-                    }
-                    if (local) {
-                      const envelope = input as z.infer<typeof scopedCharactersSchema>
-                      if (envelope.needs_full_source) throw new CharacterScopeRequired(envelope.reason || '人物资料不足，需要全文核实')
-                      validateCharacterScope(envelope, scoped!)
-                    }
-                    validatePart(task, local ? { characters: (input as z.infer<typeof charactersSchema>).characters } : input, state, evidence, tasks)
+                    validateResponse(input, local, false, !!retained.checkpoint.correction && formatRound > 1)
                   } catch (error) {
                     const issue = (error as { sourceEvidenceIssue?: ScriptSourceCharacterEvidenceIssue })?.sourceEvidenceIssue
                     if (issue) lastEvidenceIssue = issue
@@ -641,8 +903,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         if (!signal.aborted) {
           if (saved.output_candidate) saved.output_candidate.replay_version = sourceStoryReplayVersion
           saved.failure = { message: (error instanceof Error ? error.message : String(error)).slice(0, 3000),
+            ...rejectedSourceStoryResponse(saved, error),
             ...(error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? { code: error.code } : {}),
             ...(lastEvidenceIssue ? { evidence: lastEvidenceIssue } : saved.failure?.evidence ? { evidence: saved.failure.evidence } : {}) }
+          if (!hasUnknownDelivery()) saved.execution = { ...saved.execution, status: 'failed', ended_at: Date.now() }
           // Persist diagnostics without replacing the actual model/validation
           // error if cancellation or a storage failure races this checkpoint.
           try { persist() } catch { /* The original failure remains authoritative. */ }
@@ -654,8 +918,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       signal.throwIfAborted()
       archiveStorySyntax(state, task.key, saved.output_candidate?.checkpoint)
+      if (referencesByTask.has(task.key)) saved.fact_role_units = [...referencesByTask.get(task.key)!]
       if (task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties') value = retainSourceScopeTransfers(state, task, value, tasks) as Result
       saved.result = value
+      if (saved.context?.strategy === 'whole-source-v1') saved.context.input_hash = stableFullHash
+      if (pendingRoles.length || state.story_pending_roles?.some(item => item.task_key === task.key)) {
+        state.story_pending_roles = [...(state.story_pending_roles || []).filter(item => item.task_key !== task.key), ...pendingRoles]
+      }
       if (!saved.output_candidate?.checkpoint.correction_started || saved.output_candidate.checkpoint.correction) delete saved.output_candidate
       delete saved.output_checkpoint
       delete saved.failure
@@ -674,28 +943,86 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const completeTask = async (task: Task, index: number): Promise<Result> => {
     let saved = checkpoint.tasks.find(item => item.key === task.key)
     if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved) }
-    saved.execution = { status: 'running', started_at: Date.now() }; persist(); reportTaskProgress()
+    if (!localValidationOnly && saved.failure?.code === 'source_local_model_required' && isUnstartedSourceStoryTask(saved)) {
+      delete saved.failure
+      delete saved.output_candidate
+    }
+    if (evidenceFirst && task.kind === 'timeline' && facts) {
+      if (saved.result !== undefined && !saved.event_projection) {
+        saved.legacy_timeline_result = saved.result
+        delete saved.result
+      }
+      if (saved.result !== undefined) return saved.result as Result
+      saved.execution = { status: 'running', started_at: Date.now() }
+      persist()
+      try {
+        await facts.projectTimeline(task.key, task.section_ids!)
+        signal.throwIfAborted()
+        const result = { timeline: sourceEventTimeline(state, task.section_ids!), covered_section_ids: task.section_ids! }
+        saved.result = result
+        saved.event_projection = true
+        delete saved.failure
+        saved.execution = { ...saved.execution, status: 'completed', ended_at: Date.now() }
+        persist()
+        reportTaskProgress()
+        return result
+      } catch (error) {
+        if (!signal.aborted) {
+          saved.execution = { ...saved.execution, status: 'failed', ended_at: Date.now() }
+          saved.failure = { message: error instanceof Error ? error.message : String(error),
+            ...(error instanceof SourceEventVerificationPending ? { code: error.code } : {}) }
+          persist()
+        }
+        throw error
+      }
+    }
+    const previousExecution = saved.execution
+    const preserveExecution = saved.result !== undefined && previousExecution?.status === 'completed' ||
+      hasUnknownDelivery() && sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response === 'unknown_response'
+    if (!preserveExecution) { saved.execution = { status: 'running', started_at: Date.now() }; persist(); reportTaskProgress() }
     try {
       const result = await completeTaskImpl(task, index)
-      saved.execution = { ...saved.execution, status: 'completed', ended_at: Date.now() }
-      persist(); reportTaskProgress()
-      return result
+      let verified = result
+      if (facts && 'characters' in result) {
+        verified = { ...result, characters: await facts.roles(result.characters, task.key, new Map(saved.fact_role_units)) }
+      }
+      if (facts && task.kind === 'timeline' && 'timeline' in result) {
+        verified = { ...result, timeline: await facts.timeline(result.timeline, task.key, task.section_ids!) }
+      }
+      if (!preserveExecution || previousExecution?.status !== 'completed') {
+        saved.execution = { ...saved.execution, status: 'completed', ended_at: Date.now() }
+        persist(); reportTaskProgress()
+      }
+      return verified
     } catch (error) {
-      saved.execution = { ...saved.execution, status: 'failed', ended_at: Date.now() }
-      persist(); reportTaskProgress()
+      if (saved.execution?.status === 'failed') {
+        if (!signal.aborted) {
+          try { reportTaskProgress() } catch { /* Preserve the original error. */ }
+        }
+        throw error
+      }
+      if (!signal.aborted && !(preserveExecution && previousExecution?.status !== 'completed')) {
+        saved.execution = { ...saved.execution, status: 'failed', ended_at: Date.now() }
+        if (!localValidationOnly && !hasUnknownDelivery() && !saved.failure) saved.failure = {
+          message: (error instanceof Error ? error.message : String(error)).slice(0, 3000),
+          ...(error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? { code: error.code } : {}),
+        }
+        try { persist(); reportTaskProgress() } catch { /* Preserve the original error. */ }
+      }
       throw error
     }
   }
   const continueLocalScan = (error: unknown) => localValidationOnly &&
     (error instanceof CompletedOutputReplayMiss || !!error && typeof error === 'object' && 'code' in error && error.code === 'source_local_model_required')
   const continueAfterFailure = (error: unknown) => continueLocalScan(error) ||
-    state.analysis_mode === 'extract' && !localReplayOnly && independentOutputFailure(error)
-  const concurrency = sourceStoryConcurrency()
+    state.analysis_mode === 'extract' && !hasUnknownDelivery() && (independentOutputFailure(error) ||
+      error instanceof Error && 'code' in error && error.code === 'source_required_facts_pending')
+  const concurrency = sourceStoryConcurrency(taskPlanVersion >= 5)
   const completeStage = async (start: number, end: number) => {
     const stage = tasks.slice(start, end)
     // With a serial worker too, process complete saved siblings before the
     // unknown task stops this local-only pass. No new request is authorized.
-    if (localReplayOnly || localValidationOnly) {
+    if (hasUnknownDelivery() || localValidationOnly) {
       const priority = (task: Task) => {
         const saved = checkpoint.tasks.find(t => t.key === task.key)
         return saved?.result !== undefined ? 3 : sourceCheckpointResponseFact(saved?.output_candidate?.checkpoint).saved ? 2 : saved?.output_candidate ? 1 : 0
@@ -716,7 +1043,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   }
   // Overview and the first full-source discovery do not depend on each other.
   // Later character packages use both validated results, so keep that barrier.
-  try { await completeStage(0, Math.min(2, tasks.length)) }
+  const discoveryBarrier = taskPlanVersion >= 3 ? 0 : Math.min(2, tasks.length)
+  try { await completeStage(0, discoveryBarrier) }
   catch (error) {
     // Timeline/thread/uncertainty packages read validated source sections and
     // have no dependency on overview or character discovery. Character batches
@@ -736,9 +1064,19 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     }
     throw error
   }
-  await completeStage(2, tasks.length)
+  await completeStage(discoveryBarrier, tasks.length)
   // A sibling can receive exact transfers after its original promise settled.
-  for (const [index, task] of tasks.entries()) results[index] = checkpoint.tasks.find(saved => saved.key === task.key)!.result as Result
+  for (const [index, task] of tasks.entries()) {
+    if (evidenceFirst && task.kind === 'timeline') continue
+    const saved = checkpoint.tasks.find(entry => entry.key === task.key)!.result as Result
+    const verified = results[index]!
+    if (!facts || !('timeline' in verified) || !('timeline' in saved)) {
+      if (!facts) results[index] = saved
+      continue
+    }
+    const keys = new Set(verified.timeline.map(item => JSON.stringify(item)))
+    results[index] = { ...verified, timeline: [...verified.timeline, ...saved.timeline.filter(item => !keys.has(JSON.stringify(item)))] }
+  }
   const characters: ScriptSourceStory['characters'] = []
   const mergeTasks: Task[] = []
   for (const cluster of characterClusters(results.filter((_, index) => tasks[index]!.kind === 'characters') as Array<z.infer<typeof charactersSchema>>)) {
@@ -757,7 +1095,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const story = validateFinal(normalizeStoryFacts({ summary: overview.summary, ending: overview.ending, settings: overview.settings || [],
     uncertainties: results.flatMap((result, index) => tasks[index]!.kind === 'uncertainties' ? (result as z.infer<typeof uncertaintiesSchema>).uncertainties : []),
     characters,
-    timeline: results.flatMap((result, index) => tasks[index]!.kind === 'timeline' ? (result as z.infer<typeof timelineSchema>).timeline : []),
+    timeline: evidenceFirst ? sourceEventTimeline(state, state.sections.map((_, index) => index)) : results.flatMap((result, index) => tasks[index]!.kind === 'timeline' ? (result as z.infer<typeof timelineSchema>).timeline : []),
     threads: results.flatMap((result, index) => tasks[index]!.kind === 'threads' ? (result as z.infer<typeof threadsSchema>).threads : []) }))
   signal.throwIfAborted()
   state.story = story

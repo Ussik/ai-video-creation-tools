@@ -26,7 +26,7 @@ import { resourceTools, resourceSchemas, modelResourceSchemas, resourceDescripti
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import { applySkillRules, fixedSkillContext, skillContext, skillIdsInput, skillPolicy, skillStages, skillTaskPolicies, optionalSkillReferenceCatalog, readOptionalSkillReference, type SkillReferenceDescriptor, type SkillSelections, type SkillStage } from '../skills/skills.js'
 import type { SkillTaskContext } from '@video-studio/shared/skills/skill-recommendation'
-import { revisionSchemas, revisionLimit, revisionHash, revisionProblem, toolDiagnostic, documentParagraphs, resolvePassageEdits, applyResolvedEdits, type RevisionTask, type ToolDiagnostic } from './script-revision.js'
+import { revisionSchemas, revisionLimit, revisionHash, revisionProblem, toolDiagnostic, documentParagraphs, resolveDocumentEvidence, resolvePassageEdits, applyResolvedEdits, type RevisionTask, type ToolDiagnostic } from './script-revision.js'
 import { missingStageArtifacts, scriptStageForArtifact } from '@video-studio/shared/script/script-stage-content'
 import { scriptReviewGuidance } from '@video-studio/shared/script/script-quality'
 import { ScriptDraftReviewError, ScriptDraftNeedsResolution } from './script-draft-completeness.js'
@@ -471,7 +471,7 @@ const schemas = {
   record_story_decision: z.object({ topic: z.string().trim().min(1).max(200), content: z.string().trim().min(1).max(4000), basis: z.enum(['creator_confirmed', 'delegated_model']), source_message_index: z.number().int().min(0).max(31), settings_patch: scriptSettingsSchema.optional() }).strict(),
   record_creator_requirement: z.object({
     kind: z.enum(['requirement', 'open_question']).default('requirement'),
-    quote: z.string().trim().min(1).max(maxRequirementQuote), source_message_index: z.number().int().min(0).max(31),
+    quote: z.string().trim().min(1).max(maxRequirementQuote).optional(), paragraph_index: z.number().int().nonnegative().optional(), source_message_index: z.number().int().min(0).max(31),
     scope: z.string().trim().max(200).default('').describe('仅按创作者明确范围填写：项目通用用project，指定集用episode:<集数>，指定场用scene:<内部scene_id>，独立片段用clip；不能把局部或范围不明的要求擅自标为project。已有自由文本保留原义。'), supersedes: z.array(z.string().min(1).max(100)).max(20).default([]),
     withdraw: z.string().min(1).max(100).optional(),
   }).strict(),
@@ -497,7 +497,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   read_creation_skill_reference: '按本轮已加载技能的available_references目录补读所需专业资料。逐字使用目录中的stage、skill_id、revision和path；只能读取已锁定技能的已安装Markdown资料，不能切换技能、访问任意文件或调用外部服务。根据完整内容判断适用性，不凭目录摘要断定规则；本轮规则与补读资料总量至多100000字符。',
   ...resourceDescriptions,
   manage_revision_task: '管理跨文档统一修订任务。start在创作者明确要求补齐/统一时，全部已有文档用scope:all_documents（程序取得完整目录）；选定范围用document_ids，填写summary和真实user来源索引，保存任务范围；不写正式文档。read返回持久进度、拟定决定、草稿version及分页关联对象原文/版本，使用reference_next_offset读完。update携带task_id/version记录decisions（topic、choice、reason），决定仅留在草稿，保存后才采用。继续已有任务不再次start或重复授权，不擅自扩大范围。',
-  review_revision_batch: '对统一修订任务最终有效草稿进行专业核对。先read_documents(source:draft)分段读完文档与所有分场，用返回的文档version；检查待定、缺失、跨文档一致性和正文/分场同步，结论resolved/unchanged/needs_change。仍有问题必须findings逐字引用证据；刻意保留悬念标intentional_suspense并说明理由。references先通过manage_revision_task(read)读到当前对象，核对与整组草稿/拟定决定一致性；needs_change阻止整组完成。分批至多8份文档/10项引用累积报告，不靠关键词或模型一句已完成判定成功。',
+  review_revision_batch: '对统一修订任务最终有效草稿进行专业核对。先read_documents(source:draft)分段读完文档与所有分场，用返回的文档version；检查待定、缺失、跨文档一致性和正文/分场同步，结论resolved/unchanged/needs_change。仍有问题时findings引用read_documents返回的paragraph_id；刻意保留悬念标intentional_suspense并说明理由。references先通过manage_revision_task(read)读到当前对象，核对与整组草稿/拟定决定一致性；needs_change阻止整组完成。分批至多8份文档/10项引用累积报告，不靠关键词或模型一句已完成判定成功。',
   read_model_resource: '分页读取当前会话外置的完整工具结果。使用返回的resource_id/version和next_offset；只读句柄不表示已读正文，逐页读取后才可使用完整资料。',
   get_creation_state: '读取本项目创作设置、文档目录、已确认决定、当前阶段及待确认草稿。开始操作前调用。目录不是正文。',
   get_project_visual_style: '读取项目统一画风、版本、结构化表现要求及旧项目的已确认来源。没有专用画风字段时，按语义从明确确认的来源整理，不能把题材、作品借鉴、默认值或否定项当成画风。',
@@ -508,7 +508,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   read_full_source_document: '局部资料不足、发现跨集依赖或需要核实全文时，携带本轮source_version与reason补读同版本完整有效稿。返回complete_source:true与完整正文；不会生成、修改或保存。不得仅凭索引、别名命中或未查完的搜索结果作全局结论。',
   read_documents: '读取指定文档原文及版本和paragraphs段落定位。source默认saved；统一修订检查最新有效草稿用draft。程序按整个结果48000字符自动缩页，逐项使用返回的continuations读取，不假定请求length全部已读；deferred_document_ids尚未读取。仅完全读到的段落返回定位。分场用scene_next_offset分页；超大场次返回scene_fragments，按scene_content_offset拼接同版本完整JSON。任务读取进度会跨继续保留，manage_revision_task(read)的reading_progress给出下一未读位置；引用精确原文时仍须读取对应正文。',
   read_episode_scenes: '分页读取指定集的正式分场原文、ID和版本。只有场次尚无episode_script正文的历史分集，重新设计前使用此工具读完全部场次。offset/limit按场次数分页，next_offset继续，complete为真代表读到末尾。读取其他集只作参考。',
-  record_creator_requirement: '把创作者在对话中明确提出、需要长期遵守的要求原话记入台账（不是你的转述）。quote必须是source_message_index所指创作者消息里的一段连续原文；助手的建议、你的理解、未被创作者接受的方案不能记录，不确定时不要记。创作者修改或推翻某条旧要求时，用supersedes列出被替代条目的id；创作者只是撤回而无替代时用withdraw。kind=open_question用于创作者明确说“暂未决定”的事项，记录后不得当作已定设定。程序会保存原文并在以后每轮自动带入。',
+  record_creator_requirement: '把创作者在对话中明确提出、需要长期遵守的要求原话记入台账（不是你的转述）。用paragraph_index选择source_message_index所指创作者消息的非空段落（从0开始），程序取回原话；也可提供逐字quote；助手的建议、你的理解、未被创作者接受的方案不能记录，不确定时不要记。创作者修改或推翻某条旧要求时，用supersedes列出被替代条目的id；创作者只是撤回而无替代时用withdraw。kind=open_question用于创作者明确说“暂未决定”的事项，记录后不得当作已定设定。程序会保存原文并在以后每轮自动带入。',
   read_creator_requirements: '读取创作者长期要求台账。默认返回当前有效条目（含逐字引文、来源消息、记录时间、替代关系）；include_superseded=true同时返回已被替代或撤回的历史；requirement_id返回某条及其完整来源消息，用于核对原话。message_id返回已存对话中那条消息的原话（含已滚出请求窗口的；conversation_id默认当前对话）；archive_after/archive_limit按顺序翻阅本对话已归档的消息。提示里“因篇幅未带入”的消息id就用这里读回。',
   record_story_decision: '记录创作者明确确认的设定或其明确授权你决定后作出的具体选择。topic稳定标识同一事项，更新它会替代旧决定；必须引用一条真实创作者消息，不能记录未经接受的建议。若决定涉及集数、单集秒数、题材、视觉画风等配置，用settings_patch同步；画风写visual_style，不能只塞进genre，或使用set_project_visual_style记录画风及细节。不要写默认值或未接受的建议。记录不会保存文档正文。',
   ask_creator: '直接显示选择、填写或确认界面，等待创作者回答。request使用choice_request/input_request/confirmation_request/question_set和status:pending。一次一个关键决定；只问未确定且未委托你决定的事项。',
@@ -519,7 +519,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   propose_document_patch: '对已读取文档提出局部修改草稿。同一文档会合并，程序按8份一组处理；每份最多40处修改。find逐字匹配且唯一；可用paragraph_id整段替换，或限定find在指定段内，禁止模糊匹配。统一任务携带task_id和draft_version累积同一草稿：首次修改用saved读取版本，已修改文档用source:draft版本继续修订。修订分集正文必须scene_changes同步相关分场，保留ID和其他字段。原文在其他窗口变化时，分别读完新saved原文和已有draft，保留双方有效修改后rebase:true及新saved版本重新整理；不能直接覆盖。错误包含diagnostic和repair，先修正重试，不能把失败当完成。不会保存。',
   find_related_content: '查找人物、场景或道具在其他文档、结构化场次、分镜和视觉档案中的引用，辅助判断修改影响。结果是文本匹配线索，需读取相关文档判断语义。',
   get_document_review_context: '读取文档待定标记、当前版本的专业评审状态和真实关联对象目录。待定标记仅为文字线索，不代表完整性结论，不自动重做已存在阶段。',
-  submit_document_review: `阅读完整目标原文后提交专业评审报告：指出待定、缺失、矛盾和下游影响，以及有原文依据的创作质量问题。quote逐字引用当前原文，相关ID使用真实目录。没有问题时findings为空。只记录评审，不修改或保存正文；评审结果随原文版本变化失效。\n${scriptReviewGuidance}`,
+  submit_document_review: `阅读完整目标原文后提交专业评审报告：指出待定、缺失、矛盾和下游影响，以及有原文依据的创作质量问题。优先返回read_documents提供的paragraph_id，程序回填原文，相关ID使用真实目录。没有问题时findings为空。只记录评审，不修改或保存正文；评审结果随原文版本变化失效。\n${scriptReviewGuidance}`,
   manage_document_draft: '读取、继续修改或放弃当前草稿。read保留完整草稿，每份文档另有绑定当前草稿版本、文档身份与正文的locator_version及paragraphs段落定位（id/start/end，不重复正文）；update可使用该文档的paragraph_id或精确find，base_version仍传草稿version。旧段落定位或其他文档的定位无效；discard仅在创作者要求放弃时使用。',
   commit_document_draft: '保存本轮开始前已存在、且创作者明确批准保存的指定版本草稿。只说继续、接受设定或要求生成并非批准保存。程序会验证批准和原文版本；不能同轮创建后自行保存。',
 }
@@ -1001,9 +1001,13 @@ export function documentTools(context: ToolsContext) {
             if (item.source_version !== source.version) revisionProblem('source_version_changed', `「${source.title}」正式原文已变化`, '重新读取原文并修订，不能覆盖新版本。', { document_id: source.id, title: source.title, retryable: false })
             if (assessment.version !== effective.version || read?.version !== effective.version || !read.ranges.some(([start, end]) => start === 0 && end === effective.content.length)) revisionProblem('review_requires_full_read', `核对「${source.title}」前请读完有效草稿`, 'read_documents(source:draft)分段读完目标文档，使用返回的文档version。', { document_id: source.id, title: source.title })
             if (source.artifact_type === 'episode_script' && context.script().scenes.filter(scene => scene.episode_number === source.episode_number).some(scene => readDraftScenes.get(scene.id) !== version(effectiveScene(draft, scene)))) revisionProblem('review_requires_scenes', '核对分集正文前请读完全部有效分场', '继续read_documents(source:draft)的scene_offset分页，检查正文与分场一致。', { document_id: source.id, title: source.title })
-            if (assessment.findings.some(finding => !effective.content.includes(finding.quote))) revisionProblem('review_evidence_mismatch', '核对证据必须逐字引用当前有效草稿', '重新读取有效草稿，精确复制quote。', { document_id: source.id, title: source.title })
+            const findings = assessment.findings.map(({ paragraph_id, ...finding }) => {
+              const quote = resolveDocumentEvidence(effective.content, effective.version, { paragraph_id, quote: finding.quote })
+              if (!quote) revisionProblem('review_evidence_mismatch', '段落引用或逐字引文不属于当前有效草稿', '重新读取有效草稿并选择返回的段落。', { document_id: source.id, title: source.title })
+              return { ...finding, quote }
+            })
             if (assessment.conclusion === 'unchanged' && effective.content !== source.content) problem('已修改文档不能标记为无需修改')
-            item.assessment = { ...assessment, draft_snapshot: revisionSnapshot(draft), scene_snapshot: revisionSceneSnapshot(draft, source, context.script().scenes) }
+            item.assessment = { ...assessment, findings, draft_snapshot: revisionSnapshot(draft), scene_snapshot: revisionSceneSnapshot(draft, source, context.script().scenes) }
           }
           for (const review of data.references) {
             const item = task.references.find(ref => ref.id === review.id && ref.kind === review.kind), current = revisionReference(projectId, draft, docs(), review)
@@ -1095,8 +1099,11 @@ export function documentTools(context: ToolsContext) {
           if (context.action?.operation === 'review') problem('本轮只评审文档，不改动已记录的创作者要求')
           const data = schemas.record_creator_requirement.parse(args), source = context.messages[data.source_message_index]
           if (!source || source.role !== 'user') problem('要求来源必须是本轮上下文中的创作者消息；助手的说明不能作为要求记录')
-          if (data.withdraw) return { requirement: withdrawCreatorRequirement(projectId, data.withdraw, { text: source.text }, data.quote), withdrawn: true }
-          return { requirement: recordCreatorRequirement(projectId, { kind: data.kind, quote: data.quote, scope: data.scope, supersedes: data.supersedes,
+          const quote = data.paragraph_index === undefined ? data.quote
+            : documentParagraphs(source.text, String(data.source_message_index))[data.paragraph_index]?.text
+          if (!quote) problem('请选择创作者消息里的有效段落或逐字引文')
+          if (data.withdraw) return { requirement: withdrawCreatorRequirement(projectId, data.withdraw, { text: source.text }, quote), withdrawn: true }
+          return { requirement: recordCreatorRequirement(projectId, { kind: data.kind, quote, scope: data.scope, supersedes: data.supersedes,
             source: { text: source.text, message_id: source.id ?? null, conversation_id: source.id ? context.conversationId ?? null : null } }), recorded: true }
         }
         case 'read_creator_requirements': {

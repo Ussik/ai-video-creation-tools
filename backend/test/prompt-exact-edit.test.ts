@@ -27,6 +27,21 @@ function patch(source: string, find: string, replace: string, id = 'edit-1', anc
   return { id, source_hash: promptSourceHash(source), find, replace, ...(anchor ? { anchor } : {}) }
 }
 
+test('camera-only edits replace one unambiguous line and preserve all surrounding bytes', async () => {
+  const { cameraPromptEditScope } = await import('../src/modules/skills/prompt-exact-edit.js')
+  const source = '人物：林晚\r\n运镜：固定机位\r\n对白：别走。'
+  const scope = cameraPromptEditScope(source, '把固定机位改成跟拍')
+  assert.ok(scope)
+  assert.equal(scope.original, '固定机位')
+  const edited = scope.apply('跟拍')
+  assert.equal(edited, '人物：林晚\r\n运镜：跟拍\r\n对白：别走。')
+  assert.equal(scope.select(edited), '跟拍')
+  assert.equal(scope.select(edited.replace('别走。', '快走。')), undefined)
+  assert.throws(() => scope.apply('跟拍\n对白：快走。'), /必须是单行/)
+  assert.equal(cameraPromptEditScope(source + '\r\n运镜：推镜', '把固定机位改成跟拍'), undefined)
+  assert.equal(cameraPromptEditScope(source, '只修改运镜为跟拍并删掉台词'), undefined)
+})
+
 test('exact edits use original offsets and preserve every untouched byte, paragraph and spoken line', () => {
   const source = '开场：alpha beta。\r\n\r\n林晚说：“这句话逐字保留。”  \n尾声：原样。'
   const result = applyExactPromptPatches(source, [patch(source, 'alpha', 'beta', 'a'), patch(source, 'beta。', 'gamma。', 'b')])
@@ -159,7 +174,7 @@ test('long route edits resume pages with intact source, rules, ordered pixels an
   assert.equal((await invoke()).statusCode, 422)
   failPage = false
   const interruptedReview = await invoke()
-  assert.equal(interruptedReview.statusCode, 200)
+  assert.equal(interruptedReview.statusCode, 200, interruptedReview.body)
   assert.equal(interruptedReview.json().quality.status, 'inconclusive')
   assert.equal(candidateQualityAccepted(interruptedReview.json().quality), false, 'a retained draft cannot be applied until its independent review passes')
   assert.match(interruptedReview.json().prompt_body, /清楚抬起右手/)
@@ -181,8 +196,20 @@ test('long route edits resume pages with intact source, rules, ordered pixels an
 
 test('long protected documents preserve fixed sections and reject dialogue removal or conflicting parameters before accepting patches', async t => {
   const f = await fixture(), instance = isolated(); t.after(() => instance.close())
+  const sceneResponse = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/scenes`, payload: { heading: '车站' } })
+  assert.equal(sceneResponse.statusCode, 200, sceneResponse.body)
+  const shotResponse = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/shots`, payload: { title: '关门前', source_scene_id: sceneResponse.json().id } })
+  assert.equal(shotResponse.statusCode, 200, shotResponse.body)
+  const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+  const content = '统一稿开头\n林晚等车。\n统一稿结尾'
+  const source = { project_id: f.project.id, filename: 'story.txt', content, updated_at: 'now' }
+  run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, source.filename, content, source.updated_at)
+  saveEffectiveManuscript(source, { content, blocks: [{ first_unit: 0, last_unit: 2, kind: 'action', speaker: null,
+    scene_start: true, episode_number: 1, offset: 0, length: content.length, text: content }] })
   let bad: 'dialogue' | 'parameters' | 'reference' | 'none' = 'dialogue', calls = 0
-  registerSkillRoutes(instance, { generateText: async (_project, _model, _prompt, contract) => {
+  registerSkillRoutes(instance, { generateText: async (_project, _model, prompt, contract) => {
+    assert.ok(prompt.includes(JSON.stringify(content)))
+    assert.match(prompt, /"blocks":\[\{[^\n]*"episode_number":1/)
     if (contract?.name === 'prompt_refinement_semantic_review') {
       return JSON.stringify({ ...semanticReviewFixture(), dialogue: [{ speaker: '林晚', text: '我会回来的。',
         source_evidence: '她说：“我会回来的。”', authorized_change: false, authorization_evidence: '' }] })
@@ -195,7 +222,7 @@ test('long protected documents preserve fixed sections and reject dialogue remov
     return JSON.stringify({ items: [change], complete: true })
   } })
   const original = withProjectStyle(f.source, { version: 'fixture', source: 'settings', label: '水墨动画', details: {} })
-  const payload = { ...f.payload, prompt: original, prompt_document: true, analyze_reference_images: false, check_video_content: false, restart: true }
+  const payload = { ...f.payload, shot_id: shotResponse.json().id, prompt: original, prompt_document: true, analyze_reference_images: false, check_video_content: false, restart: true }
   const invoke = () => instance.inject({ method: 'POST', url: `/api/projects/${f.project.id}/skills/refine-prompt`, payload })
   let result = await invoke()
   assert.equal(result.statusCode, 200)

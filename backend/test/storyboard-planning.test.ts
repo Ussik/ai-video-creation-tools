@@ -29,7 +29,7 @@ async function upstreamPlanning(protocol: 'responses' | 'chat_completions' = 're
   const scene = await call('POST', `/api/projects/${project.id}/script/scenes`, { heading: '车站', duration: 20 })
   const provider = await call('POST', '/api/providers', { name: '流式测试', base_url: 'https://gateway.invalid/v1', api_key: 'storyboard-test-key' })
   const model = await call('POST', '/api/models', { provider_id: provider.id, name: '文本模型', remote_id: 'gpt-6.1-sol', modality: 'text', protocol,
-    settings: { request_path: protocol === 'responses' ? 'responses' : 'chat/completions',
+    settings: (settings.text_api as { mode?: string } | undefined)?.mode === 'standard' ? settings : { request_path: protocol === 'responses' ? 'responses' : 'chat/completions',
       request_template: protocol === 'responses' ? { model: '{{model}}', input: '{{prompt}}' } : { model: '{{model}}', messages: [{ role: 'user', content: '{{prompt}}' }] },
       text_path: protocol === 'responses' ? 'output_text' : 'choices.0.message.content', ...settings } })
   const context = await call('POST', `/api/projects/${project.id}/script/storyboard/context`, { scene_ids: [scene.id] })
@@ -150,6 +150,87 @@ test('storyboard planning preserves an explicit non-streaming template and accep
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
   assertCompiledStoryboardSources(response.json().scenes, [{ ...f.draft.scenes[0], scene_heading: f.scene.heading }])
+})
+
+test('a failed first expansion resumes the real planning task without requesting the outline or its review again', async t => {
+  const f = await upstreamPlanning('responses', { text_api: { mode: 'standard', output_mode: 'auto' }, structured_output_mode: 'json_schema' })
+  const taskPath = `/api/projects/${f.project.id}/script/storyboard/tasks`
+  const calls: string[] = []
+  let failExpansion = true
+  t.mock.method(console, 'error', () => {})
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    const contract = storyboardWireOutputContract(body, 'responses')!
+    calls.push(contract.name)
+    if (contract.name === 'storyboard_scene_plan') return planningStream(storyboardOutlineFixture(withStoryboardDirecting(f.draft)), 'responses', true, false)
+    if (contract.name === 'storyboard_shot_batch') {
+      assert.equal(body.max_output_tokens, 8192)
+      if (failExpansion) return new Response(null, { status: 502 })
+      return planningStream(storyboardBatchFixture(withStoryboardDirecting(f.draft), contract), 'responses', true, false)
+    }
+    return planningStream({ issues: [] })
+  })
+  const settle = async (id: string) => {
+    for (let count = 0; count < 100; count++) {
+      const task = await call('GET', `${taskPath}/${id}`)
+      if (task.status !== 'running') return task
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('planning did not settle')
+  }
+  const task = await call('POST', taskPath, { request_id: crypto.randomUUID(), signature: f.context.signature,
+    scene_ids: [f.scene.id], model_id: f.model.id, skill_ids: [] })
+  const failed = await settle(task.id)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.can_resume, true)
+  assert.equal(failed.outline_checkpoint.validated, true)
+  assert.equal(failed.progress.completed_shots, 0)
+  assert.equal(failed.progress.current_shot_index, 0)
+  assert.deepEqual(calls, ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch'])
+
+  failExpansion = false
+  await call('POST', `${taskPath}/${task.id}/resume`)
+  const completed = await settle(task.id)
+  assert.equal(completed.status, 'succeeded')
+  assert.equal(completed.result.scenes[0].shots.length, 2)
+  assert.deepEqual(calls.slice(3), ['storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review'])
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+})
+
+test('outline review times out with a retained outline and never expands an unreviewed shot', async t => {
+  const f = await upstreamPlanning('responses', { structured_output_mode: 'json_schema' })
+  const realTimeout = globalThis.setTimeout
+  let expire: (() => void) | undefined
+  t.mock.method(globalThis, 'setTimeout', ((callback: (...args: any[]) => void, delay?: number, ...args: any[]) => {
+    if (delay === 120_000 && new Error().stack?.includes('createStreamScope')) expire = () => callback(...args)
+    return realTimeout(callback, delay, ...args)
+  }) as typeof setTimeout)
+  const calls: string[] = []
+  let startReview!: () => void
+  const reviewing = new Promise<void>(resolve => { startReview = resolve })
+  t.mock.method(console, 'error', () => {})
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const contract = storyboardWireOutputContract(JSON.parse(String(init.body)), 'responses')!
+    calls.push(contract.name)
+    if (contract.name === 'storyboard_scene_plan') return planningStream(storyboardOutlineFixture(withStoryboardDirecting(f.draft)), 'responses', true, false)
+    assert.equal(contract.name, 'storyboard_outline_review')
+    startReview()
+    return new Promise<Response>((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true }))
+  })
+  const pending = f.plan()
+  await reviewing
+  assert.ok(expire)
+  expire()
+  const response = await pending
+  assert.equal(response.statusCode, 504, response.body)
+  assert.match(response.json().detail, /大纲复核超过 120 秒/)
+  assert.deepEqual(calls, ['storyboard_scene_plan', 'storyboard_outline_review'])
+  const { task } = await call('POST', `/api/projects/${f.project.id}/script/storyboard/tasks/lookup`, {
+    signature: f.context.signature, scene_ids: [f.scene.id], model_id: f.model.id, skill_ids: [],
+  })
+  assert.equal(task.outline_checkpoint.scenes[0].shot_count, 2)
+  assert.equal(task.outline_checkpoint.delivery_pending, true)
+  assert.equal(task.can_resume, false)
 })
 
 test('legacy planning recovers source punctuation but cannot use generated motion prose as dialogue evidence', async t => {
@@ -509,6 +590,13 @@ test('formal storyboard generation and both director reviews share scoped active
     return JSON.stringify({ scenes: [{ scene_id: sceneId, scene_duration: 30, shots: [shot(null, 30)] }] })
   })
   sceneId = f.scene.id
+  const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+  const timestamp = now()
+  const content = '完整有效稿开头\n完整有效稿结尾'
+  run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, 'story.txt', content, timestamp)
+  saveEffectiveManuscript({ project_id: f.project.id, filename: 'story.txt', content, updated_at: timestamp }, {
+    content, blocks: [{ first_unit: 0, last_unit: 1, kind: 'outline', speaker: null, scene_start: false, episode_number: null, offset: 0, length: content.length, text: content }],
+  })
   const record = (quote: string, scope = 'project', extra = {}) => recordCreatorRequirement(f.project.id, { quote, scope, source: { text: quote }, ...extra })
   const old = record('OLD_SUPERSEDED_RHYTHM')
   record('ACTIVE_PROJECT_RHYTHM', 'project', { supersedes: [old.id] })
@@ -525,6 +613,7 @@ test('formal storyboard generation and both director reviews share scoped active
   await f.invoke('review', { signature: planned.signature, scenes, instructions, model_id: 'mock-text' })
   assert.equal(f.reviewPrompts.length, 2)
   for (const prompt of [generationPrompt, ...f.reviewPrompts]) {
+    assert.ok(prompt.includes(JSON.stringify(content)))
     assert.match(prompt, /ACTIVE_PROJECT_RHYTHM|CURRENT_SCENE_RESTRAINT/)
     for (const marker of ['ACTIVE_PROJECT_RHYTHM', 'CURRENT_SCENE_RESTRAINT', 'LEGACY_SCOPED_CONTEXT', 'UNRESOLVED_MUSIC_QUESTION', 'SAVED_GENRE', 'SAVED_RHYTHM_DESIGN', 'CONFIRMED_PACING', 'CREATOR_ORIGINAL_QUOTE', instructions]) assert.ok(prompt.includes(marker), marker)
     assert.doesNotMatch(prompt, /OLD_SUPERSEDED_RHYTHM|OTHER_EPISODE_REQUIREMENT/)
@@ -660,7 +749,7 @@ test('a saved pending historical design prepares and enters production without c
   let sceneId = '', title = '方案 A 的镜头'
   const f = await setup(t, async () => JSON.stringify({ scenes: [{ scene_id: sceneId, scene_duration: 30, shots: [shot(null, 30, title)] }] }),
     async prompt => {
-      const shots = JSON.parse(prompt.split('选定场次已规划镜头：')[1]!) as Array<{ shot_id: string; title: string }>
+      const shots = JSON.parse(prompt.split('选定场次已规划镜头：')[1]!.split('\n')[0]!) as Array<{ shot_id: string; title: string }>
       assert.equal(shots.length, 1)
       return JSON.stringify({ profiles: [{ kind: 'character', name: shots[0]!.title, variant: '默认', definition: '蓝色外套人物', view_requirements: '正侧背',
         scene_ids: [sceneId], shot_usage: [{ shot_id: shots[0]!.shot_id, usage: 'both' }] }] })
@@ -715,7 +804,7 @@ test('an existing historical canvas can prepare and import its next scene withou
   let sceneIds: string[] = [], designName = '方案 A'
   const f = await setup(t, async () => JSON.stringify({ scenes: sceneIds.map((scene_id, index) => ({ scene_id, scene_duration: 30,
     shots: [shot(null, 30, `${designName} 第${index + 1}场`)] })) }), async prompt => {
-    const shots = JSON.parse(prompt.split('选定场次已规划镜头：')[1]!) as Array<{ shot_id: string; scene_id: string; title: string }>
+    const shots = JSON.parse(prompt.split('选定场次已规划镜头：')[1]!.split('\n')[0]!) as Array<{ shot_id: string; scene_id: string; title: string }>
     return JSON.stringify({ profiles: shots.map(shot => ({ kind: 'character', name: shot.title, variant: '默认', definition: '蓝色外套人物', view_requirements: '正侧背',
       scene_ids: [shot.scene_id], shot_usage: [{ shot_id: shot.shot_id, usage: 'both' }] })) })
   })

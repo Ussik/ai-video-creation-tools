@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { Accordion, ActionIcon, Alert, Button, Modal, SegmentedControl, Select, Switch, Textarea, TextInput, Tooltip } from '@mantine/core'
 import { Braces, Plus, Save, Trash2 } from 'lucide-react'
-import type { Model, Modality, Protocol, Provider } from '../../shared/api/api'
+import { api, type Model, type Modality, type Protocol, type Provider } from '../../shared/api/api'
 import { imageRatios } from '../canvas/canvas-model-parameters'
 import { documentedImageConfigError, documentedImageProfile, documentedImageSettings } from '@video-studio/shared/models/documented-images-api'
 import { videoRatios, videoResolutions } from '@video-studio/shared/media/video-parameters'
 import { textContextConfigError } from '@video-studio/shared/models/text-context-settings'
-import { scopeTextCapabilities, textCapabilitiesConfigError } from '@video-studio/shared/models/text-capabilities'
+import { resolveStructuredOutputMode, scopeTextCapabilities, textCapabilitiesConfigError, type StructuredOutputCheck } from '@video-studio/shared/models/text-capabilities'
 import { migrateStandardTextSettings, standardTextSettings, textApiConfigError, type TextApiProtocol } from '@video-studio/shared/models/text-api-settings'
 import { videoModelConfigError } from '@video-studio/shared/models/video-model-settings'
 import { imageAnalysisConfigError } from '@video-studio/shared/models/image-analysis-settings'
@@ -135,7 +135,7 @@ function pricingError(draft: PricingDraft, modality: Modality): string | null {
   return null
 }
 
-export default function ModelAdvancedEditor({model,provider,onApply,onClose}:{model:Model;provider:Provider;onApply:(model:Model)=>void;onClose:()=>void}) {
+export default function ModelAdvancedEditor({model,provider,savedConnection,onApply,onClose}:{model:Model;provider:Provider;savedConnection:boolean;onApply:(model:Model)=>void;onClose:()=>void}) {
   const configurableProviders=[provider]
   const busy=false
   const editingModelId=model.id
@@ -144,6 +144,9 @@ export default function ModelAdvancedEditor({model,provider,onApply,onClose}:{mo
   const [advancedOpen,setAdvancedOpen]=useState(false)
   const [formError,setFormError]=useState('')
   const [pricingFormError,setPricingFormError]=useState('')
+  const [outputCheck, setOutputCheck] = useState(model.structured_output_check)
+  const [checkingOutput, setCheckingOutput] = useState(false)
+  const [outputCheckError, setOutputCheckError] = useState('')
   function setModelOpen(open:boolean){if(!open)onClose()}
   async function saveModel() {
     let settings: Record<string, unknown>
@@ -199,16 +202,41 @@ export default function ModelAdvancedEditor({model,provider,onApply,onClose}:{mo
     try { return (JSON.parse(modelDraft.settings) as Record<string, unknown>)[key] }
     catch { return undefined }
   }
-  function changeTextCapability(key: 'structured_output_mode' | 'strict_tool_arguments' | 'supports_vision' | 'supports_video' | 'video_input_format', value: string | boolean) {
+  function changeTextCapability(key: 'structured_output_mode' | 'strict_tool_arguments' | 'supports_vision' | 'supports_video' | 'video_input_format', value: string | boolean | undefined) {
     try {
       const settings = JSON.parse(modelDraft.settings)
       if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('请求配置必须为 JSON 对象')
-      setModelDraft(current => ({ ...current, settings: JSON.stringify({ ...settings, [key]: value }, null, 2) }))
+      if (value === undefined) delete settings[key]
+      else settings[key] = value
+      setModelDraft(current => ({ ...current, settings: JSON.stringify(settings, null, 2) }))
       setFormError('')
     } catch { setFormError('请先修正请求配置 JSON，再调整输出能力') }
   }
   let textSettings: Record<string, unknown> | null = null
   if (modelDraft.modality === 'text') try { textSettings = parsedSettings(modelDraft.settings) } catch { /* The JSON editor remains available for invalid drafts. */ }
+
+  let effectiveMode: ReturnType<typeof resolveStructuredOutputMode> | undefined
+  if (textSettings) try {
+    const baseUrl = typeof textSettings.api_base_url === 'string' ? textSettings.api_base_url : provider.base_url
+    effectiveMode = resolveStructuredOutputMode(textSettings, { base_url: baseUrl, protocol: modelDraft.protocol, remote_id: modelDraft.remote_id })
+  } catch { /* Invalid advanced settings can still be edited. */ }
+  const outputModes = [
+    { value: 'prompt', label: '提示词兼容模式' },
+    ...(modelDraft.protocol === 'anthropic_messages' ? [] : [{ value: 'json_object', label: 'JSON 对象' }]),
+    { value: 'json_schema', label: '原生 JSON Schema' },
+    { value: 'tool_call', label: '工具参数' },
+  ]
+  const effectiveModeLabel = outputModes.find(option => option.value === effectiveMode?.mode)?.label
+  const canCheckOutput = savedConnection && model.id && provider.enabled && model.enabled && effectiveMode &&
+    modelDraft.protocol === model.protocol && modelDraft.remote_id === model.remote_id && JSON.stringify(textSettings) === JSON.stringify(model.settings)
+  async function checkOutput() {
+    if (!canCheckOutput || checkingOutput) return
+    setCheckingOutput(true)
+    setOutputCheckError('')
+    try { setOutputCheck(await api<StructuredOutputCheck>(`/models/${encodeURIComponent(model.id)}/structured-output-check`, { method: 'POST' })) }
+    catch (error) { setOutputCheckError(error instanceof Error ? error.message : '小样本请求失败') }
+    finally { setCheckingOutput(false) }
+  }
 
   return (
     <Modal opened={true} onClose={() => setModelOpen(false)} title='模型高级设置' size="xl" centered classNames={{ content: 'ms-modal', header: 'ms-modal-header', body: 'ms-modal-frame' }}>
@@ -279,9 +307,17 @@ export default function ModelAdvancedEditor({model,provider,onApply,onClose}:{mo
           </div>}
         </section>
         {modelDraft.modality === 'text' && <section className="ms-text-capabilities">
-          <Select label="结构化输出" description="按渠道、协议和模型配置；声明不代表已验证，拒绝后不会自动换策略重发" value={String(textCapability('structured_output_mode') || 'prompt')} allowDeselect={false}
-            data={[{ value: 'prompt', label: '兼容模式 · 提示词与本地校验' }, ...(modelDraft.protocol === 'anthropic_messages' ? [] : [{ value: 'json_object', label: 'JSON 模式' }]), { value: 'json_schema', label: '原生 JSON Schema · 仍需本地校验' }, { value: 'tool_call', label: '工具参数结果 · 单次请求' }]}
-            onChange={value => value && changeTextCapability('structured_output_mode', value)} />
+          <Select label="结构化输出" allowDeselect={false}
+            value={textCapability('structured_output_mode') === undefined ? 'auto' : String(textCapability('structured_output_mode'))}
+            data={[{ value: 'auto', label: effectiveModeLabel ? `自动 · ${effectiveModeLabel}` : '自动' }, ...outputModes]}
+            onChange={value => value && changeTextCapability('structured_output_mode', value === 'auto' ? undefined : value)} />
+          <Button variant="light" loading={checkingOutput} disabled={!canCheckOutput} onClick={() => void checkOutput()}>
+            用合成样本验证输出
+          </Button>
+          <div role="status">{!canCheckOutput ? '保存模型与连接配置并启用后可验证' :
+            outputCheckError || (outputCheck?.mode === effectiveMode?.mode && outputCheck
+              ? { passed: '小样本格式通过', format_mismatch: '小样本格式不符合要求', request_failed: '小样本请求失败' }[outputCheck.status]
+              : '尚未验证当前配置')}</div>
           <Select label="视频输入格式" description="豆包视频反推请选择豆包格式，并确认当前服务商支持视频输入" value={String(textCapability('video_input_format') || 'chat_video_url')} allowDeselect={false}
             data={[{ value: 'chat_video_url', label: '通用 Chat Completions · video_url' }, { value: 'doubao_ark', label: '豆包视频理解 · Chat / Responses' }]}
             onChange={value => value && changeTextCapability('video_input_format', value)} />

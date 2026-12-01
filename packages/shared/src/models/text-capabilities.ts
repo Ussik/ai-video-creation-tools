@@ -7,8 +7,15 @@ export type TextModelLimits = {
   output_includes_reasoning?: boolean
 }
 export type TextCapabilityScope = { base_url: string; protocol: string; remote_id: string }
+export const structuredOutputModes = ['json_schema', 'json_object', 'prompt', 'tool_call'] as const
+export type StructuredOutputMode = typeof structuredOutputModes[number]
+export type StructuredOutputCheck = {
+  mode: StructuredOutputMode
+  status: 'passed' | 'format_mismatch' | 'request_failed'
+  checked_at: string
+}
 export type TextCompatibilityCapabilities = {
-  structured_output?: Array<'json_schema' | 'json_object' | 'prompt' | 'tool_call'>
+  structured_output?: StructuredOutputMode[]
   tools?: boolean
   stream_usage?: boolean
   encrypted_reasoning?: boolean
@@ -113,4 +120,16 @@ export function resolveTextCapabilities(settings: Record<string, unknown>): Reso
   }
   const source = Object.values(sources).includes('override') ? 'override' : Object.values(sources).includes('provider') ? 'provider' : 'unknown'
   return { limits, compatibility, sources, source, configured: true }
+}
+
+export function resolveStructuredOutputMode(settings: Record<string, unknown>, scope: TextCapabilityScope) {
+  const declared = resolveTextCapabilities(scopeTextCapabilities(settings, scope)).compatibility.structured_output
+  const configured = settings.structured_output_mode
+  const mode = configured || (declared ? structuredOutputModes
+    .filter(value => value !== 'prompt' && (scope.protocol !== 'anthropic_messages' || value !== 'json_object'))
+    .find(value => declared.includes(value)) || 'prompt' : 'json_schema')
+  if (!structuredOutputModes.includes(mode as StructuredOutputMode) || scope.protocol === 'anthropic_messages' && mode === 'json_object') {
+    throw new Error('当前文本协议不支持所配置的结构化输出方式')
+  }
+  return { mode: mode as StructuredOutputMode, source: configured ? 'configured' as const : declared ? 'declared' as const : 'default' as const }
 }

@@ -142,6 +142,49 @@ export function recoverUniqueQuotedLines(raw: string): QuotedLineProposal | unde
   return { ...proposal, audit: { ...proposal.audit, policy: 'quoted-lines-v2-deterministic' } }
 }
 
+/** Pretty-printed directory responses can contain quoted speech followed by
+ * punctuation. Restrict this fallback to invalid, isolated text lines with
+ * paired quotes and no competing JSON separator or property boundary. */
+export function recoverDirectoryQuotedLines(raw: string): QuotedLineProposal | undefined {
+  if (raw.length > 650000) return
+  const { body, bodyAt } = quotedJsonEnvelope(raw)
+  const escapeOffsets: number[] = []
+  const targets: QuotedLineProposal['targets'] = []
+  let lineAt = bodyAt
+  let threadArray = false
+  for (const [index, line] of body.split('\n').entries()) {
+    const property = /^(\s*"([a-z_]+)"\s*:\s*")(.*)("\s*,?\s*)$/.exec(line)
+    const arrayItem = threadArray ? /^(\s*")(.*)("\s*,?\s*)$/.exec(line) : null
+    const text: [string, string] | undefined = property && textFields.has(property[2]!) ? [property[1]!, property[3]!] :
+      arrayItem ? [arrayItem[1]!, arrayItem[2]!] : undefined
+    if (/^\s*"open_threads"\s*:\s*\[\s*$/.test(line)) threadArray = true
+    if (/^\s*]/.test(line)) threadArray = false
+    const offset = lineAt
+    lineAt += line.length + 1
+    if (!text) continue
+    const enclosing = property ? ['{', '}'] : ['[', ']']
+    try { JSON.parse(enclosing[0] + line.replace(/,\s*$/, '') + enclosing[1]); continue } catch { /* Isolate invalid lines only. */ }
+    const [prefix, content] = text
+    const quotes = [...content.matchAll(/\\.|"/g)].filter(match => match[0] === '"').map(match => match.index!)
+    if (!quotes.length || quotes.length % 2 || /[{}\[\]]/.test(content) ||
+      quotes.some(position => /^\s*(?::|,\s*(?:"|-?\d|(?:true|false|null)\b))/.test(content.slice(position + 1)))) return
+    const offsets = quotes.map(position => offset + prefix.length + position)
+    escapeOffsets.push(...offsets)
+    targets.push({ line: index + 1, original: line, offsets })
+    if (targets.length > 200 || escapeOffsets.length > 1000) return
+  }
+  if (!escapeOffsets.length) return
+  let repairedRaw = raw
+  for (const offset of [...escapeOffsets].reverse()) repairedRaw = repairedRaw.slice(0, offset) + '\\' + repairedRaw.slice(offset)
+  const repairedBody = quotedJsonEnvelope(repairedRaw).body
+  try {
+    const value: unknown = JSON.parse(repairedBody)
+    if (!hasUniqueJsonKeys(repairedBody) || !value || typeof value !== 'object' || !('sections' in value) || !Array.isArray(value.sections)) return
+    return { value, repairedRaw, targets, audit: { policy: 'quoted-lines-v2-deterministic',
+      original_hash: hash(raw), repaired_hash: hash(repairedRaw), escape_offsets: escapeOffsets } }
+  } catch { return }
+}
+
 /** Ambiguous prose punctuation is an explicit fixed-line correction with a
  * reason, never a bare approve/reject vote or permission to rewrite content. */
 export function reasonedQuotedLineRepair(raw: string): StructuredOutputLocalRepair | undefined {

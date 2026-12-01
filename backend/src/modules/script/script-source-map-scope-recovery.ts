@@ -1,11 +1,53 @@
 import { createHash } from 'node:crypto'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
-import { resolveSourceSections, sourceMapSchema, sourceSectionRanges, workPassages, type SourcePassage } from './script-source-map.js'
+import { resolveSourceSections, sourceMapSchema, sourceSectionRanges, validateSourceCoverage, workPassages, type SourcePassage } from './script-source-map.js'
+
+const scopeFailure = '目录输出范围恢复未完成：'
+const evidenceFailure = '目录页证据修复未完成：'
+export const sourceMapScopeFailureCode = 'source_map_scope_recovery_unsupported'
+
+export function sourceMapEvidenceFailure(message: string) {
+  return Object.assign(new Error(evidenceFailure + message), { statusCode: 422, code: 'source_map_page_evidence_invalid' })
+}
+
+export function sourceMapEvidenceRetry(state: ScriptSourceAnalysis, content: string) {
+  const message = state.failure?.message
+  if (state.status !== 'failed' || state.phase !== 'reading' || !message || !state.work || state.story_work || state.story) return
+  if (message.startsWith(evidenceFailure) && state.work[state.completed_chunks]?.result) {
+    return { index: state.completed_chunks, message }
+  }
+  // Legacy runs could save the entire map before its evidence passed validation.
+  if (!message.endsWith('原文证据校验失败，不能发布') || state.completed_chunks !== state.work.length) return
+  for (const [index, page] of state.work.entries()) {
+    const end = page.offset + page.length
+    try {
+      validateSourceCoverage(content.slice(0, end), state.sections.filter(section => section.offset < end), content)
+    } catch (issue) {
+      if (issue instanceof Error && issue.message === message) return { index, message }
+      return
+    }
+  }
+}
 
 function unsupported(detail: string): never {
-  throw Object.assign(new Error('目录输出范围恢复未完成：' + detail + '；完整原候选已保留，未改写、删除或强行移动事实坐标。'), {
-    statusCode: 422, code: 'source_map_scope_recovery_unsupported',
+  throw Object.assign(new Error(scopeFailure + detail + '；完整原候选已保留，未改写、删除或强行移动事实坐标。'), {
+    statusCode: 422, code: sourceMapScopeFailureCode,
   })
+}
+
+export function sourceMapScopeRetry(state: ScriptSourceAnalysis, passages: SourcePassage[]) {
+  const page = state.work?.[state.completed_chunks]
+  if (state.status !== 'failed' || state.phase !== 'reading' || !page?.result ||
+    !state.failure?.message.startsWith(scopeFailure) && page.boundary_repair?.status !== 'failed') return
+  const candidate = sourceMapSchema.safeParse(page.result)
+  if (!candidate.success) return
+  const selected = workPassages(passages, page)
+  const first = selected[0]?.units[0]?.id, last = selected.at(-1)?.units.at(-1)?.id
+  if (first === undefined || last === undefined) return
+  const outside = candidate.data.sections.map(section => section.start_unit).filter(id => id < first || id > last)
+  if (!outside.length && page.boundary_repair?.status !== 'failed') return
+  const diagnosis = outside.length ? `上次越界起点为 ${outside.slice(0, 12).join('、')}。` : ''
+  return { page, message: `本页目录首项必须从编号 ${first} 开始，后续起点必须严格递增且不超过 ${last}。${diagnosis}请重新生成本页完整目录。` }
 }
 
 /** A model can return a valid prefix of the next output window while reading
@@ -54,7 +96,10 @@ export function recoverAdjacentSourceMapScope(state: ScriptSourceAnalysis, passa
     sourceSectionRanges(nextResult, nextPassages)
     resolvedNext = resolveSourceSections(nextResult, nextPassages, passages)
   } catch { unsupported('归位后的章节起点未通过完整连续边界校验') }
-  if (resolvedCurrent.problems.length || resolvedNext.problems.length) unsupported('候选含跨页或跨章节证据，不能按坐标安全归位')
+  // The page split itself is still safe when section starts are valid. A
+  // cross-section evidence reference belongs to the later evidence-repair
+  // stage, which can repair that individual item or leave it pending. Do not
+  // turn one bad reference into a page-wide scope failure.
   const inputHash = createHash('sha256').update(nextPrompt(structuredClone(resolvedCurrent.sections))).digest('hex')
   const beforeWork = structuredClone(work), beforeNext = structuredClone(next)
   work.scope_recovery = { candidate: structuredClone(original), next_page: index + 1, next_input_hash: inputHash }

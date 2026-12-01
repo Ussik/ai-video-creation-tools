@@ -86,7 +86,7 @@ export function useCanvasPreparationRecovery({ projectId, sceneIds, designId, ac
       if (typeof action === 'object') {
         if (!view.retries.some(retry => retry.unit_key === action.unit_key && retry.token === action.token)) throw new Error(caps?.retry_reason || '这个对象当前不可重试，请刷新状态。')
         selection = { unit_keys: [action.unit_key], retry_unit: action }
-      } else if (view.retries.length) selection = { unit_keys: view.retries.map(retry => retry.unit_key), retry_units: view.retries }
+      } else if (view.retries.length) selection = { unit_keys: [...view.retries.map(retry => retry.unit_key), ...view.pending], retry_units: view.retries }
       else if (failures.length) {
         if (!view.pending.length) throw new Error(caps?.continue_reason || '当前没有可继续的对象。')
         selection = { unit_keys: view.pending }
@@ -173,7 +173,7 @@ export function referenceRecoveryView(plan?: ScriptCanvasPlan, caps = plan?.prep
   const restart = !canProcess && !prepareCurrent && !adopt && !!caps?.can_restart_all && caps.state !== 'running' && caps.state !== 'unknown'
   return { blocked, retries, pending, adopt, canProcess, restart, manualCoverage, needsRefresh, prepareCurrent, sourceChanged, sourceMessage,
     primaryAction: (caps?.inspection?.can_abandon ? 'abandon' : prepareCurrent ? 'prepare-current' : adopt ? 'adopt' : restart ? 'restart' : 'continue') as ReferenceAction,
-    primaryLabel: caps?.inspection?.can_abandon ? '重新整理' : prepareCurrent ? '整理参考' : adopt ? '加入画布' : restart ? '重新整理' : (plan?.failed_units?.length || caps?.state === 'failed') && canProcess ? '重试' : '',
+    primaryLabel: caps?.inspection?.can_abandon ? (sourceChanged || mismatch ? '重新整理' : '继续未完成项') : prepareCurrent ? '整理参考' : adopt ? '加入画布' : restart ? '重新整理' : (plan?.failed_units?.length || caps?.state === 'failed') && canProcess ? '重试' : '',
     primaryEnabled: canProcess || restart || prepareCurrent || !!caps?.inspection?.can_abandon,
     disabledReason: sourceChanged && !prepareCurrent ? caps?.adoption?.prepare_reason || '请刷新状态，核对当前范围可用的整理操作。' : '', coverageOnly: !!plan?.failed_units?.length && plan.failed_units.every(unit => unit.stage === 'coverage'),
     reason: manualCoverage ? '参考整理未完成，已有结果已保留。' : needsRefresh ? caps?.adoption?.reason || '未读到与当前来源一致的完整结果，请核对状态与分镜版本；旧成果已保留。' : mismatch ? '所选模型与本次运行不同；继续需使用原模型，或明确全部重新开始视觉参考准备。'

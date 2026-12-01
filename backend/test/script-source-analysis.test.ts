@@ -230,7 +230,7 @@ test('model-selected sentence IDs split scenes without copied anchors or invente
   const content = '开场林舟得到钥匙。随后同一段叙述结束。转场：伙伴来到河岸。终场归还钥匙。'
   const id = project(content)
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】')) return mapReply(prompt)
+    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】') || prompt.includes('逐条核对事件陈述')) return mapReply(prompt)
     const marker = '【原文片段】\n', input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
     const units = input.passages.flatMap((passage: { units: Array<{ id: number; text: string }> }) => passage.units)
     return JSON.stringify({ sections: [{ start_unit: units[0].id, title: '得到钥匙', episode_number: null, summary: '林舟得到钥匙', characters: [], events: [] },
@@ -247,7 +247,7 @@ test('model-selected continuous scenes retain one semantic unit while episode ch
   for (const differentEpisode of [false, true]) {
     const id = project('同一场戏，持续行动。'.repeat(1600)); let maps = 0
     const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-      if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】')) return mapReply(prompt)
+      if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】') || prompt.includes('逐条核对事件陈述')) return mapReply(prompt)
       maps++; const units = batchUnits(prompt)
       return JSON.stringify({ sections: [
         { ...sectionAt(units[0]!.id, '行动开始'), episode_number: 1 },
@@ -275,7 +275,7 @@ test('retry reuses the parsed map and valid siblings, sending only damaged secti
   const content = '返乡：主角回到旧屋。河岸：伙伴归还钥匙。终章：众人告别。', id = project(content)
   let mapCalls = 0, repairCalls = 0, unavailable = true
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】')) return mapReply(prompt)
+    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】') || prompt.includes('逐条核对事件陈述')) return mapReply(prompt)
     if (prompt.includes('【局部证据修复】')) {
       repairCalls++
       const marker = '【局部证据修复】\n', input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
@@ -304,7 +304,7 @@ test('completed local evidence fixes survive a later repair interruption without
   const content = '返乡：主角回到旧屋。河岸：伙伴归还钥匙。终章：众人告别。', id = project(content)
   const repairedTitles: string[] = []; let mapCalls = 0, unavailable = true
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】')) return mapReply(prompt)
+    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】') || prompt.includes('逐条核对事件陈述')) return mapReply(prompt)
     if (prompt.includes('【局部证据修复】')) {
       const marker = '【局部证据修复】\n', input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
       repairedTitles.push(input.title)
@@ -326,7 +326,7 @@ test('persistent evidence problems stop without splitting or re-reading any sour
   const content = `返乡。${'河岸漫长的行动。'.repeat(260)}告别。`, id = project(content)
   let maps = 0, repairs = 0
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】')) return mapReply(prompt)
+    if (prompt.includes('【全剧整合资料】') || prompt.includes('【原稿分析核对资料】') || prompt.includes('逐条核对事件陈述')) return mapReply(prompt)
     if (prompt.includes('【局部证据修复】')) { repairs++; return JSON.stringify({ fixes: [{ kind: 'events', index: 0, evidence: { unit_id: 999999 } }] }) }
     maps++; const units = batchUnits(prompt)
     return JSON.stringify({ sections: [sectionAt(units[0]!.id, '返乡'), sectionAt(units[1]!.id, '河岸', 999999), sectionAt(units.at(-1)!.id, '告别')] })

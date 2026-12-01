@@ -3,7 +3,7 @@ import { generateStructuredOutput, type StructuredGenerator } from '../generatio
 import { modelTaskPolicies } from '../generation/model-task-policy.js'
 import { withModelOperationStage } from '../generation/model-result-observation.js'
 import { storyboardDirectingReviewSchema, validateStoryboardDirectingReview, type StoryboardDirectingReview } from './storyboard-directing.js'
-import { storyboardField, storyboardRepairFields, storyboardValueSignature, type ReviewSequence } from './storyboard-review-scope.js'
+import { storyboardEvidenceCatalog, storyboardField, storyboardRepairFields, storyboardValueSignature, type ReviewSequence } from './storyboard-review-scope.js'
 
 type Field = { key: string; scene_id: string; shot_index: number | null; field: typeof storyboardRepairFields[number]; current: unknown; issue_indexes: number[] }
 type Note = { issue_index: number; scene_id: string; shot_index: number | null; field: string; reason: string }
@@ -53,7 +53,7 @@ export async function completeStoryboardRepairScope(input: {
   const schema = z.object({ outcome: z.enum(['complete', 'inconclusive']),
     checked_fields: z.array(z.enum(keys)).length(fields.length),
     additions: z.array(z.object({ issue_index: z.number().int().nonnegative().max(original.issues.length - 1),
-      field_key: z.enum(keys), quote: z.string().trim().min(1).max(2000), reason: z.string().trim().min(1).max(400) }).strict()).max(32),
+      field_key: z.enum(keys), quote: z.string().trim().min(1).max(2000).optional(), reason: z.string().trim().min(1).max(400) }).strict()).max(32),
   }).strict()
   type Audit = z.infer<typeof schema>
   const merge = (audit: Audit) => {
@@ -64,6 +64,7 @@ export async function completeStoryboardRepairScope(input: {
     }
     if (audit.outcome === 'inconclusive' && audit.additions.length) fail('未确认的范围复核不能追加修改权限')
     const report = structuredClone(original), notes: Note[] = [], seen = new Set<string>()
+    const entries = storyboardEvidenceCatalog(input.candidate.scenes)
     for (const addition of audit.additions) {
       const field = fields.find(field => field.key === addition.field_key)!, issue = report.issues[addition.issue_index]!
       if (!field.issue_indexes.includes(addition.issue_index) || issue.severity !== 'error') fail('范围复核只能补充同一已确认错误的镜头字段')
@@ -72,9 +73,12 @@ export async function completeStoryboardRepairScope(input: {
         fail('范围复核不能重复追加已经授权的字段')
       }
       seen.add(id)
+      const evidence = entries.find(entry => entry.scene_id === field.scene_id && entry.shot_index === field.shot_index &&
+        entry.field === field.field && (!addition.quote || entry.quote.includes(addition.quote)))
+      if (!evidence) return fail('选定字段没有可定位的原文证据')
       issue.evidence_refs ||= []
-      if (!issue.evidence_refs.some(ref => ref.scene_id === field.scene_id && ref.shot_index === field.shot_index && ref.field === field.field && ref.quote === addition.quote)) {
-        issue.evidence_refs.push({ scene_id: field.scene_id, shot_index: field.shot_index, field: field.field, quote: addition.quote })
+      if (!issue.evidence_refs.some(ref => ref.scene_id === field.scene_id && ref.shot_index === field.shot_index && ref.field === field.field && ref.quote === (addition.quote || evidence.quote))) {
+        issue.evidence_refs.push(addition.quote ? { scene_id: field.scene_id, shot_index: field.shot_index, field: field.field, quote: addition.quote } : evidence)
       }
       issue.repair_scope ||= []
       let scope = issue.repair_scope.find(scope => scope.scene_id === field.scene_id && scope.shot_index === field.shot_index)
@@ -104,7 +108,7 @@ export async function completeStoryboardRepairScope(input: {
       '逐项检查fields全部字段：假设原repair_scope按repair建议替换，剩余未修改字段是否仍表达同一缺陷的相反约束。' +
       '重点检查动作阶段在video_prompt正文、prompt、起止状态、图片首帧、摄影落点、剪辑与cut_note中的所有表达。' +
       '例如把end_state和cut改为手指轻触物件时，若video_prompt仍要求保持距离，必须以该字段原文补入修复范围；正确的邻镜起点和首帧是对照依据，不因被引用就修改。' +
-      '只为同一error的遗漏矛盾字段返回additions，用程序给定field_key和原issues索引issue_index，quote逐字引用该字段当前原文，reason简短说明与现有修复方向的具体冲突和应保持的其他事实。' +
+      '只为同一error的遗漏矛盾字段返回additions，用程序给定field_key和原issues索引issue_index，省略quote，由程序按field_key提取原文，reason简短说明与现有修复方向的具体冲突和应保持的其他事实。' +
       '已有scope字段不能重复追加，不能修改正确对照、无关风格/剧情/技能、镜数、顺序、身份、台词、声音或时长；不得通过改变正确邻镜来迁就错误内容。' +
       'scene_direction仅在原问题已有场面修复授权时可补；字段key不提供的范围无权限。checked_fields列出所有已检查的字段key且无重复。' +
       `checked_fields固定完整列表必须逐字返回${JSON.stringify(keys)}，不仅列出待修复字段。` +

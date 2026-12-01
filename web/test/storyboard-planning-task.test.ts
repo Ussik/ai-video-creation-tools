@@ -154,6 +154,24 @@ test('outline recheck failure keeps upstream punctuation and explains pending de
   assert.equal(task.error!.message, '模型接口连接中断，未获得完整响应。')
 })
 
+test('pending delivery is shown correctly for both current and previously saved task records', () => {
+  for (const failure_type of ['identity_conflict', 'delivery_pending'] as const) {
+    const message = planningTaskFailure({ ...running, status: 'failed', error: { stage: 'generating',
+      code: 'structured_initial_delivery_pending', failure_type, message: '模型响应尚未确认。' } })
+    assert.match(message, /模型请求结果待确认/)
+    assert.match(message, /核对上次模型请求/)
+    assert.doesNotMatch(message, /身份冲突|重新规划|重试/)
+  }
+})
+
+test('failure during the first expansion identifies the shot and explains what will be reused', () => {
+  const message = planningTaskFailure({ ...running, status: 'failed', can_resume: true,
+    progress: { phase: 'shots', completed_shots: 0, total_shots: 3, current_scene_id: 'scene-1', current_shot_index: 0, recovery: 'none' },
+    error: { stage: 'generating', failure_type: 'transport', code: 'api_error', message: '上游请求失败' } }, () => '夜市')
+  assert.match(message, /^镜头扩写未完成.*夜市.*第 1 镜/)
+  assert.match(message, /大纲和已通过的复核已保留/)
+})
+
 test('failure boundary adds punctuation only when the upstream sentence needs it', () => {
   for (const ending of ['', '。', '！', '？', '.', '!', '?']) {
     const message = planningTaskFailure({ ...running, status: 'failed', can_resume: true,

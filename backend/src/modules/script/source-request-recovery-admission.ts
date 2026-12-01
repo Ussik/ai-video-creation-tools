@@ -4,7 +4,7 @@ import { sourceQualityRepairUpgradeBinding } from './script-source-quality-repai
 import { db, newId, now } from '../../infrastructure/database/db.js'
 import type { ScriptSourceAnalysis, ScriptSourceDocument } from '@video-studio/shared/script/script-source-document'
 import { explicitModelWorkflowBudgetResume, modelWorkflowBudgetKey } from '../generation/model-workflow-budget.js'
-import { sourceRequestBlockers, sourceRecoveryConflict, sourceRecoveryDigest } from './source-request-recovery.js'
+import { pendingSourceRecoveryEpochs, sourceRequestBlockers, sourceRecoveryConflict, sourceRecoveryDigest } from './source-request-recovery.js'
 import { sourceCheckpointResponseFact, type SourceRequestReconciliation, type SourceRequestRecoveryProgress,
   type SourceRequestRecoveryWorkflowSummary } from '@video-studio/shared/script/script-source-request-recovery'
 export type { SourceRequestLocalRecoveryDecision } from '@video-studio/shared/script/script-source-request-recovery'
@@ -63,6 +63,30 @@ function reconciliation(projectId: string, context: Context, blockers: ReturnTyp
   else facts = { ...base, status: 'no_pending_request', next: sourceAnalysisResume(context.state).next?.model_required ? 'explicit_continue' : 'none',
     message: '当前步骤没有待取回回答的标记。没有台账阻断不表示分析已经完成；下一步按已保存分析状态处理，生成新内容仍须单独确认。' }
   return { facts, admission, selected }
+}
+
+/** A local replay can inspect several sibling checkpoints in one analysis
+ * round. Clear every marker with an exact trusted-not-sent admission proof,
+ * while leaving accepted or ambiguous requests protected. */
+function clearTrustedNotSentCheckpoints(projectId: string, state: Analysis) {
+  const cleared: NonNullable<ReturnType<typeof sourceModelAdmissionFact>['evidence']>[] = []
+  const runs = [state.id, ...(state.story_response_run_ids || [])]
+  for (const item of sourceAnalysisRecoveryCheckpoints(state)) {
+    const checkpoint = item.checkpoint
+    const marker = item.phase === 'correction' ? checkpoint?.correction_started : checkpoint?.initial_started
+    if (!marker) continue
+    const admission = sourceModelAdmissionFact(projectId, {
+      run_ids: runs, input_hash: marker.input_hash, phase: item.phase,
+      ...('intent_id' in marker ? { intent_id: marker.intent_id as string } : {}),
+      ...(item.binding ? { checkpoint_binding: item.binding } : {}),
+    })
+    if (admission.verdict !== 'trusted_not_sent') continue
+    if (!applyTrustedNotSentToCheckpoint(checkpoint!, admission)) {
+      sourceRecoveryConflict('本次派发前拒绝证据已变化，未清除任何请求标记。')
+    }
+    cleared.push(admission.evidence!)
+  }
+  return cleared
 }
 function view(projectId: string, context: Context) {
   const { state, document } = context
@@ -159,9 +183,7 @@ export function reconcileSourceRequestRecovery(projectId: string, input: SourceR
     if (!original) sourceRecoveryConflict('分析已变化，本地恢复未保存。')
     const next = structuredClone(context.state)
     const assessed = reconciliation(projectId, { ...context, state: next }, sourceRequestBlockers(projectId, [next.id, ...(next.story_response_run_ids || [])]))
-    if (assessed.facts.status === 'trusted_not_sent' && assessed.selected.checkpoint && assessed.admission) {
-      if (!applyTrustedNotSentToCheckpoint(assessed.selected.checkpoint, assessed.admission)) sourceRecoveryConflict('本次派发前拒绝证据已变化，未清除任何请求标记。')
-    }
+    const cleared = clearTrustedNotSentCheckpoints(projectId, next)
     prepareSourceQualityNextRound(next)
     const nextContext = { ...context, state: next }
     const after = reconciliation(projectId, nextContext, sourceRequestBlockers(projectId, [next.id, ...(next.story_response_run_ids || [])])).facts
@@ -171,7 +193,7 @@ export function reconcileSourceRequestRecovery(projectId: string, input: SourceR
     db.prepare(`INSERT INTO source_request_local_recoveries
       (id,project_id,client_action_id,request_digest,analysis_binding,analysis_id,before_snapshot,after_snapshot,facts,created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?)`).run(actionId, projectId, input.client_action_id, digest, sourceRequestRecoveryBinding(context), context.state.id,
-        original.snapshot, afterSnapshot, JSON.stringify({ before: assessed.facts, admission: assessed.admission, after }), stamp)
+        original.snapshot, afterSnapshot, JSON.stringify({ before: assessed.facts, admission: assessed.admission, cleared, after }), stamp)
     if (afterSnapshot !== original.snapshot) {
       const changed = db.prepare('UPDATE script_source_analyses SET snapshot=?,updated_at=? WHERE project_id=? AND id=? AND snapshot=?')
         .run(afterSnapshot, stamp, projectId, context.state.id, original.snapshot)
@@ -181,6 +203,27 @@ export function reconcileSourceRequestRecovery(projectId: string, input: SourceR
       local_revalidate: after.next === 'local_revalidate' }
   }).immediate()
 }
+/** The new attempt may replace only the initial marker covered by its
+ * unconsumed permit. The original request and admission evidence stay durable. */
+export function preparedSourceInitialRetry(projectId: string, state: Analysis) {
+  const [permit, sibling] = pendingSourceRecoveryEpochs(projectId, [state.id])
+  if (!permit || sibling || permit.delivery !== 'not_sent' || permit.response_key || permit.local_request_id) return
+  const matches = sourceAnalysisRecoveryCheckpoints(state).filter(({ checkpoint, phase }) => {
+    const marker = checkpoint?.initial_started
+    if (phase !== 'initial' || checkpoint?.raw !== undefined || !marker?.intent_id ||
+      marker.input_hash !== checkpoint?.input_hash) return false
+    const fact = sourceModelAdmissionFact(projectId, { run_ids: state.story_response_run_ids || [],
+      intent_id: marker.intent_id, input_hash: marker.input_hash, phase: 'initial' })
+    if (fact.verdict !== 'dispatched' && fact.verdict !== 'accepted') return false
+    return !!db.prepare(`SELECT 1 FROM source_model_admission_events e JOIN source_request_recovery_actions a
+      ON a.id=? AND a.project_id=e.project_id AND a.target_run_id=? AND a.decision='abandon_and_resume'
+      WHERE e.project_id=? AND e.intent_id=? AND e.scope=? AND e.request_key=?
+      AND e.run_id=json_extract(a.original_snapshot,'$.blocker.run_id') AND e.outcome='dispatched'`)
+      .get(permit.action_id, state.id, projectId, marker.intent_id, permit.scope, permit.request_key)
+  })
+  return matches.length === 1 ? matches[0]!.checkpoint : undefined
+}
+
 export function admitSourceRequestRecovery(projectId: string, input: SourceRequestRecoveryDecision, load: () => Context,
   options: { preserveBudget?: boolean } = {}) {
   return db.transaction(() => {

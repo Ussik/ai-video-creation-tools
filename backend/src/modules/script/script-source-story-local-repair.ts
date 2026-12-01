@@ -1,9 +1,10 @@
+import type { ScriptSourceCharacterEvidenceIssue } from '@video-studio/shared/script/script-source-document'
 import { z } from 'zod'
 import { fixedLocalRepair, type StructuredOutputLocalPlanner } from '../generation/model-output-local-repair.js'
 /** Only schema-addressed fields and explicitly invalid reference entries are
  * eligible. Coverage omissions/identity ambiguity cannot authorize wholesale
  * replacement of a valid array, silent deletion or a new semantic review. */
-export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, evidence: unknown): StructuredOutputLocalPlanner {
+export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, evidence: unknown, options?: { legacyRoleRepair?: boolean; rejectLegacyRoleRepair?: boolean }): StructuredOutputLocalPlanner {
   return (candidate, failure) => {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) || !(schema instanceof z.ZodObject)) return
     const input = candidate as Record<string, unknown>, targets = new Map<string, { key: string; path: Array<string | number>; schema: z.ZodType }>()
@@ -39,10 +40,23 @@ export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, ev
           targets.set(`${field}_${index}`, { key: `${field}_${index}`, path: [field, index], schema: fieldSchema.element as z.ZodType })
       })
     }
-    const evidenceIssue = (failure.error as { sourceEvidenceIssue?: unknown } | undefined)?.sourceEvidenceIssue
-    if (evidenceIssue && typeof evidenceIssue === 'object' && 'character_name' in evidenceIssue && Array.isArray(input.characters) && schema.shape.characters instanceof z.ZodArray) {
-      const at = input.characters.findIndex(item => item?.name === (evidenceIssue as { character_name: string }).character_name)
-      if (at >= 0) targets.set(`characters_${at}`, { key: `characters_${at}`, path: ['characters', at], schema: schema.shape.characters.element as z.ZodType })
+    const evidenceFailure = failure.error as { sourceEvidenceIssue?: ScriptSourceCharacterEvidenceIssue; sourceRoleEvidenceIssues?: ScriptSourceCharacterEvidenceIssue[] } | undefined
+    const evidenceIssue = evidenceFailure?.sourceEvidenceIssue
+    const roleIssues = evidenceFailure?.sourceRoleEvidenceIssues || []
+    const repairingRoles = roleIssues.length > 0 && !options?.legacyRoleRepair
+    if (roleIssues.length && options?.rejectLegacyRoleRepair) throw Object.assign(
+      new Error('旧纠正请求只允许修改别名，实际未通过的是身份描述的原文引用。继续可重新生成人物未完成项，并复用已完成的整合结果。'),
+      { code: 'source_story_role_repair_plan_invalid', statusCode: 422, structuredOutputContract: 'script_source_story_characters' })
+    const characterIssues = repairingRoles ? roleIssues : evidenceIssue ? [evidenceIssue] : []
+    if (Array.isArray(input.characters) && schema.shape.characters instanceof z.ZodArray) {
+      const characterSchema = schema.shape.characters.element as z.ZodObject<any>
+      const field = repairingRoles ? 'roles' : 'aliases'
+      for (const issue of characterIssues) {
+        const at = input.characters.findIndex(item => item?.name === issue.character_name)
+        if (at < 0) continue
+        const key = `characters_${at}_${field}`
+        targets.set(key, { key, path: ['characters', at, field], schema: characterSchema.shape[field] as z.ZodType })
+      }
     }
     const rangeIssue = (failure.error as { sourceEvidenceRangeIssue?: { field: string; indices: number[] } } | undefined)?.sourceEvidenceRangeIssue
     if (rangeIssue && Array.isArray(input[rangeIssue.field]) && schema.shape[rangeIssue.field] instanceof z.ZodArray) {
@@ -67,7 +81,9 @@ export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, ev
       constraints: '只纠正固定字段/引用，保留原事实、否定和前提，不删除事实或补写剧情。资料不足则停止。'
     }
     const errors: unknown[] = []
-    if (evidenceIssue) errors.push({ type: 'character_evidence', ...evidenceIssue })
+    for (const issue of characterIssues) errors.push({ type: 'character_evidence', ...issue, action: repairingRoles
+      ? '只核对该人物的roles。保留有原文依据的其他身份；为有依据的身份引用真实章节并使用可核验的原文表述，删除无法从原稿核实的身份。'
+      : 'aliases只能保留原文真实称呼；职业、部门、职位和身份描述应从aliases移除并由roles或description承载' })
     if (rangeIssue) errors.push({ type: 'evidence_out_of_range', ...rangeIssue })
     if (scopeIssue) errors.push({ type: 'scope_ambiguous', ...scopeIssue })
     if (errors.length) promptData.validation_errors = errors

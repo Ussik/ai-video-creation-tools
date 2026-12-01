@@ -17,9 +17,10 @@ export default function ScriptSourceProduction({ source, scenesVersion, unavaila
   const [error, setError] = useState<string | null>(null), [notice, setNotice] = useState('')
   const lock = useRef(false), serial = useRef(0)
   const endpoint = `/projects/${source.project_id}/script/source/production`
+  const awaitingManuscript = source.manuscript_status === 'pending' && !source.analysis?.effective_manuscript_ready
   const keyOf = (episode: SourceProductionState['episodes'][number]) => `${episode.episode_number}:${episode.offset}`
   useEffect(() => {
-    if (!started) { setLoading(false); return }
+    if (!started || awaitingManuscript) { setLoading(false); setState(null); return }
     const token = ++serial.current
     setLoading(true); setError(null)
     void api<SourceProductionState>(endpoint).then(value => {
@@ -32,7 +33,7 @@ export default function ScriptSourceProduction({ source, scenesVersion, unavaila
     }).catch(issue => { if (token === serial.current) setError(issue instanceof Error ? issue.message : String(issue)) })
       .finally(() => { if (token === serial.current) setLoading(false) })
     return () => { serial.current++ }
-  }, [started, endpoint, source.updated_at, source.revision, scenesVersion, reload])
+  }, [started, awaitingManuscript, endpoint, source.updated_at, source.revision, scenesVersion, reload])
   const episode = state?.episodes.find(item => keyOf(item) === selected)
   useEffect(() => { setOffsets(episode?.scenes.filter(scene => !episode.imported_offsets.includes(scene.offset) && !episode.blocked_scene_offsets?.includes(scene.offset)).map(scene => scene.offset).slice(0, 100) || []); setNotice('') }, [selected, state])
   async function prepare() {
@@ -51,8 +52,9 @@ export default function ScriptSourceProduction({ source, scenesVersion, unavaila
     finally { lock.current = false; setWorking(false) }
   }
   const disabled = unavailable || loading || working
-  return <section className="sd-source-production" aria-label="按原稿制作">
-    <strong>使用上传原稿</strong><p>{started ? '选择本次制作范围，直接使用原文；不会分析或审核原稿。' : '原稿已保存。仅在你发起具体创作或制作任务后读取原文。'}</p>
+  if (awaitingManuscript) return <p role="status">统一稿尚未就绪，完成格式整理后可选择制作范围。</p>
+  return <section className="sd-source-production" aria-label="选择剧本制作范围">
+    <strong>选择剧本制作范围</strong>
     {!started && <Button disabled={unavailable} onClick={() => setStarted(true)}>选择本次制作范围</Button>}
     {loading && <p role="status">正在读取本地目录与已保存场次…</p>}
     {state && <Select aria-label="选择制作集数" placeholder="请选择并核对实际正文范围" value={selected} onChange={setSelected} disabled={disabled} allowDeselect={false}

@@ -12,11 +12,11 @@ import { generateStructuredOutput } from '../src/modules/generation/model-output
 import { streamText, type GenerationModel } from '../src/infrastructure/providers/providers.js'
 import { structuredOutputStrategy } from '../src/infrastructure/providers/text-output-capability.js'
 import { safeModelResult } from '../src/infrastructure/observability/model-results.js'
-function fixture() {
+function fixture(repetitions = 30) {
   let content = ''
   const state: ScriptSourceAnalysis = { id: 'evidence', source_version: 'v1', model_id: 'fixture', status: 'running', phase: 'synthesis', total_chunks: 1, completed_chunks: 1, sections: [], updated_at: 'now', error: null, analysis_mode: 'extract' }
   for (let id = 0; id < 62; id++) {
-    const text = `第${id + 1}集\n` + `${id}号钟只能敲一次，不得提前。`.repeat(30) + '\n', evidence = { offset: content.length, quote: text }
+    const text = `第${id + 1}集\n` + `${id}号钟只能敲一次，不得提前。`.repeat(repetitions) + '\n', evidence = { offset: content.length, quote: text }
     state.sections.push({ offset: content.length, length: text.length, title: `第${id + 1}集`, episode_number: id + 1, summary: '摘要只用于定位。', characters: [], events: Array.from({ length: 5 }, () => ({ summary: '敲钟前仍须满足限制。', evidence })), open_threads: id === 0 ? ['终章归还信物'] : [] }); content += text
   }
   return { state, source: { filename: 'offline.md', content } }
@@ -34,8 +34,22 @@ test('evidence pack preserves exact conditions, remote locators and expansion wi
   assert.deepEqual(initial.selected_section_ids, [0, 1]); assert.equal(initial.position_index.length, 62); assert.ok(initial.position_index[61]!.event_locators.length)
   assert.equal(expanded.source_ranges.at(-1)!.content, source.content.slice(state.sections[61]!.offset)); assert.match(expanded.source_ranges[0]!.content, /只能敲一次，不得提前/); assert.deepEqual(state, before)
 })
+test('compact character merge keeps the exact evidence and all chapter locators', () => {
+  const { state, source } = fixture()
+  const task = { key: 'characters_merge:fixture', kind: 'characters_merge' as const, section_ids: [0] }
+  const previous = sourceStoryEvidenceInput(state, source, task, [61], true)
+  const compact = sourceStoryEvidenceInput(state, source, task, [61], true, true)
+  assert.deepEqual(compact.source_ranges, previous.source_ranges)
+  assert.deepEqual(compact.facts, previous.facts)
+  assert.deepEqual(compact.unresolved, previous.unresolved)
+  assert.deepEqual(compact.position_index.map(item => item.id), previous.position_index.map(item => item.id))
+  assert.equal(compact.position_index[61]?.episode_number, 62)
+  assert.ok(compact.position_index.every(item => !('event_locators' in item) && !('open_threads' in item)))
+  assert.ok(JSON.stringify(compact.position_index).length < JSON.stringify(previous.position_index).length)
+})
 test('global v7 synthesis sends full source to cross-chapter tasks instead of chained evidence expansion', async () => {
   const { state, source } = fixture(), calls: string[] = []
+  delete state.analysis_mode
   const generate = async (prompt: string) => {
     const input = packet(prompt), key = input.part.key; calls.push(key)
     if (['threads', 'uncertainties'].includes(input.part.kind)) {
@@ -60,6 +74,19 @@ test('each list dimension uses one fixed field patch, preserves siblings, and ne
     }, 'DO_NOT_RESEND_WHOLE_SOURCE', { ...sourceStructuredPolicy(), localRepairOnly: true, checkpoint: {}, planLocalRepair: storyPartLocalRepair(schema, 1, { source_ranges: ['必要证据'] }) })
     assert.equal(calls, 2); assert.deepEqual(value[field]![0], valid)
   }
+})
+
+test('unsupported character aliases use an aliases-only repair target', () => {
+  const schema = z.object({ characters: z.array(z.object({ name: z.string(), aliases: z.array(z.string()), description: z.string(), section_ids: z.array(z.number()) }).strict()) }).strict()
+  const candidate = { characters: [{ name: '林清晏', aliases: ['第七科实习调查员'], description: '第七科实习调查员。', section_ids: [0] }] }
+  const planner = storyPartLocalRepair(schema, 1, { source_ranges: ['原文'] })
+  const repair = planner(candidate, { issues: [], error: Object.assign(new Error('evidence'), { sourceEvidenceIssue: {
+    task_key: 'characters:0', character_name: '林清晏', name: '第七科实习调查员', section_ids: [0], evidence_section_ids: [],
+  } }) })
+  assert.ok(repair)
+  const fixed = repair!.apply({ repairs: { characters_0_aliases: [] } }) as typeof candidate
+  assert.deepEqual(fixed.characters[0]!.aliases, [])
+  assert.equal(fixed.characters[0]!.description, candidate.characters[0]!.description)
 })
 test('unlocated business errors stop with complete answer retained and zero full corrections', async () => {
   const schema = z.object({ summary: z.string(), threads: z.array(z.string()) }).strict(), checkpoint: any = {}; let calls = 0
@@ -105,6 +132,9 @@ test('130 received characters without terminal protocol never become repaired JS
   await assert.rejects(generateStructuredOutput('script_source_story_threads', schema, generate, 'source', { ...sourceStructuredPolicy(true), guardInitialDispatch: true, checkpoint }))
   assert.equal(calls, 1); assert.equal(checkpoint.raw, undefined); assert.ok(checkpoint.initial_started)
   assert.equal(metrics[0].response_chars, 130); assert.equal(metrics[0].response_complete, false); assert.equal(metrics[0].delivery, 'output_started')
+  assert.equal(metrics[0].received_events, 3)
+  assert.ok(metrics[0].last_event_ms <= metrics[0].request_elapsed_ms)
+  assert.equal(metrics[0].event_silence_ms, metrics[0].request_elapsed_ms - metrics[0].last_event_ms)
   await assert.rejects(generateStructuredOutput('script_source_story_threads', schema, generate, 'source', { ...sourceStructuredPolicy(true), guardInitialDispatch: true, checkpoint }))
   assert.equal(calls, 1)
 })
@@ -117,15 +147,24 @@ test('new task ambiguous syntax never purchases a model syntax approval or full 
   assert.equal(calls, 1)
 })
 
-test('global tasks do not create expansion checkpoints when a sibling is interrupted', async () => {
-  const { state, source } = fixture(), calls: string[] = []
+test('fresh extraction keeps distant sections discoverable without sending all their facts', async () => {
+  const { state, source } = fixture(45), calls: string[] = []
+  assert.ok(source.content.length > 32_000)
   const generate = async (prompt: string) => {
     const input = packet(prompt)
     calls.push(input.part.key)
     if (['threads', 'uncertainties'].includes(input.part.kind)) {
-      assert.equal(input.evidence_input, undefined)
-      assert.equal(input.complete_source, true)
-      assert.equal(input.source.content, source.content)
+      assert.equal(input.complete_source, false)
+      assert.equal(input.source.content, undefined)
+      const evidence = input.evidence_input
+      const legacy = sourceStoryEvidenceInput(state, source, input.part)
+      assert.deepEqual(evidence.selected_section_ids, legacy.selected_section_ids)
+      assert.deepEqual(evidence.source_ranges, legacy.source_ranges)
+      assert.equal(evidence.position_index.length, state.sections.length)
+      const unread = evidence.position_index.filter((section: { id: number }) => !evidence.selected_section_ids.includes(section.id))
+      assert.ok(unread.length > 0)
+      assert.ok(unread.every((section: { event_locators?: unknown }) => section.event_locators === undefined))
+      assert.ok(JSON.stringify(evidence.position_index).length < JSON.stringify(legacy.position_index).length)
     }
     return sourceAnalysisFixture(prompt)!
   }

@@ -5,6 +5,7 @@ import { currentModelRequestContext } from '../../modules/generation/model-task-
 import { beginTextRequest } from './text-request-usage.js'
 import { estimateTextRequestTokens } from './text-context.js'
 import { textRequestTrace, notifyTextRequest } from './text-request-plan.js'
+import { localModelContent } from './model-request-content.js'
 import { TextOutputLimitError, TextProviderError, annotateTextFailure, transientTextNetworkError, transientTextStatus, textRetryAfter } from './text-errors.js'
 import { geminiImageAnalysisConfig } from '@video-studio/shared/models/image-analysis-settings'
 import { createStreamScope, generationStepBudgets } from '@video-studio/shared/script/script-stream-policy'
@@ -110,6 +111,8 @@ export async function analyzeGeminiImage(model: GenerationModel, provider: Gener
     scope.signal.throwIfAborted()
     usage = beginTextRequest({ request_bytes: metrics.request_bytes, estimated_input_tokens: metrics.estimated_input_tokens! })
     notifyTextRequest('dispatch', { ...metrics }, callbacks.onDispatch)
+    const content = localModelContent(metrics.request_id, [key])
+    content?.('request', JSON.stringify(body), 'json')
     metrics.delivery = 'unknown'
     const started = Date.now()
     const response = await scope.wait(fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: scope.signal, redirect: 'error' }))
@@ -117,6 +120,7 @@ export async function analyzeGeminiImage(model: GenerationModel, provider: Gener
     const requestId = response.headers.get('x-request-id') || response.headers.get('request-id')
     if (requestId && /^[a-zA-Z0-9_.:-]{1,160}$/.test(requestId)) metrics.upstream_request_id = requestId
     const raw = response.ok ? await scope.wait(boundedResponse(response)) : await readTextErrorBody(response, { wait: scope.wait })
+    content?.('response', raw, 'json')
     let payload: ObjectValue = {}
     try { payload = object(JSON.parse(raw)) } catch { /* Report a safe transport error below. */ }
     if (!response.ok || payload.error) {

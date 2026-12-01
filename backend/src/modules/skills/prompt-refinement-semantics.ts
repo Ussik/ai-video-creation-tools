@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { CandidateEvidenceResolution } from '@video-studio/shared/api/ai-candidate-quality'
 import type { GenerationSteps } from '../script/script-generation-steps.js'
 import { z } from 'zod'
+import { modelEvidenceReferences } from '../generation/model-evidence-references.js'
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
 import type { RefinementReferenceIdentity } from './prompt-refinement-references.js'
 import { videoContentReviewSchema } from './video-prompt-checks.js'
@@ -103,11 +104,34 @@ export async function reviewPromptRefinementDetailed(input: PromptRefinementSema
   const run = async <T>(id: string, work: () => Promise<T>, validate: (value: unknown) => T): Promise<T> => options.steps
     ? options.steps.run(`${options.id || 'semantic'}:${id}`, id === 'report' ? '保留语义核对报告' : '核实语义证据', input, work, validate)
     : validate(await work())
+  const sources = {
+    source: modelEvidenceReferences('source', [input.source], 4000),
+    adjustment: modelEvidenceReferences('adjustment', [input.adjustment], 4000),
+    candidate: modelEvidenceReferences('candidate', [input.candidate], 4000),
+  }
+  const resolveEvidence = (raw: unknown) => {
+    const parsed = promptRefinementSemanticReviewSchema.safeParse(raw)
+    if (!parsed.success) return raw
+    for (const line of parsed.data.dialogue) {
+      line.source_evidence = sources.source.resolve(line.source_evidence) || line.source_evidence
+      line.authorization_evidence = sources.adjustment.resolve(line.authorization_evidence) || line.authorization_evidence
+    }
+    for (const check of parsed.data.checks) {
+      check.source_evidence = sources.source.resolve(check.source_evidence) || check.source_evidence
+      check.adjustment_evidence = sources.adjustment.resolve(check.adjustment_evidence) || check.adjustment_evidence
+      check.candidate_evidence = sources.candidate.resolve(check.candidate_evidence) || check.candidate_evidence
+    }
+    for (const conflict of parsed.data.request_conflicts) conflict.evidence = sources.adjustment.resolve(conflict.evidence) || conflict.evidence
+    return parsed.data
+  }
+  const referencePrompt = promptRefinementSemanticInstructions(input) +
+    '\n【证据定位】上面的各证据字段请填写对应目录中的ref_id，程序回填引文。dialogue.text仍选择实际发声的原话。\n' +
+    JSON.stringify(Object.fromEntries(Object.entries(sources).map(([key, catalog]) => [key, catalog.entries])))
   try {
     // Persist classified meaning before evidence work so a locator outage can
     // never hide a completed candidate or discard the paid report.
     review = await run('report', () => generateStructuredOutput('prompt_refinement_semantic_review', promptRefinementSemanticReviewSchema, generate,
-      promptRefinementSemanticInstructions(input), { signal, validate: value => validateSemanticReview(value, input, false) }), value => {
+      referencePrompt, { signal, normalize: resolveEvidence, validate: value => validateSemanticReview(value, input, false) }), value => {
       const parsed = promptRefinementSemanticReviewSchema.parse(value)
       validateSemanticReview(parsed, input, false)
       return parsed

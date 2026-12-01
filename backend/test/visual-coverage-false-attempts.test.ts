@@ -8,6 +8,7 @@ import { appearanceArbitration } from '../src/modules/visuals/visual-appearance-
 import { visualCoverageUnit } from '../src/modules/visuals/visual-coverage-unit.js'
 import { coverageRecoveryPolicy, coverageRecoveryState, coverageRecoveryToken } from '../src/modules/visuals/visual-coverage-recovery.js'
 import { TextInputScopeError } from '../src/infrastructure/providers/text-input-scope.js'
+import { TextProviderError } from '../src/infrastructure/providers/text-errors.js'
 import { visualRetryToken } from '../src/modules/visuals/visual-profile-retry.js'
 import { createGenerationSteps } from '../src/modules/script/script-generation-steps.js'
 import { outputContract } from '../src/modules/generation/model-output.js'
@@ -19,7 +20,7 @@ export function legacyFixture(index = 0) {
   const shot = source.shots[index], profiles = source.profiles.filter((p: any) => keys.includes(p.draft_key))
   const plan = appearanceArbitration(shot, source.scenes[0], profiles)
   const prompt = (plan as any).legacyPrompt || plan.prompt
-  const contract = outputContract('visual_reference_coverage', plan.schema)
+  const contract = outputContract('visual_reference_coverage', plan.bindingSchema)
   const identity = { policy: 'visual-coverage-unit-v1', prompt, schema: contract.schema }, key = '@appearance:' + shot.id
   const stepId = 'unit:' + hash(identity) + ':' + key, originalInput = { identity, key }
   let state: any = { steps: {} }, slot = '', response: any
@@ -196,37 +197,34 @@ test('only trusted pre-dispatch denial is excluded from request counts, arbitrar
 })
 
 test('a provider-terminal correction can retry the same coverage unit while ordinary unknown delivery stays fenced', async () => {
-  const f = legacyFixture(), raw = incident.original_shapes[0]
-  let checkpoint: any = { steps: {} }, calls = 0
-  const responseHash = 'a'.repeat(64), responseSlot = `response:${f.stepId}:${responseHash}`
-  checkpoint.steps[responseSlot] = { input_hash: responseHash, value: {
-    input_hash: responseHash, raw, original_raw: raw,
-    correction_started: { input_hash: 'b'.repeat(64) },
-  } }
-  const execute = (retryToken?: string, trustedTerminalTransport = false) => visualCoverageUnit({ ...f.plan,
-    key: f.key, name: '锁链无声用途仲裁', sceneIds: ['scene'], shotIds: [f.shot.id], retryToken, trustedTerminalTransport,
-    steps: createGenerationSteps({ checkpoint, save: value => { checkpoint = structuredClone(value) } }),
-    generate: async (_prompt, contract) => {
-      calls++
-      assert.equal(contract?.name, 'visual_reference_coverage_local_repair')
-      return JSON.stringify(evidenceWireValue(f.shot, patchFor(contract, finalDecision(f))))
-    },
-  })
-  const blocked = await execute()
-  assert.ok('failure' in blocked)
-  assert.equal(blocked.failure.recovery?.model_call, 'unknown')
-  assert.equal(calls, 0)
-
-  const trustedCheckpoint = structuredClone(checkpoint)
-  const response = trustedCheckpoint.steps[responseSlot].value
-  delete response.correction_started
-  const recovered = coverageRecoveryState(trustedCheckpoint, f.stepId)
-  assert.equal(recovered.blocked, false)
-  const schema = outputContract('visual_reference_coverage', f.plan.schema).schema
-  const contextHash = hash({ policy: coverageRecoveryPolicy, stepId: f.stepId, prompt: f.plan.requestPrompt || f.plan.prompt, schema })
-  const token = coverageRecoveryToken(f.stepId, recovered.parent_hash, contextHash)
-  const retried = await execute(token, true)
-  assert.ok('value' in retried, JSON.stringify(retried))
-  assert.equal(calls, 1)
-  assert.equal(checkpoint.steps[responseSlot].value.correction_started.input_hash, 'b'.repeat(64), 'original private response stays immutable')
+  for (const terminated of [true, false]) {
+    const f = legacyFixture()
+    let checkpoint = f.state
+    const calls: string[] = []
+    const execute = (retryToken?: string) => visualCoverageUnit({ ...f.plan,
+      key: f.key, name: '锁链无声用途仲裁', sceneIds: ['scene'], shotIds: [f.shot.id], retryToken,
+      steps: createGenerationSteps({ checkpoint, save: value => { checkpoint = structuredClone(value) } }),
+      generate: async (_prompt, contract) => {
+        calls.push(contract!.name)
+        if (calls.length === 1) throw Object.assign(new TextProviderError('upstream failed', true, 'api_error'), {
+          delivery: 'accepted', responseTerminated: terminated,
+        })
+        return JSON.stringify(evidenceWireValue(f.shot, finalDecision(f)))
+      },
+    })
+    const pending = await execute()
+    assert.ok('failure' in pending)
+    const failed = await execute(pending.failure.recovery!.token)
+    assert.ok('failure' in failed)
+    assert.deepEqual(calls, ['visual_reference_coverage_local_repair'])
+    assert.equal(failed.failure.model_request_count, 2)
+    assert.equal(failed.failure.recovery?.action, terminated ? 'retry' : 'inspect')
+    const retained = Object.entries(checkpoint.steps).filter(([key]) => key.startsWith('response:'))
+    await execute()
+    assert.equal(calls.length, 1, 'reopening does not dispatch')
+    const retried = await execute(failed.failure.recovery?.token)
+    assert.equal('value' in retried, terminated, JSON.stringify(retried))
+    assert.deepEqual(calls, terminated ? ['visual_reference_coverage_local_repair', 'visual_reference_coverage'] : ['visual_reference_coverage_local_repair'])
+    for (const [key, value] of retained) assert.deepEqual(checkpoint.steps[key], value)
+  }
 })

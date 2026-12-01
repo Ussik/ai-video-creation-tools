@@ -23,6 +23,8 @@ export type ScriptActivity = Omit<TextStructuredObservation, 'structured_enforce
   request_tool_names?: string[]; request_tool_choice?: string;
   response_block_types?: string[]; finish_reason?: string; structured_enforcement?: string;
   request_bytes?: number; response_chars?: number; first_event_ms?: number; first_text_ms?: number;
+  request_elapsed_ms?: number; received_events?: number; last_event_ms?: number; event_silence_ms?: number;
+  request_category?: 'full_source' | 'targeted' | 'local_patch' | 'local_reuse'; input_source_chars?: number; input_index_chars?: number;
   input_tokens?: number; output_tokens?: number; reasoning_tokens?: number; output_limit?: number;
   output_limit_reason?: 'max_output_tokens' | 'length'; output_limit_kind?: 'text' | 'reasoning' | 'tool_arguments';
   cache_read_tokens?: number; cache_write_tokens?: number; cache_miss_tokens?: number; request_purpose?: string;
@@ -35,6 +37,7 @@ export type ScriptActivity = Omit<TextStructuredObservation, 'structured_enforce
   capability_source?: 'override' | 'provider' | 'legacy' | 'unknown';
   attempt_id?: string; request_id?: string; model_id?: string; remote_id?: string; endpoint?: string;
   failure_reason?: 'output_limit'|'context_overflow'|'disconnected'|'refusal'|'invalid_tool'|'invalid_response'|'upstream_error'|'cancelled';
+  failure_kind?: 'transport'|'unknown_result'|'output_limit'|'invalid_json'|'invalid_schema'|'business'|'quality'|'version_conflict'|'cancelled'|'configuration'|'unknown';
   output_parameter?: 'max_output_tokens'|'max_completion_tokens'|'max_tokens'; framing_reserve_tokens?: number;
   raw_reason?: string; delivery?: 'not_sent'|'rejected'|'accepted'|'output_started'|'completed'|'unknown'; output_started?: boolean; response_terminated?: boolean;
   /** Safe protocol shape only; a terminal response can still fail its contract. */

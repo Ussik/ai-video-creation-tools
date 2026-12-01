@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 const dataDir = await mkdtemp(join(tmpdir(), 'studio-source-request-recovery-'))
 process.env.VIDEO_STUDIO_DATA_DIR = dataDir
 const { db, initDb, now } = await import('../src/infrastructure/database/db.js')
-const { sourceModelRecovery, hasSourceModelRun } = await import('../src/modules/script/source-model-recovery.js')
+const { sourceModelRecovery, sourceModelCompletedReader, hasSourceModelRun } = await import('../src/modules/script/source-model-recovery.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { backgroundTextResponse } = await import('../src/infrastructure/providers/text-background.js')
 initDb(); db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run('p', 'source recovery', now(), now())
@@ -282,6 +282,21 @@ test('part recovery reader preserves exact unknown-dispatch barriers and misses 
   assert.equal(posts, 1)
 })
 
+test('an unknown sibling request does not stop an unrelated story task from using its own checkpoint', async () => {
+  const id = 'independent-unknown-sibling', stamp = now()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, id, stamp, stamp)
+  const identity = { source: id, model: 'model', configuration: 'same' }
+  const unknownContract = { name: 'script_source_story_timeline', schema: { type: 'object' } }
+  await assert.rejects(sourceModelRecovery(id, 'old-run', identity, async () => {
+    notifyTextRequest('dispatch', { delivery: 'unknown' }); throw new Error('upstream interrupted')
+  })(id, 'model', 'old timeline', unknownContract, new AbortController().signal), /upstream interrupted/)
+  const newContract = { name: 'script_source_story_characters', schema: { type: 'object' } }
+  let calls = 0
+  const resumed = sourceModelRecovery(id, 'new-run', identity, async () => { calls++; return '{"characters":[]}' })
+  assert.equal(await resumed(id, 'model', 'new characters task', newContract, new AbortController().signal), '{"characters":[]}')
+  assert.equal(calls, 1)
+})
+
 test('a pending sibling permit leaves exact completed part replay readonly and blocks only new dispatch', async () => {
   const id = 'sibling-permit-project', stamp = now(), oldRun = 'sibling-original', newRun = 'sibling-resumed'
   db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, id, stamp, stamp)
@@ -425,4 +440,33 @@ test('whole-story and local-patch completed readers preserve exact inherited led
     assert.equal(calls, 1)
     assert.deepEqual(db.prepare('SELECT * FROM source_model_requests WHERE project_id=? AND run_id=?').all('p', original), before)
   }
+})
+
+test('a directory restart reads the completed exact recovery behind an older unknown request', async () => {
+  const id = 'completed-directory-recovery', stamp = now()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, id, stamp, stamp)
+  const identity = { source: 'same-source', model: 'model', configuration: 'same-configuration' }
+  const contract = { name: 'script_source_map', schema: { type: 'object' } }
+  const args = [id, 'model', 'same directory page', contract, new AbortController().signal] as const
+  const interrupted = sourceModelRecovery(id, 'directory-original', identity, async () => {
+    notifyTextRequest('dispatch', { request_id: 'directory-original-request', delivery: 'unknown' })
+    throw new Error('response lost')
+  })
+  await assert.rejects(interrupted(...args), /response lost/)
+  const { scope, request_key } = db.prepare('SELECT scope,request_key FROM source_model_requests WHERE project_id=?')
+    .get(id) as { scope: string; request_key: string }
+  db.prepare(`INSERT INTO source_request_recovery_actions
+    (id,project_id,client_action_id,request_digest,original_digest,original_snapshot,analysis_binding,target_run_id,decision,created_at)
+    VALUES ('directory-action',?,'directory-client','digest','original','{}','binding','directory-recovery','abandon_and_resume',?)`).run(id, stamp)
+  db.prepare(`INSERT INTO source_request_recovery_epochs
+    (id,action_id,project_id,scope,request_key,run_id,state,delivery,result,consumed_at,local_request_id,updated_at)
+    VALUES ('directory-epoch','directory-action',?,?,?,'directory-recovery','completed','completed',?,?,'directory-recovery-request',?)`)
+    .run(id, scope, request_key, '{"sections":[]}', stamp, stamp)
+  const read = sourceModelCompletedReader(id, 'directory-current', identity)
+  const resumed = sourceModelRecovery(id, 'directory-current', identity, async () => assert.fail('must reuse the complete response'))
+  const before = db.prepare('SELECT * FROM source_request_recovery_epochs WHERE project_id=?').all(id)
+  assert.equal(await read(...args), '{"sections":[]}')
+  assert.equal(await resumed(...args), '{"sections":[]}')
+  assert.equal(await read(id, 'model', 'different directory page', contract, args[4]), undefined)
+  assert.deepEqual(db.prepare('SELECT * FROM source_request_recovery_epochs WHERE project_id=?').all(id), before)
 })

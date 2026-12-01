@@ -19,6 +19,21 @@ export class ReviewPaginationStalledError extends Error {
   }
 }
 
+/** A missing completion flag permits progress only when there are items to validate. */
+export function normalizePagedResponse(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const page = value as Record<string, unknown>
+  if (!Object.hasOwn(page, 'complete') && Array.isArray(page.items) && page.items.length) {
+    return { ...page, complete: false }
+  }
+  return value
+}
+
+export function reviewPaginationInput(prompt: string, schema: z.ZodType, maxItems: number, purpose?: 'review' | 'generation') {
+  return { version: 1, prompt, schema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' }),
+    max_items: maxItems, ...(purpose === 'generation' ? { purpose } : {}) }
+}
+
 /** A paged report completes only after an explicit complete response. Each
  * page reads the intact source prompt; only the report output is partitioned. */
 export async function generatePagedReviewItems<T>(options: {
@@ -43,8 +58,8 @@ export async function generatePagedReviewItems<T>(options: {
   if (!Number.isSafeInteger(options.maxItems) || options.maxItems < 1) throw new Error(`${label}分页条目上限无效`)
   const { steps, parentId, signal } = options
   modelStepSignal(signal)?.throwIfAborted()
-  const itemInputSchema = z.toJSONSchema(options.itemSchema, { io: 'input', unrepresentable: 'any' })
-  const input = { version: 1, prompt: options.prompt, schema: itemInputSchema, max_items: options.maxItems, ...(options.purpose === 'generation' ? { purpose: 'generation' } : {}) }
+  const input = reviewPaginationInput(options.prompt, options.itemSchema, options.maxItems, options.purpose)
+  const itemInputSchema = input.schema
   const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex')
   const validateState = (value: unknown) => {
     const state = z.object({ items: z.array(options.itemSchema).max(options.maxItems), complete: z.boolean(),
@@ -101,6 +116,7 @@ export async function generatePagedReviewItems<T>(options: {
     let incoming: T[] = [], complete = false, failure: unknown
     try {
       const page = await generateStructuredOutput(`${options.name}_page`, pageSchema, options.generate, prompt, {
+        ...(options.name === 'script_source_map' ? { normalize: normalizePagedResponse } : {}),
         ...(options.syntaxRecovery ? { ...sourceStructuredPolicy(options.localRepairOnly) } : {}),
         signal, localRepairOnly: options.localRepairOnly, ...options.outputCheckpoint?.(`${options.name}_page`, prompt, pageSchema),
         planLocalRepair: options.localRepairPlanner?.(`${options.name}_page`, prompt, pageSchema), validate: value => {

@@ -6,6 +6,7 @@ import { generateStructuredOutput, type StructuredGenerator } from '../generatio
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { reportModelResult } from '../generation/model-result-observation.js'
 import { createSourceCharacterEvidence } from './script-source-character-evidence.js'
+import { scriptSourcePassages } from './script-source-map.js'
 import { sourceStorySchema } from './script-source-story-parts.js'
 
 type CharacterPatch = { add_characters: ScriptSourceStory['characters']; add_aliases: Array<{
@@ -28,6 +29,14 @@ const patchSchema = z.object({
     section_ids: ids, identity_evidence: z.object({ section_id: z.number().int().min(0), quote: z.string().min(1) }).strict(),
   }).strict()).max(200),
 }).strict()
+const patchWireSchema = patchSchema.extend({
+  add_aliases: z.array(patchSchema.shape.add_aliases.element.extend({
+    identity_evidence: z.union([
+      patchSchema.shape.add_aliases.element.shape.identity_evidence,
+      z.object({ unit_id: z.number().int().nonnegative() }).strict(),
+    ]),
+  })).max(200),
+})
 function stopped(message: string) {
   return Object.assign(new Error('全剧人物定点修复未完成：' + message), {
     statusCode: 422, code: 'source_story_character_repair_stalled', sourceCharacterRepairStalled: true,
@@ -55,6 +64,21 @@ export async function repairSourceStoryCharacters(state: ScriptSourceAnalysis, c
   const candidateHash = hash([original, source, state.source_version, state.model_id, state.configuration_hash, state.sections]), diagnosisHash = hash(missing)
   const checkpoint = options.checkpoint?.candidate_hash === candidateHash && options.checkpoint.diagnosis_hash === diagnosisHash
     ? options.checkpoint : undefined
+  const units = scriptSourcePassages(source.content).flatMap(passage => passage.units)
+  const normalizePatch = (raw: unknown) => {
+    const parsed = patchWireSchema.safeParse(raw)
+    if (!parsed.success) return raw
+    return { ...parsed.data, add_aliases: parsed.data.add_aliases.map(fix => {
+      if (!('unit_id' in fix.identity_evidence)) return fix
+      const { unit_id } = fix.identity_evidence
+      const unit = units.find(item => item.id === unit_id)
+      const sectionId = unit ? state.sections.findIndex(section => unit.offset >= section.offset &&
+        unit.offset + unit.text.length <= section.offset + section.length) : -1
+      if (!unit || sectionId < 0) return fix
+      return { ...fix, section_ids: [...new Set([...fix.section_ids, sectionId])],
+        identity_evidence: { section_id: sectionId, quote: unit.text } }
+    }) }
+  }
   let current = structuredClone(original), attempted = false
   const retain = (value: SourceStoryCharacterRepairCheckpoint) => {
     options.signal.throwIfAborted()
@@ -151,13 +175,13 @@ export async function repairSourceStoryCharacters(state: ScriptSourceAnalysis, c
         '已完成全文理解，本次仍提供完整原文用于核对身份；只返回add_characters与add_aliases，保留所有既有字段。\n' +
         'add_characters仅增加未被表示的目标角色，name只能来自missing_names且aliases必须为空；每个缺失目标独立保留，禁止在新增人物之间进行别名归并。只有add_aliases能依据identity_evidence把缺失称呼补入已有人物。不凭空命名、不把群体成员合并进头目，群体称呼须保留群体性质，不能凭字符串相似或包含关系认定同一人。\n' +
         'add_aliases仅为现有characters的character_index补充缺失目录别名及真实section_ids，不修改姓名、描述、原有别名或引用。每个名字都必须在所引章节有原文或目录证据。\n' +
-        '别名必须提供identity_evidence，quote逐字来自section_id的原文且同时包含既有姓名或别名及本条全部新增别名，该section_id必须列入本条section_ids；结合完整上下文确认同一身份，两个名字仅在同一句出现不足以证明身份相同。若没有明确同一身份依据，独立保留目标角色，不猜测归并。\n' +
+        '别名必须提供identity_evidence.unit_id，选择同时支持旧称呼和全部新增别名的原文片段，程序回填章节和原文；结合完整上下文确认同一身份，两个名字仅在同一句出现不足以证明身份相同。若没有明确同一身份依据，独立保留目标角色，不猜测归并。\n' +
         '完整覆盖每个missing_names，不能漏项或重复；角色身份未知则如实保留原文称呼。非人物全剧信息由程序原样保留，无需返回。\n' +
-        `【全剧人物定点修复】\n${JSON.stringify({ source, missing_names: missing,
+        `【全剧人物定点修复】\n${JSON.stringify({ source, units: units.filter(unit => unit.text.trim() && missing.some(name => nameKey(unit.text).includes(nameKey(name)))), missing_names: missing,
           sections: state.sections.map((section, section_id) => ({ section_id, offset: section.offset, length: section.length,
             characters: section.characters.map(character => ({ name: character.name, description: character.description, evidence: character.evidence })) })),
           characters: original.characters.map((character, character_index) => ({ character_index, ...character })) })}`,
-        { signal: options.signal, budgetMs: options.budgetMs })
+        { signal: options.signal, budgetMs: options.budgetMs, requestSchema: patchWireSchema, normalize: normalizePatch })
       options.signal.throwIfAborted()
       current = applyObservedPatch(patch)
       repairedPatch = patch

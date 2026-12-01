@@ -7,6 +7,7 @@ import type { TextTool, ToolCall, ToolOutput, ToolTurn } from './text-tools.js'
 import { createStreamScope, generationStepBudgets, textRequestTimeoutMs, textReasoningIdleTimeoutMs, textStreamIdleTimeoutMs } from '@video-studio/shared/script/script-stream-policy'
 import { isUnrestrictedScriptExecution, modelStepSignal } from '../../modules/generation/model-execution.js'
 import { prepareTextRequest, textRequestTrace, notifyTextRequest, createTextRequestActivity } from './text-request-plan.js'
+import { localModelContent } from './model-request-content.js'
 import { currentTaskReasoning, reasoningMetrics } from './task-reasoning.js'
 import { beginTextRequest } from './text-request-usage.js'
 import { parseTextUsage, requestPurpose } from './text-usage-parse.js'
@@ -67,9 +68,14 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
   } else {
     // Tool access is granted by the current invocation, never by a request template.
     delete body.tools; delete body.tool_choice
-    if (input.request.structured_output && settings.structured_output_mode && settings.structured_output_mode !== 'prompt') {
+    if (contract && settings.structured_output_mode === 'prompt' && record(body.output_config) && 'format' in body.output_config) {
+      const { format: _format, ...rest } = body.output_config
+      if (Object.keys(rest).length) body.output_config = rest
+      else delete body.output_config
+    }
+    if (contract && settings.structured_output_mode && settings.structured_output_mode !== 'prompt') {
       if (settings.structured_output_mode !== 'json_schema') throw new Error('Anthropic Messages 结构化输出仅支持 prompt 或 json_schema')
-      body.output_config = { ...(record(body.output_config) ? body.output_config : {}), format: { type: 'json_schema', schema: input.request.structured_output.schema } }
+      body.output_config = { ...(record(body.output_config) ? body.output_config : {}), format: { type: 'json_schema', schema: contract.schema } }
     }
   }
   const outgoing = withTextImageInput(body, input.request.images, 'anthropic_messages', settings) as Item
@@ -116,6 +122,8 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
   const closedBlocks = new Set<number>()
   const argumentsByBlock = new Map<number, string>()
   let text = '', stopReason: string | null = null, complete = false
+  const localContent = localModelContent(metrics.request_id, [input.key])
+  let savedLocalResponse = false
   let upstreamMessage: string | undefined, retryAfterMs: number | undefined
   const setUsage = (value: unknown) => {
     const parsed = parseTextUsage(value)
@@ -198,6 +206,7 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     transport.signal.throwIfAborted(); transport.start()
     usage = beginTextRequest({ request_bytes: metrics.request_bytes, estimated_input_tokens: capacity.estimated_input_tokens, reserved_output_tokens: cap })
     notifyTextRequest('dispatch', { ...metrics }, input.onDispatch)
+    localContent?.('request', rawBody, 'json')
     metrics.delivery = 'unknown'
     const response = await transport.wait(fetch(input.url, { method: 'POST', headers: {
       'Content-Type': 'application/json', Accept: 'text/event-stream, application/json', ...headers,
@@ -206,7 +215,11 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     metrics.upstream_request_id = requestIdentifier(response.headers.get('request-id')) || requestIdentifier(response.headers.get('x-request-id'))
     activity.headers()
     retryAfterMs = textRetryAfter(response.headers.get('retry-after'))
-    if (!response.ok) throw input.httpError(response, await readTextErrorBody(response, { wait: transport.wait, onChunk: transport.event }), input.url, started, model.remote_id, [input.key, prefix + input.key])
+    if (!response.ok) {
+      const raw = await readTextErrorBody(response, { wait: transport.wait, onChunk: transport.event })
+      localContent?.('response', raw, 'json')
+      throw input.httpError(response, raw, input.url, started, model.remote_id, [input.key, prefix + input.key])
+    }
     if (response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
       const reader = response.body.getReader(), decoder = new TextDecoder()
       let buffer = ''
@@ -247,8 +260,12 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     if (!complete || !stopReason) throw new TextProviderError(`Messages 连接提前结束，未收到完整结束事件${tool ? '，未执行本轮工具调用' : ''}。`, true, 'stream_disconnected', metrics.http_status, undefined, retryAfterMs)
     if ([...blocks.keys()].some(index => !closedBlocks.has(index))) throw new TextProviderError('Messages 响应含未闭合内容单元，未执行工具调用', false, 'bad_response_body')
     if (!tool && stopReason === 'tool_use') throw new TextProviderError('当前模型请求未授权工具调用，但模型返回了工具调用请求；工具未执行', false, 'unexpected_tool_call')
-    if (!['end_turn', 'stop_sequence', ...(tool ? ['tool_use'] : [])].includes(stopReason)) throw new TextProviderError(
-      stopReason === 'refusal' ? '模型输出被内容审核中断' : `模型输出异常结束（${stopReason}），未执行工具调用`, false, stopReason === 'refusal' ? 'content_filter' : stopReason)
+    if (!['end_turn', 'stop_sequence', ...(tool ? ['tool_use'] : [])].includes(stopReason)) {
+      const error = new TextProviderError(`模型输出异常结束（${stopReason}）${tool ? '，未执行工具调用' : ''}`, false, stopReason)
+      error.responseTerminated = true
+      if (error.failureReason === 'context_overflow') error.message = '模型的输入与输出合计超过上下文容量，已保留此前完整结果。'
+      throw error
+    }
     const content = [...blocks.entries()].sort(([a], [b]) => a - b).map(([index, block]): Item => {
       if (block.type === 'tool_use' && argumentsByBlock.has(index)) {
         try { return { ...block, input: JSON.parse(argumentsByBlock.get(index)!) } }
@@ -267,7 +284,11 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     metrics.response_body_hash = wireHash.digest('hex')
     metrics.response_text_hash = createHash('sha256').update(text).digest('hex')
     // HTTP acceptance of output_config is not proof the gateway enforced it.
-    if (nativeFormat) { try { JSON.parse(text); metrics.response_json_valid = true } catch { metrics.response_json_valid = false } }
+    if (contract && !input.tool) { try { JSON.parse(text); metrics.response_json_valid = true } catch { metrics.response_json_valid = false } }
+    if (localContent && calls.length) {
+      localContent('response', JSON.stringify({ text, calls }), 'json')
+      savedLocalResponse = true
+    }
     return { text, ...(tool ? { turn: { text, calls, history: [...history, { role: 'assistant', content }], initial_history_length: initial.length, metrics } } : {}) }
   } catch (issue) {
     channel?.failure(issue)
@@ -295,6 +316,7 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     }
     throw failure
   } finally {
+    if (text && !savedLocalResponse) localContent?.('response', text, 'visible')
     // Inspect block types only. Never copy text, arguments, thinking or signed
     // history into telemetry; these flags do not change delivery or retry rules.
     const counts = { text: 0, thinking: 0, tool_use: 0, other: 0 }
@@ -306,6 +328,7 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
     Object.assign(metrics, { response_text_blocks: counts.text, response_thinking_blocks: counts.thinking,
       response_tool_use_blocks: counts.tool_use, response_other_blocks: counts.other,
       response_complete: complete, response_blocks_closed: allClosed, response_protocol_terminal: complete && !!stopReason && allClosed })
+    Object.assign(metrics, activity.settlement())
     try { usage?.complete(metrics); notifyTextRequest('metrics', metrics, input.onMetrics) } finally { channel?.release(); transport.close(); scope.close() }
   }
 }
@@ -316,7 +339,7 @@ async function requestAnthropicTextAttempt(input: Input): Promise<{ text: string
 export async function requestAnthropicText(input: Input): Promise<{ text: string; turn?: ToolTurn }> {
   try { return await requestAnthropicTextAttempt(input) }
   catch (issue) {
-    if (input.tool || !input.request.structured_output || input.settings.structured_output_mode !== 'json_schema' ||
+    if (input.tool || input.request.exact_output_mode || !input.request.structured_output || input.settings.structured_output_mode !== 'json_schema' ||
       !(issue instanceof TextProviderError) || issue.upstreamCode !== 'unexpected_tool_call' ||
       issue.providerDiagnostics?.response_chars !== 0 || input.signal?.aborted) throw issue
 

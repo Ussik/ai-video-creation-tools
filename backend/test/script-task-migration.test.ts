@@ -168,7 +168,7 @@ test('whole-stage partial recovery transfers only the current document blocks an
   assert.deepEqual(split.continuations.synopsis!.blocks, [block])
 })
 
-test('a pending continuation page migrates without an accepted prefix and resumes its field repair before generating prose', async () => {
+test('a pending continuation page migrates without an accepted prefix and completes locally', async () => {
   const steps = createGenerationSteps(), originalPrompt = '旧大纲零前缀断点'
   const block = { id: 'synopsis:pending', title: scriptArtifactLabels.synopsis, content: '已完整接收、缺少空场次数组的简述正文。\n正文内部的换行仍属于原稿。' }
   const pendingBlockResponse = { value: { blocks: [block], complete: true }, diagnostics: ['blocks[0].scenes: 缺少字段'] }
@@ -180,19 +180,13 @@ test('a pending continuation page migrates without an accepted prefix and resume
   assert.deepEqual(Object.keys(legacyWork.continuations), ['synopsis'])
   assert.deepEqual(legacyWork.continuations.synopsis!.blocks, [])
   assert.deepEqual(legacyWork.continuations.synopsis!.pendingBlockResponse, pendingBlockResponse)
-  let repairs = 0
+  let synopsisCalls = 0
   const draft = await executeScriptWorkPlan({ request, steps, prompt, legacyWork,
-    generate: task => async (text, contract) => {
-      if (task.artifact_types[0] === 'synopsis') {
-        repairs++
-        assert.equal(contract?.name, 'script_stage_block_repair', 'the frozen page is repaired rather than regenerated')
-        assert.ok(text.includes(JSON.stringify(block)))
-        return JSON.stringify({ repairs: [{ candidate_id: 'block:0', id: block.id, title: block.title,
-          add_empty_scenes: true, removed_fields: [] }] })
-      }
+    generate: task => async () => {
+      if (task.artifact_types[0] === 'synopsis') synopsisCalls++
       return result(task)
     } })
-  assert.equal(repairs, 1)
+  assert.equal(synopsisCalls, 0)
   assert.equal(draft.artifacts.find(item => item.artifact_type === 'synopsis')!.content, block.content)
   assert.deepEqual(steps.checkpoint.steps['draft:stream:state'], previous, 'migration keeps the original pending page recoverable')
 })

@@ -18,14 +18,14 @@ async function call(url: string, payload: unknown) {
   assert.equal(response.statusCode, 200, response.body)
   return response.json()
 }
-async function fixture() {
+async function fixture(shotCount = 5) {
   const project = await call('/api/projects', { name: '目录一场五镜隔离回归' })
   const scene = await call(`/api/projects/${project.id}/script/scenes`, {
     heading: '钟表铺内', location: '钟表铺', characters: '林晚', action: '林晚拿起铜钥匙，走向柜台。', episode_number: 1,
   })
   const shots = []
-  for (let index = 0; index < 5; index++) shots.push(await call(`/api/projects/${project.id}/shots`, {
-    title: `本场第${index + 1}镜`, source_scene_id: scene.id, duration: 3,
+  for (let index = 0; index < shotCount; index++) shots.push(await call(`/api/projects/${project.id}/shots`, {
+    title: `本场第${index + 1}镜`, source_scene_id: scene.id, duration: 3, prompt: '林晚将铜钥匙放在柜台上。',
     image_prompt: `钟表铺内林晚握着铜钥匙，第${index + 1}镜开镜`, video_prompt: '林晚将铜钥匙放在柜台上。',
     start_state: '手持铜钥匙', end_state: '铜钥匙落在柜台上',
   }))
@@ -185,7 +185,8 @@ test('60fa null, empty and foreign associations fail with distinct diagnostics a
     if (code === 'visual_catalog_scene_out_of_scope') assert.ok(first.body.includes(f.scene.heading), 'out-of-scope diagnostics identify the readable legal scene')
     assert.ok(!calls.some(call => call.name === 'visual_profiles' || call.name === 'visual_profile_content'))
     const again = await f.prepare()
-    assert.equal(again.statusCode, 422, again.body)
+    assert.equal(again.statusCode, 409, again.body)
+    assert.equal(again.json().code, 'canvas_preparation_continue_blocked')
     assert.equal(calls.length, 2, 'exhausted correction cannot be repurchased by refresh')
     t.mock.restoreAll()
   }
@@ -212,19 +213,19 @@ test('60fa a refusal with an empty catalog gets one selected-scope correction wi
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0)
 })
 
-test('60fa root extras are removed by an explicit bounded patch without rewriting valid catalog items', async t => {
+test('60fa recognized root annotations are kept in the original answer and removed locally from the validated catalog', async t => {
   const f = await fixture()
-  const calls = upstream(t, f, (name, body) => {
-    if (name === 'visual_profile_catalog') return { profiles: f.catalog, visual_coverage: [], system_note: '说明' }
-    if (name === 'visual_profile_catalog_local_repair') {
-      assert.deepEqual(Object.keys(body.text.format.schema.properties.repairs.properties), [])
-      return { repairs: {}, remove_root_fields: ['visual_coverage', 'system_note'] }
-    }
-  })
+  const original = { profiles: f.catalog, visual_coverage: [], system_note: '说明' }
+  const calls = upstream(t, f, name => name === 'visual_profile_catalog' ? original : undefined)
   const response = await f.prepare()
   assert.equal(response.statusCode, 200, response.body)
   assert.deepEqual(response.json().profiles.map(({ draft_key, kind, name, variant, scene_ids }: any) => ({ draft_key, kind, name, variant, scene_ids })), f.catalog)
-  assert.equal(calls.length, 5)
+  assert.deepEqual(calls.map(call => call.name), ['visual_profile_catalog', 'visual_profile_content', 'visual_profile_content', 'visual_reference_coverage'])
+  const rows = all<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id)
+  const entry = rows.flatMap(row => Object.entries(JSON.parse(row.payload).steps))
+    .find(([key]) => key.startsWith('response:object-catalog:'))?.[1] as { value: { original_raw: string; structural_repair: { changes: Array<{ path: string[] }> } } }
+  assert.deepEqual(JSON.parse(entry.value.original_raw), original)
+  assert.deepEqual(entry.value.structural_repair.changes.map(change => change.path.join('.')).sort(), ['system_note', 'visual_coverage'])
 })
 
 test('60fa a patch cannot rewrite valid siblings or remove an unresolved object', async t => {
@@ -387,14 +388,32 @@ test('dccd canvas prepare persists an audited eight-item dialect candidate and b
 })
 
 test('2317 final coverage transport uses its own small schema and excludes profiles, views, skills and world context', async t => {
-  const f = await fixture(), calls = upstream(t, f)
+  const f = await fixture(), calls = upstream(t, f, (name, body) => {
+    if (name !== 'visual_reference_coverage') return
+    const references = JSON.parse(body.input.split('本次镜头证据：').at(-1).split('\n')[0])
+    const rows = fixtureVisualCoverage(f.profiles, [f.scene], f.shots.map(shot => ({ ...shot, scene_id: f.scene.id, shot_id: shot.id })))
+    return { visual_coverage: rows.map(({ source_excerpt: _excerpt, objects, ...row }) => ({
+      ...row, source_ref: references.find((entry: any) => entry.shot_id === row.shot_id).references[0].ref_id,
+      objects: objects.map(object => {
+        if (!object.requires_profile) return object
+        const { kind, name, variant, ...usage } = object
+        const profile = f.profiles.find(profile => profile.kind === kind && profile.name === name && profile.variant === variant)!
+        return { profile_key: profile.draft_key, ...usage }
+      }),
+    })) }
+  })
   const response = await f.prepare(); assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().status, 'complete')
   const call = calls.find(call => call.name === 'visual_reference_coverage')!
   assert.ok(call)
   const schema = call.body.text.format.schema
   assert.deepEqual(Object.keys(schema.properties), ['visual_coverage'])
   assert.equal(schema.properties.visual_coverage.items.properties.no_reference_reason.type, 'string')
-  assert.ok(!Object.hasOwn(schema.properties.visual_coverage.items.properties.objects.items.properties, 'reference_view'))
+  const objectBranches = schema.properties.visual_coverage.items.properties.objects.items.anyOf
+  assert.ok(objectBranches.every((branch: any) => !Object.hasOwn(branch.properties, 'reference_view')))
+  const keyed = objectBranches.find((branch: any) => branch.properties.profile_key)
+  assert.deepEqual(keyed.properties.profile_key.enum, f.catalog.map(profile => profile.draft_key))
+  assert.ok(!Object.hasOwn(keyed.properties, 'name'))
   assert.ok(!call.body.input.includes(f.background))
   assert.ok(!call.body.input.includes('林晚固定穿蓝色外衣'))
   assert.ok(!call.body.input.includes('已完成档案身份及用途'))
@@ -410,21 +429,108 @@ test('a current-scope update reuses unaffected scene objects and regenerates onl
   f.catalog.push(item)
   f.profiles.push({ ...item, definition: '绿色灯罩、黄铜灯座。', view_requirements: '正侧细节', shot_usage: [{ shot_id: secondShot.id, usage: 'both', reference_view: null }] })
   const scenes = [f.scene, secondScene], shots = [...f.shots, secondShot]
+  let scopeShots = shots, scopeScenes = scenes
   const calls = upstream(t, f, name => name === 'visual_reference_coverage'
-    ? { visual_coverage: fixtureVisualCoverage(f.profiles, scenes, shots.map(shot => ({ ...shot, scene_id: shot.source_scene_id, shot_id: shot.id }))) } : undefined)
+    ? { visual_coverage: fixtureVisualCoverage(f.profiles, scopeScenes, scopeShots.map(shot => ({ ...shot, scene_id: shot.source_scene_id, shot_id: shot.id }))) } : undefined)
   const scope = { scene_ids: scenes.map(scene => scene.id) }, url = `/api/projects/${f.project.id}/script/canvas/`
   const check = await call(url + 'check', scope)
   const initial = await call(url + 'prepare', { ...scope, signature: check.signature, model_id: f.request.model_id, skill_ids: [] })
   assert.equal(initial.status, 'complete')
   assert.equal(calls.filter(call => call.name === 'visual_profile_content').length, 3)
   run('UPDATE shots SET video_prompt=? WHERE id=?', '台灯熄灭后又亮起', secondShot.id)
+  scopeScenes = [secondScene]; scopeShots = [secondShot]
   const next = await call(url + 'check', scope), previousCount = calls.length
   const updated = await call(url + 'prepare', { ...scope, signature: next.signature, model_id: f.request.model_id, skill_ids: [],
     request_id: randomUUID(), prepare_current_from_run_id: initial.preparation.run_id })
-  assert.equal(updated.status, 'complete')
+  assert.equal(updated.status, 'complete', JSON.stringify(updated.failed_units))
+  const coverageCalls = calls.slice(previousCount).filter(call => call.name === 'visual_reference_coverage')
+  assert.equal(coverageCalls.length, 1)
+  assert.ok(coverageCalls[0]!.body.input.includes(secondShot.id))
+  for (const shot of f.shots) assert.ok(!coverageCalls[0]!.body.input.includes(shot.id))
+  assert.deepEqual(updated.visual_coverage.filter((row: any) => row.scene_id === f.scene.id),
+    initial.visual_coverage.filter((row: any) => row.scene_id === f.scene.id))
   const expansions = calls.slice(previousCount).filter(call => call.name === 'visual_profile_content')
   assert.equal(expansions.length, 1, 'unaffected character and prop in the first scene are reused')
   assert.match(expansions[0]!.body.input, /"draft_key":"lamp"/)
   assert.deepEqual(updated.profiles.filter((p: any) => p.draft_key !== 'lamp'), initial.profiles.filter((p: any) => p.draft_key !== 'lamp'))
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0, 'preparation alone still does not adopt business content')
 })
+
+for (const termination of ['terminal', 'disconnected'] as const) {
+  test(`canvas references isolate a ${termination} object, preserve progress and continue only the unfinished object`, async t => {
+    const f = await fixture(3)
+    run('UPDATE models SET protocol=?,settings=? WHERE id=?', 'anthropic_messages',
+      JSON.stringify({ structured_output_mode: 'json_schema', text_api: { mode: 'standard', output_mode: 'auto' } }), f.request.model_id)
+    const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+    const { effectiveManuscriptContext } = await import('../src/modules/script/script-source-versions.js')
+    const content = '本场有效稿独有标记' + '林晚拿起铜钥匙。'.repeat(3000)
+    const timestamp = now()
+    const source = { project_id: f.project.id, filename: 'fixture.txt', content, updated_at: timestamp }
+    run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, source.filename, content, timestamp)
+    saveEffectiveManuscript(source, { content, blocks: [{ first_unit: 0, last_unit: 0, kind: 'outline', speaker: null,
+      scene_start: false, episode_number: null, offset: 0, length: content.length, text: content }] })
+    run('INSERT INTO script_source_scene_origins (scene_id,source_version,source_offset,source_length,source_text,scene_hash) VALUES (?,?,?,?,?,?)',
+      f.scene.id, effectiveManuscriptContext(f.project.id)!.version, 0, content.length, content, 'fixture')
+    const { projectDocuments } = await import('../src/modules/script/script-document-tools.js')
+    const { projectVisualStyle } = await import('../src/modules/visuals/project-visual-style.js')
+    const { saveStoryboardSource, storyboardSourceFingerprint } = await import('../src/modules/storyboard/storyboard-freshness.js')
+    const detail = (await app.inject({ method: 'GET', url: '/api/projects/' + f.project.id })).json()
+    const documents = projectDocuments(f.project.id, detail.script).filter(document => document.content.trim())
+    saveStoryboardSource(f.project.id, f.scene.id, storyboardSourceFingerprint(f.project, f.scene, documents, projectVisualStyle(f.project.id).version))
+    const url = `/api/projects/${f.project.id}/script/canvas/`
+    const scope = { scene_ids: [f.scene.id] }
+    f.request.signature = (await call(url + 'check', scope)).signature
+    const calls: string[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)), schema = body.output_config.format.schema
+      const prompt = body.messages.map((message: any) => typeof message.content === 'string' ? message.content
+        : message.content.map((block: any) => block.text || '').join('\n')).join('\n')
+      let value: unknown
+      if (schema.properties.profiles) {
+        calls.push('catalog')
+        assert.match(prompt, /本场有效稿独有标记/)
+        value = { profiles: f.catalog }
+      } else if (schema.properties.definition) {
+        const item = JSON.parse(prompt.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
+        const profile = f.profiles.find(profile => profile.draft_key === item.draft_key)!
+        calls.push(item.draft_key)
+        assert.equal(body.max_tokens, 8192)
+        assert.ok(Buffer.byteLength(String(init.body)) < 20_000)
+        assert.doesNotMatch(prompt, /本场有效稿独有标记/)
+        for (const shot of f.shots) assert.ok(prompt.includes(shot.id))
+        if (item.draft_key === 'actor' && calls.filter(key => key === 'actor').length === 1) {
+          const event = termination === 'terminal' ? { type: 'error', error: { type: 'api_error' } }
+            : { type: 'message_start', message: { usage: { input_tokens: 100 } } }
+          return new Response('data: ' + JSON.stringify(event) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        value = { definition: profile.definition, view_requirements: profile.view_requirements, shot_usage: profile.shot_usage }
+      } else {
+        calls.push('coverage')
+        value = { visual_coverage: fixtureVisualCoverage(f.profiles, [f.scene], f.shots.map(shot => ({ ...shot, scene_id: f.scene.id, shot_id: shot.id }))) }
+      }
+      return Response.json({ id: 'msg_offline', type: 'message', role: 'assistant', content: [{ type: 'text', text: JSON.stringify(value) }],
+        stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 100 } })
+    })
+    const partial = await call(url + 'prepare', { ...f.request, request_id: randomUUID() })
+    assert.deepEqual(calls, ['catalog', 'actor', 'key'])
+    assert.equal(partial.status, 'partial')
+    assert.deepEqual(partial.profiles.map((profile: any) => profile.draft_key), ['key'])
+    assert.deepEqual(partial.failed_units.map((unit: any) => unit.unit_key), ['actor'])
+    const recovery = (await call(url + 'recovery', scope)).preparation
+    const unknown = termination === 'disconnected'
+    assert.equal(recovery.state, unknown ? 'unknown' : 'partial')
+    assert.equal(recovery.can_continue, !unknown)
+    assert.equal(recovery.inspection.can_abandon, unknown)
+    assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0)
+    const plan = await call(url + 'prepare', { ...f.request, request_id: randomUUID(), ...(unknown
+      ? { restart_from_run_id: recovery.run_id, abandon_unknown: true }
+      : { run_id: recovery.run_id, unit_keys: ['actor'] }) })
+    assert.deepEqual(calls, ['catalog', 'actor', 'key', 'actor', 'coverage'])
+    assert.equal(plan.status, 'complete', JSON.stringify(plan.failed_units))
+    assert.equal(plan.visual_coverage.length, f.shots.length)
+    await call(url + 'commit', { ...scope, signature: plan.signature, run_id: plan.preparation.run_id, profiles: plan.profiles,
+      reference_usage_version: plan.reference_usage_version, coverage_version: plan.coverage_version, visual_coverage: plan.visual_coverage })
+    const canvas = await call(`/api/projects/${f.project.id}/script/storyboard/canvas`, { ...scope, shot_ids: f.shots.map(shot => shot.id), mode: 'existing' })
+    assert.equal(canvas.shots.length, f.shots.length)
+  })
+}

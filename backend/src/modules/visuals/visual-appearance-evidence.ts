@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Shot } from '../../infrastructure/database/db.js'
+import type { CoverageProfile } from './visual-reference-coverage.js'
 
 const fields = ['image_prompt', 'video_prompt', 'start_state', 'end_state'] as const
 type Field = typeof fields[number]
@@ -8,6 +9,23 @@ type Mode = 'image' | 'video'
 export type AppearanceEvidenceRef = { ref_id: string; field: Field; quote: string; start: number; end: number }
 export type AppearanceEvidenceIssue = { code: string; field_path: string; path: string[]; message: string }
 const allowed: Record<Mode, readonly Field[]> = { image: ['image_prompt', 'start_state'], video: ['video_prompt', 'start_state', 'end_state'] }
+
+/** Recognize explicit prop mentions using the locked names and catalog keys.
+ * Unresolved descriptions and pronouns still require interpretation in context. */
+export function mentionsProp(profile: CoverageProfile, quote: string) {
+  const names = profile.name.normalize('NFKC').toLowerCase().split('的').at(-1)!.split(/[与和、]/u)
+  const text = quote.normalize('NFKC').toLowerCase()
+  const words = new Set(text.match(/[a-z0-9]+/g))
+  // The final component describes the object. Earlier components can name its owner.
+  const noun = profile.draft_key?.match(/^PROP[-_].*?([a-z]{3,})$/i)?.[1]?.toLowerCase()
+  return names.some(name => name.trim().length >= 2 && text.includes(name.trim())) ||
+    !!noun && [noun, noun + 's', noun + 'es'].some(word => words.has(word))
+}
+
+export function conflictingPropEvidence(profile: CoverageProfile, profiles: readonly CoverageProfile[], quote: string) {
+  return profile.kind === 'prop' && !mentionsProp(profile, quote) &&
+    profiles.some(other => other.kind === 'prop' && other.name !== profile.name && mentionsProp(other, quote))
+}
 
 /** IDs bind a contiguous exact slice to this shot and all four phase fields.
  * No model-authored quote, offset or guessed ID becomes source evidence. */

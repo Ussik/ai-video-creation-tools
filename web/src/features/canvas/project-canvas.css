@@ -2800,28 +2800,3 @@
 .project-canvas .pc-workspace-tabs button:hover { color:var(--fc-text); }
 .project-canvas .pc-workspace-tabs button.is-active { color:var(--fc-text); border-bottom-color:var(--fc-primary); }
 @media (max-width:780px) { .project-canvas .pc-workspace-tabs { gap:10px; overflow-x:auto; margin-inline:0; } .project-canvas .pc-workspace-tabs button { font-size:11px; } }
-
-.project-canvas .pc-composer-docked {
-  position: absolute;
-  z-index: 16;
-  inset: 0 0 0 auto;
-  width: 270px;
-  pointer-events: auto;
-  border-left: 1px solid var(--fc-border-soft);
-  background: var(--fc-surface);
-}
-.project-canvas .pc-composer-docked > .pc-prompt-composer {
-  width: 100%;
-  min-width: 0;
-  height: 100%;
-  max-height: none;
-  padding: 12px;
-  border: 0;
-  box-shadow: none;
-  border-radius: 0;
-  background: transparent;
-}
-.pc-composer-docked-head { flex: none; display: grid; gap: 10px; }
-.pc-composer-docked-head > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.pc-composer-docked-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.pc-composer-docked-head > img { width: 100%; aspect-ratio: 16 / 9; max-height: 170px; object-fit: cover; border-radius: 6px; }

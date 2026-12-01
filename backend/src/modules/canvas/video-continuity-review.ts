@@ -9,6 +9,7 @@ import type { VideoContinuityFinding, VideoContinuityReview } from '@video-studi
 import { all, one, required, type Asset, type Model, type Shot, type TimelineClip } from '../../infrastructure/database/db.js'
 import type { TextImageInput } from '../../infrastructure/providers/text-image-input.js'
 import { generateStructuredOutput, type OutputContract } from '../generation/model-output.js'
+import { modelEvidenceReferences } from '../generation/model-evidence-references.js'
 import { reviewFrame, reviewMediaLocation, reviewVideoDuration } from '../assets/video-review-media.js'
 
 const id = z.string().trim().min(1).max(120)
@@ -23,7 +24,7 @@ const text = z.string().trim().min(1).max(3000)
 const resultSchema = z.object({ summary: text, findings: z.array(z.object({
   category: z.enum(['opening_state', 'action_handoff', 'prop_handoff', 'audio_continuity', 'dialogue_change', 'camera_conflict', 'duration']),
   severity: z.enum(['error', 'warning']), basis: z.enum(['text', 'pixels']), observation: text,
-  quotes: z.array(text).max(4), image_index: z.number().int().min(1).max(2).nullable(), suggestion: text,
+  quotes: z.array(text).max(4).default([]), evidence_refs: z.array(id).min(1).max(4).optional(), image_index: z.number().int().min(1).max(2).nullable(), suggestion: text,
 }).strict()).max(30), uncertainties: z.array(text).max(20) }).strict()
 type Context = { generateText: (projectId: string, modelId: string, prompt: string, contract?: OutputContract,
   signal?: AbortSignal, images?: TextImageInput[]) => Promise<string>
@@ -69,11 +70,11 @@ export function videoContinuityReviewInstructions(data: unknown, images: VideoCo
     '镜内摄影须可执行；换角度是剪辑，不是摄影机瞬移。不使用关键词、固定语速或固定动作数判错；按具体台词、停顿和动作负荷核对生成时长与剪辑时长。\n' +
     '按共同scene_sound核对环境延续/进入/退出以及配乐是否误要求每镜重新生成；已有逐字对白、说话者和画内口型关系应保留。' +
     (modifyAudio ? '创作者显式允许按最新设计调整声音，但仍需具体来源，不得任意补写台词。\n' : '本次不允许改动已确认的台词、说话者或改为画外声；不因图片禁止字幕而取消说话。\n') +
-    'text问题quotes必须逐字摘录所给字符串资料，不得编造证据；pixels问题必须有实际附图并填写image_index，其他问题image_index=null。' +
+    'text问题从text_evidence选择evidence_refs（ref_id的字符串数组），由程序回填quotes；pixels问题必须有实际附图并填写image_index，其他问题image_index=null。' +
     '未提供真实像素时，不能把计划或素材文件名说成已观察结果；有图也不能推断未提供的声音、连续运动或口型同步。' +
     '前镜尾帧只用于观察动作/道具状态，换机位保留本镜构图，不强制尾帧等于首帧。error仅用于明确执行矛盾，审美偏好或未知写warning/uncertainties。\n' +
     '这是生成前核对，不代表成片验收。音轨和逐字口型必须播放确认。返回summary/findings/uncertainties，无有据问题时findings=[]。\n' +
-    JSON.stringify({ context: data, attached_images: images.map((item, index) => ({ image_index: index + 1, ...item })) })
+    JSON.stringify({ context: data, text_evidence: modelEvidenceReferences(data, stringValues(data)).entries, attached_images: images.map((item, index) => ({ image_index: index + 1, ...item })) })
 }
 
 function stringValues(value: unknown): string[] {
@@ -81,9 +82,15 @@ function stringValues(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(stringValues)
   return value && typeof value === 'object' ? Object.values(value).flatMap(stringValues) : []
 }
-export function validateVideoContinuityFindings(findings: VideoContinuityFinding[], sources: unknown, imageCount: number) {
+export function validateVideoContinuityFindings(findings: Array<VideoContinuityFinding & { evidence_refs?: string[] }>, sources: unknown, imageCount: number) {
   const strings = stringValues(sources)
+  const catalog = modelEvidenceReferences(sources, strings)
   for (const item of findings) {
+    if (item.evidence_refs) {
+      if (item.basis !== 'text') fail('画面问题须选择实际附图编号')
+      item.quotes = item.evidence_refs.map(ref => catalog.resolve(ref) || fail('文字依据不属于本次核对资料'))
+      delete item.evidence_refs
+    }
     if (item.basis === 'pixels') {
       if (!item.image_index || item.image_index > imageCount) fail('图像核对引用了未提供的真实画面')
       if (item.category === 'audio_continuity' || item.category === 'dialogue_change') fail('静帧不能作为音轨或逐字对白变化的观察证据，请核对文字或保留不确定性')

@@ -11,6 +11,7 @@ import { reconcileSourceRequestRecovery, sourceRequestRecoveryBinding, sourceReq
 import { sourceRecoveryConflict, sourceRecoveryDigest } from './source-request-recovery.js'
 import { sourceRepairRequestCheckpoint } from './source-repair-request-identity.js'
 import { sourceQualityInputHash } from './script-source-quality.js'
+import { sourceAnalysisRequestIdentity } from './script-source-identity.js'
 
 type Workflow = {
   id: string; project_id: string; client_action_id: string; request_digest: string; analysis_binding: string
@@ -87,8 +88,7 @@ function remainingEvidence(projectId: string, context: SourceRecoveryContext): s
       !Number.isSafeInteger(scope.total_findings) || scope.first_finding < 0 || scope.total_findings <= scope.first_finding ||
       scope.max_requests !== 2 * (scope.total_findings - scope.first_finding + 1) || scope.max_requests > 6 ||
       scope.max_total_requests !== 64 || scope.max_active_ms !== 20 * 60_000) return
-    const requestScope = sourceRecoveryDigest({ identity: { source: state.source_version, model: state.model_id,
-      configuration: context.configuration_hash }, controlled_recovery: control.authorization_id })
+    const requestScope = sourceRecoveryDigest({ identity: sourceAnalysisRequestIdentity(state, context.configuration_hash), controlled_recovery: control.authorization_id })
     const requests = db.prepare(`SELECT scope,request_key,state,delivery,result FROM source_model_requests
       WHERE project_id=? AND run_id=? ORDER BY request_key`).all(projectId, state.id) as Array<{
         scope: string; request_key: string; state: string; delivery: string; result: string | null }>

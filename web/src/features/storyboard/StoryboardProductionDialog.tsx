@@ -44,6 +44,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   const reasoning = useTaskReasoning(eligibleModels.find(model => model.id === modelId))
   const recovery = useCanvasPreparationRecovery({ projectId, sceneIds, designId, refreshKey: JSON.stringify([modelId, [...shotIds].sort()]), paused: !!phase && phase !== 'preparing', watching: phase === 'preparing' })
   const recoveryView = referenceRecoveryView({ signature: '', scene_ids: sceneIds, profiles: completedUnits, ...recovery.plan, failed_units: failedUnits }, recovery.capabilities, modelId, recovery.snapshot?.signature)
+  const uncertainReference = uncertain
   const savedReasoning = recovery.capabilities?.text_generation_options?.reasoning
   useEffect(() => {
     if (recovery.plan) { setFailedUnits(recovery.plan.failed_units || []); setCompletedUnits(recovery.plan.profiles) }
@@ -69,11 +70,11 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     latest.current.onCancel()
   }
   async function start(action: ReferenceAction = 'continue') {
-    if (operation.current || completed || recovery.loading || recovery.restoreError || uncertain && action !== 'abandon' || !sceneIds.length || !shotIds.length) return
+    if (operation.current || completed || recovery.loading || recovery.restoreError || uncertainReference && action !== 'abandon' || !sceneIds.length || !shotIds.length) return
     if (action !== 'restart' && action !== 'abandon' && action !== 'prepare-current' && recoveryView.blocked) return
     const restarting = action === 'restart' || action === 'abandon' || action === 'prepare-current'
     const requestedKeys = typeof action === 'object' ? [action.unit_key] : restarting || action === 'adopt' ? []
-      : recoveryView.retries.length ? recoveryView.retries.map(retry => retry.unit_key) : recoveryView.pending
+      : [...recoveryView.retries.map(retry => retry.unit_key), ...recoveryView.pending]
     if (failedUnits.length && !requestedKeys.length && !restarting && action !== 'adopt') return
     if (typeof action === 'object' && !recoveryView.retries.some(retry => retry.token === action.token && retry.unit_key === action.unit_key)) return
     operation.current = true
@@ -163,7 +164,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   const actionLabel = completed ? '已加入画布' : imported.current ? '重试打开画布'
     : phase === 'checking' ? '检查中…' : phase === 'preparing' ? '整理中…'
       : phase === 'committing' ? '保存中…' : phase === 'handoff' ? '打开中…' : referencesCommitted.current ? '重试加入画布' : recoveryView.primaryLabel || (recoveryView.adopt ? '加入画布'
-        : recoveryView.retries.length ? '重试' : failedUnits.length ? '重试' : '加入画布')
+        : recoveryView.retries.length ? '重试' : failedUnits.length && recoveryView.coverageOnly && !recoveryView.primaryEnabled ? '' : '加入画布')
   const working = referenceIsWorking(recovery.capabilities, phase ? progress[phase] : undefined)
   const modelNotice = recoveryView.adopt || imported.current || completed ? '' : recoveryView.retries.length ? '将调用所选模型'
     : failedUnits.length ? recoveryView.pending.some(key => failedUnits.find(unit => unit.unit_key === key)?.recovery?.model_call !== 'none') ? '将调用所选模型' : ''
@@ -182,7 +183,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     </div>
     {!working && <div className="storyboard-production-content">
     <div className="storyboard-production-notices">
-      <ReferencePreparationRecovery simple snapshot={recovery.snapshot} onDiscard={() => void recovery.discard()} capabilities={recovery.capabilities} sceneCount={sceneIds.length} busy={!!phase || recovery.loading || completed} error={recovery.restoreError} reading={recovery.loading}
+      <ReferencePreparationRecovery simple retryAvailable={!uncertainReference && recoveryView.primaryLabel === '重试'} snapshot={recovery.snapshot} onDiscard={() => void recovery.discard()} capabilities={recovery.capabilities} sceneCount={sceneIds.length} busy={!!phase || recovery.loading || completed} error={recovery.restoreError} reading={recovery.loading}
         activity={phase ? progress[phase] : undefined} preparing={phase === 'preparing'} reason={recoveryView.reason} sourceMessage={recoveryView.sourceMessage} disabledReason={recoveryView.disabledReason} adopt={recoveryView.adopt} completed={completed}
         onReload={() => void recovery.reload()} onRestart={() => void start('restart')} onAbandon={() => void start('abandon')} />
       {error && recovery.capabilities?.state !== 'unknown' && <Alert className="storyboard-production-error" color="red" icon={<AlertCircle size={16} />} role="alert">{error}</Alert>}
@@ -192,9 +193,9 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     <div className={`storyboard-production-actions${modelNotice ? ' has-model-notice' : ''}`}>
       {working && <ReferencePreparationActivity capabilities={recovery.capabilities} activity={phase ? progress[phase] : undefined} preparing={phase === 'preparing'} />}
       <div className="reference-footer-primary-actions"><Button className="storyboard-production-cancel" variant="subtle" disabled={committing} onClick={cancel}>关闭</Button>
-      {!working && !recovery.restoreError && (recovery.capabilities?.state !== 'unknown' || recovery.capabilities.inspection?.can_abandon) && <ReferencePrimaryAction key={`${recovery.capabilities?.run_id}:${recoveryView.primaryAction}`} action={recoveryView.primaryAction} onAction={action => void start(action)} className="storyboard-production-primary" variant="filled"
+      {!working && !recovery.restoreError && !(uncertainReference && !recovery.capabilities?.inspection?.can_abandon) && !(recoveryView.coverageOnly && !recoveryView.primaryEnabled) && (recovery.capabilities?.state !== 'unknown' || recovery.capabilities.inspection?.can_abandon) && <ReferencePrimaryAction key={`${recovery.capabilities?.run_id}:${recoveryView.primaryAction}`} action={recoveryView.primaryAction} onAction={action => void start(action)} className="storyboard-production-primary" variant="filled"
         leftSection={phase ? <Loader size={15} color="currentColor" /> : <ArrowRight size={15} />}
-        disabled={!!phase || completed || recovery.loading || !!recovery.restoreError || uncertain && !recovery.capabilities?.inspection?.can_abandon || !sceneIds.length || !shotIds.length || !recoveryView.primaryEnabled || ['restart', 'prepare-current', 'abandon'].includes(String(recoveryView.primaryAction)) && !eligibleModels.length}>
+        disabled={!!phase || completed || recovery.loading || !!recovery.restoreError || uncertainReference && !recovery.capabilities?.inspection?.can_abandon || !sceneIds.length || !shotIds.length || !recoveryView.primaryEnabled || ['restart', 'prepare-current', 'abandon'].includes(String(recoveryView.primaryAction)) && !eligibleModels.length}>
         {actionLabel}
       </ReferencePrimaryAction>}</div></div>
   </Modal>

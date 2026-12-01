@@ -1,6 +1,6 @@
 /** Offsets are UTF-16 positions in the unchanged, stored source. No semantic
  * judgement is made here: unknown endings and unresolved plots are valid. */
-export type SourceProductionScene = { offset: number; length: number; heading: string; text: string; action: string; dialogue: string; characters: string }
+export type SourceProductionScene = { offset: number; length: number; heading: string; text: string; action: string; dialogue: string; narration?: string; characters: string }
 export type SourceProductionEpisode = { episode_number: number; title: string; offset: number; length: number; scenes: SourceProductionScene[]; ambiguous: boolean }
 export type SourceProductionState = {
   source_version: string; filename: string;

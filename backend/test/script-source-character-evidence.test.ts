@@ -132,3 +132,30 @@ test('evidence locations are deterministic, deduplicated and returned without ex
   assert.deepEqual(evidence.sectionsFor('赵师傅'), [0, 1])
   assert.equal(evidence.supports('赵师傅', [999]), false)
 })
+
+test('a supported occupational abbreviation resolves to the original unit and corrects a stale chapter', () => {
+  const { source, evidence } = fixture([
+    { title: '人物设定', text: '### 林清晏\n- **身份**：民俗民调专案组（第七科）实习调查员、民俗学研究生。\n' },
+    { title: '后章', text: '沈国栋担任第七科科长。\n林清晏出现在调查现场。\n' },
+  ])
+  const person = { name: '林清晏', aliases: [] }
+  const match = evidence.locateRole(person, { text: '第七科实习调查员', section_ids: [1] })
+  assert.equal(match?.section_id, 0)
+  assert.equal(match?.quote, source.content.slice(match!.offset, match!.offset + match!.quote.length))
+  assert.match(match!.quote, /民俗民调专案组（第七科）实习调查员/)
+  assert.equal(evidence.locateRole(person, { text: '第七科科长', section_ids: [1] }), undefined)
+  assert.equal(evidence.locateRole(person, { text: '第七科实习调查员', section_ids: [0] }, new Set([1])), undefined)
+  assert.deepEqual(evidence.locateRole(person, { text: '第七科实习调查员', section_ids: [] }, undefined, match!.unit_id), match)
+  assert.equal(evidence.locateRole(person, { text: '第七科实习调查员', section_ids: [0] }, undefined, match!.unit_id + 1), undefined)
+})
+
+test('a profile naming the same character twice can repair missing alias evidence without merging co-occurrences', () => {
+  const { evidence } = fixture([
+    { title: '人物设定', text: '- **黑水龙王/九门尸魁（幕后大Boss）**：\n' },
+    { title: '对话', text: '九门尸魁遇见了沈国栋。\n' },
+  ])
+  assert.equal(evidence.explicitAliasSection('九门尸魁', '黑水龙王'), 0)
+  assert.equal(evidence.explicitAliasSection('黑水龙王', '九门尸魁'), 0)
+  assert.equal(evidence.explicitAliasSection('九门尸魁', '沈国栋'), undefined)
+  assert.equal(evidence.explicitAliasSection('九门尸魁', '黑水龙王', new Set([1])), undefined)
+})

@@ -209,7 +209,7 @@ for (const failed of [false, true]) test(failed
     releaseTarget.resolve(); await targetReturned.promise
     assert.equal(targetPosts, failed ? 0 : 1)
     if (failed) {
-      assert.equal(targetError?.code, 'source_request_unknown')
+      assert.equal(targetError?.code, 'source_request_sibling_pending')
       assert.equal(targetError?.delivery, 'not_sent')
       await until(() => scriptSourceAnalysis(projectId)?.status === 'failed', 'the analyzer must settle after both branches return')
     } else {

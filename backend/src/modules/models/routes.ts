@@ -10,6 +10,7 @@ import { nextModelOrder, saveProviderConfiguration } from './provider-configurat
 import { modelConfigurationInUse, providerConfigurationInUse } from './model-configuration-usage.js'
 import { modelStepSignal } from '../generation/model-execution.js'
 import { availableTaskReasoning } from '../../infrastructure/providers/task-reasoning.js'
+import { checkModelStructuredOutput, savedStructuredOutputCheck } from './structured-output-check.js'
 
 export function registerModelRoutes(app: FastifyInstance) {
   app.get('/api/providers', async () => all<Provider>("SELECT * FROM providers WHERE adapter <> 'demo' AND archived=0 ORDER BY name").map(providerPublic))
@@ -109,10 +110,26 @@ export function registerModelRoutes(app: FastifyInstance) {
     run('DELETE FROM providers WHERE id=?', id)
     return { ok: true }
   })
-  app.get('/api/models', async () => all<Model & { provider_base_url: string }>("SELECT models.*, providers.base_url AS provider_base_url FROM models JOIN providers ON providers.id=models.provider_id WHERE providers.adapter <> 'demo' AND providers.archived=0 AND models.archived=0 ORDER BY models.sort_order, models.modality, models.name, models.id")
-    .map(({ provider_base_url, ...model }) => ({ ...modelPublic(model), ...(model.modality === 'text' ? {
-      task_reasoning_options: availableTaskReasoning(model, { base_url: provider_base_url }),
-    } : {}) })))
+  app.get('/api/models', async () => {
+    const providers = new Map(all<Provider>("SELECT * FROM providers WHERE adapter <> 'demo' AND archived=0").map(provider => [provider.id, provider]))
+    return all<Model>("SELECT * FROM models WHERE archived=0 ORDER BY sort_order, modality, name, id").flatMap(model => {
+      const provider = providers.get(model.provider_id)
+      if (!provider) return []
+      return [{ ...modelPublic(model), ...(model.modality === 'text' ? {
+        task_reasoning_options: availableTaskReasoning(model, provider),
+        structured_output_check: savedStructuredOutputCheck(model, provider),
+      } : {}) }]
+    })
+  })
+  app.post('/api/models/:id/structured-output-check', async request => {
+    const { id } = parse(idParams, request.params)
+    const model = required<Model>('models', id), provider = required<Provider>('providers', model.provider_id)
+    if (model.modality !== 'text' || !model.enabled || model.archived || !provider.enabled ||
+        provider.archived || provider.adapter === 'demo') invalid('请选择已启用的文本模型')
+    validateSettings('text', JSON.parse(model.settings), model.protocol,
+      { base_url: provider.base_url, protocol: model.protocol, remote_id: model.remote_id })
+    return checkModelStructuredOutput(model, provider, AbortSignal.timeout(30_000))
+  })
   app.put('/api/models/:id/default', async request => {
     const { id } = parse(idParams, request.params)
     const model = required<Model>('models', id)

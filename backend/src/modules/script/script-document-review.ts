@@ -5,15 +5,26 @@ import type { DocumentReview, DocumentHealth, DraftImpact, ProjectReference } fr
 import { documentFindingCategories } from '@video-studio/shared/script/script-quality'
 import { scriptStageForArtifact, scriptStageOrder } from '@video-studio/shared/script/script-stage-content'
 
+import { resolveDocumentEvidence } from './script-revision.js'
+
 const reference = z.object({ kind: z.enum(['document', 'scene', 'shot', 'visual_profile']), id: z.string().min(1), title: z.string().max(160) }).strict()
-export const documentReviewInput = z.object({ summary: z.string().trim().min(1).max(3000),
+const reviewInputBase = z.object({ summary: z.string().trim().min(1).max(3000),
   documents: z.array(z.object({ id: z.string().min(1), version: z.string().min(1) }).strict()).min(1).max(8),
   findings: z.array(z.object({ document_id: z.string().min(1), document_version: z.string().min(1), category: z.enum(documentFindingCategories),
     severity: z.enum(['info', 'warning', 'error']), quote: z.string().trim().min(1).max(4000), explanation: z.string().trim().min(1).max(3000),
     suggestion: z.string().trim().min(1).max(3000), related: z.array(reference).max(20).default([]),
   }).strict()).max(80),
 }).strict()
-export const documentReviewSchema = documentReviewInput.extend({ id: z.string().min(1), created_at: z.string().min(1) }).strict()
+export const documentReviewInput = reviewInputBase.extend({
+  findings: z.array(reviewInputBase.shape.findings.element.extend({
+    quote: reviewInputBase.shape.findings.element.shape.quote.optional(),
+    paragraph_id: z.string().min(1).max(160).optional(),
+  })).max(80),
+})
+export const documentReviewSchema = reviewInputBase.extend({
+  id: z.string().min(1), created_at: z.string().min(1),
+  pending_evidence: z.array(reviewInputBase.shape.findings.element.pick({ document_id: true, category: true, explanation: true })).max(80).optional(),
+}).strict()
 
 export function projectReferences(projectId: string, documents: ToolDocument[]): ProjectReference[] {
   return [
@@ -34,7 +45,7 @@ export function documentHealth(projectId: string, documents: ToolDocument[]): Do
     const stale = !!review && review.documents.some(source => documents.find(item => item.id === source.id)?.version !== source.version)
     const findings = row?.document_version === doc.version && !stale ? review!.findings.filter(item => item.document_id === doc.id) : []
     return { document_id: doc.id, version: doc.version, pending_markers, findings,
-      status: stale || row && row.document_version !== doc.version ? 'stale' : row ? findings.length ? 'needs_attention' : 'reviewed' : 'unreviewed' }
+      status: stale || row && row.document_version !== doc.version ? 'stale' : row ? findings.length || review?.pending_evidence?.some(item => item.document_id === doc.id) ? 'needs_attention' : 'reviewed' : 'unreviewed' }
   })
 }
 export function saveDocumentReview(projectId: string, documents: ToolDocument[], input: z.infer<typeof documentReviewInput>) {
@@ -45,13 +56,22 @@ export function saveDocumentReview(projectId: string, documents: ToolDocument[],
   })
   if (new Set(input.documents.map(item => item.id)).size !== targets.length) throw new Error('评审文档不可重复')
   const refs = projectReferences(projectId, documents)
-  for (const finding of input.findings) {
+  const pending_evidence: NonNullable<DocumentReview['pending_evidence']> = []
+  const findings = input.findings.flatMap(({ paragraph_id, ...finding }) => {
     const doc = targets.find(item => item.id === finding.document_id)
-    if (!doc || doc.version !== finding.document_version || !doc.content.includes(finding.quote)) throw new Error('评审证据必须逐字来自目标文档当前原文')
+    if (!doc || doc.version !== finding.document_version) throw new Error('评审证据须来自目标文档当前版本')
+    const quote = resolveDocumentEvidence(doc.content, doc.version, { paragraph_id, quote: finding.quote })
+    if (!quote && paragraph_id) {
+      const { document_id, category, explanation } = finding
+      pending_evidence.push({ document_id, category, explanation })
+      return []
+    }
+    if (!quote) throw new Error('请提供当前文档的有效段落引用或逐字引文')
     for (const related of finding.related) if (!refs.some(ref => ref.kind === related.kind && ref.id === related.id)) throw new Error('评审关联对象不存在或不属于当前项目')
-    finding.related = finding.related.map(related => refs.find(ref => ref.kind === related.kind && ref.id === related.id)!)
-  }
-  const review: DocumentReview = { ...input, id: newId(), created_at: now() }
+    return [{ ...finding, quote, related: finding.related.map(related => refs.find(ref => ref.kind === related.kind && ref.id === related.id)!) }]
+  })
+  const review: DocumentReview = { ...input, findings,
+    ...(pending_evidence.length ? { pending_evidence, summary: `已定位 ${findings.length} 项问题，${pending_evidence.length} 项依据待核实。` } : {}), id: newId(), created_at: now() }
   db.transaction(() => {
     for (const doc of targets) run(`INSERT INTO script_document_reviews (project_id, document_id, document_version, payload, updated_at) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(project_id, document_id) DO UPDATE SET document_version=excluded.document_version, payload=excluded.payload, updated_at=excluded.updated_at`, projectId, doc.id, doc.version, JSON.stringify(review), review.created_at)

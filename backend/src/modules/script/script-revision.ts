@@ -7,7 +7,7 @@ export const revisionIds = z.array(z.string().min(1).max(160)).min(1).max(revisi
   .refine(ids => new Set(ids).size === ids.length, '文档不能重复')
 const decision = z.object({ topic: z.string().trim().min(1).max(200), choice: z.string().trim().min(1).max(4000), reason: z.string().trim().min(1).max(2000) }).strict()
 const finding = z.object({ category: z.enum(['pending', 'missing', 'contradiction', 'intentional_suspense']),
-  quote: z.string().min(1).max(4000), explanation: z.string().trim().min(1).max(3000) }).strict()
+  quote: z.string().min(1).max(4000).optional(), paragraph_id: z.string().min(1).max(160).optional(), explanation: z.string().trim().min(1).max(3000) }).strict()
 export const revisionSchemas = {
   manage_revision_task: z.object({ operation: z.enum(['start', 'read', 'update']), task_id: z.string().optional(), version: z.string().optional(),
     document_ids: revisionIds.optional(), scope: z.enum(['selected', 'all_documents']).default('selected'), summary: z.string().trim().min(1).max(3000).optional(), source_message_index: z.number().int().min(0).max(31).optional(),
@@ -51,6 +51,13 @@ export function documentParagraphs(content: string, documentVersion: string) {
     result.push({ id: `p:${start}:${end}:${revisionHash([documentVersion, start, end, match[0]]).slice(0, 20)}`, start, end, text: match[0] })
   }
   return result
+}
+export function resolveDocumentEvidence(content: string, version: string, evidence: { paragraph_id?: string; quote?: string }): string | undefined {
+  if (evidence.paragraph_id) {
+    const paragraph = documentParagraphs(content, version).find(item => item.id === evidence.paragraph_id)
+    return paragraph?.text && paragraph.text.length <= 4000 ? paragraph.text : undefined
+  }
+  return evidence.quote?.trim() && content.includes(evidence.quote) ? evidence.quote : undefined
 }
 export type PassageEdit = { find?: string; paragraph_id?: string; replace: string; reason: string }
 export function resolvePassageEdits(content: string, documentVersion: string, edits: PassageEdit[], ranges: Array<[number, number]>, document: { id: string; title: string }) {

@@ -7,6 +7,7 @@ import { skillStageLabels, type SkillStage, type skillContext } from '../skills/
 import type { ScriptActivity } from '@video-studio/shared/script/script-activity-types'
 import { workflowEnvelope, workflowRequest } from './script-workflow.js'
 import { normalizeScriptActivityAttempt } from './script-activity-attempt.js'
+import { aiFailureKinds } from '../generation/ai-execution-state.js'
 export type { ScriptActivity } from '@video-studio/shared/script/script-activity-types'
 
 // These records contain application operations and public model text only.
@@ -29,7 +30,7 @@ const observationHash = z.string().regex(/^[a-f0-9]{64}$/).optional()
 // Adding a public transport-evidence field requires its HTTP validator too.
 const structuredObservationShape = {
   structured_strategy_source: z.enum(structuredStrategySources).optional(),
-  structured_enforcement: z.literal('unverified').optional(),
+  structured_enforcement: z.enum(['unverified', 'none', 'prompt', 'json_schema', 'json_object', 'tool_call']).optional(),
   request_prompt_hash: observationHash, request_body_hash: observationHash,
   response_body_hash: observationHash, response_text_hash: observationHash,
   response_json_valid: z.boolean().optional(),
@@ -52,6 +53,7 @@ export const scriptActivitySchema = z.object({
   attempt_id: z.string().max(160).optional(), request_id: z.string().max(160).optional(),
   model_id: z.string().max(160).optional(), remote_id: z.string().max(300).optional(), endpoint: z.string().max(2048).optional(),
   failure_reason: z.enum(['output_limit','context_overflow','disconnected','refusal','invalid_tool','invalid_response','upstream_error','cancelled']).optional(),
+  failure_kind: z.enum(aiFailureKinds).optional(),
   raw_reason: z.string().max(300).optional(), delivery: z.enum(['not_sent','rejected','accepted','output_started','completed','unknown']).optional(),
   output_started: z.boolean().optional(), response_terminated: z.boolean().optional(),
   request_has_tools: z.boolean().optional(), request_tool_count: usageCounter.optional(),
@@ -62,8 +64,11 @@ export const scriptActivitySchema = z.object({
   output_parameter: z.enum(['max_output_tokens','max_completion_tokens','max_tokens']).optional(), framing_reserve_tokens: z.number().int().min(0).optional(),
   request_tool_names: z.array(z.string().min(1).max(120)).max(100).optional(), request_tool_choice: z.string().max(200).optional(),
   response_block_types: z.array(z.string().max(200)).max(100).optional(), finish_reason: z.string().max(300).optional(),
-  structured_enforcement: z.string().max(200).optional(),
   request_bytes: z.number().int().min(0).optional(), response_chars: z.number().int().min(0).optional(),
+  request_elapsed_ms: usageCounter.optional(), received_events: usageCounter.optional(),
+  last_event_ms: usageCounter.optional(), event_silence_ms: usageCounter.optional(),
+  request_category: z.enum(['full_source', 'targeted', 'local_patch', 'local_reuse']).optional(),
+  input_source_chars: usageCounter.optional(), input_index_chars: usageCounter.optional(),
   first_event_ms: z.number().int().min(0).optional(), first_text_ms: z.number().int().min(0).optional(), input_tokens: z.number().int().min(0).optional(),
   output_tokens: z.number().int().min(0).optional(), reasoning_tokens: z.number().int().min(0).optional(),
   output_limit: z.number().int().min(1).optional(), upstream_request_id: z.string().max(160).optional(),
@@ -103,6 +108,8 @@ export const scriptExecutionSchema = z.object({
 export const scriptActivitiesSchema = z.preprocess(value => Array.isArray(value) ? value.map(normalizeScriptActivityAttempt) : value,
   z.array(scriptActivitySchema).refine(value => new Set(value.map(event => event.id)).size === value.length, '执行记录 ID 不能重复'))
 
+const activityFields = new Set(Object.keys(scriptActivitySchema.shape))
+
 export function activityPreview(value: unknown, field: 'input' | 'output') {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) || ''
   return { [field]: text.slice(0, 4000), [`${field}_truncated`]: text.length > 4000 }
@@ -113,7 +120,10 @@ export function activityRecorder(onEvent: (event: Record<string, unknown>) => vo
   const revisions = new Map<string, number>()
   const entryRevisions = new WeakMap<ScriptActivity, number>()
   function emit(entry: ScriptActivity) {
-    entry = normalizeScriptActivityAttempt(entry)
+    // Provider metrics may grow independently of the persistable activity
+    // contract. Only fields accepted on the next request belong in history.
+    entry = normalizeScriptActivityAttempt(Object.fromEntries(Object.entries(entry)
+      .filter(([key]) => activityFields.has(key))) as ScriptActivity)
     entryRevisions.set(entry, revisions.get(entry.id) || 0)
     const index = entries.findIndex(item => item.id === entry.id)
     if (index < 0) entries.push(entry)

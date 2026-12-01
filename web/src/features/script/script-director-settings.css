@@ -590,9 +590,6 @@
   top: 12px;
   right: 14px;
   min-height: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
   pointer-events: none;
 }
 .script-director-settings-modal-header .mantine-Modal-title {
@@ -608,13 +605,12 @@
 }
 .script-director-settings-modal-header .mantine-Modal-close {
   pointer-events: auto;
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   border: 1px solid var(--fc-border);
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--fc-surface) 88%, transparent);
+  border-radius: 9px;
+  background: var(--fc-surface);
   color: var(--fc-text-secondary);
-  box-shadow: 0 4px 14px #10182018;
 }
 .script-director-settings-modal-header .mantine-Modal-close:hover {
   background: var(--fc-surface-hover);
@@ -1146,7 +1142,7 @@
   padding-inline: 0;
   border: 0;
   border-top: 1px solid var(--fc-border-soft);
-  border-radius: 0;
+  border-radius: 8px;
   background: transparent;
 }
 .script-director-settings-modal .script-director-setting-heading small { color: var(--fc-text); }

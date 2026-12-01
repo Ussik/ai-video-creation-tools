@@ -16,9 +16,9 @@ function indexedEvidence(value: unknown): any {
   return Object.fromEntries(Object.entries(value).map(([key, child]) => key === 'quote' && typeof child === 'string' ? ['length', child.length] : [key, indexedEvidence(child)]))
 }
 
-export function sourceStoryEvidenceInput(state: ScriptSourceAnalysis, source: { filename: string; content: string }, task: SourceStoryTask, extra: number[] = []) {
+export function sourceStoryEvidenceInput(state: ScriptSourceAnalysis, source: { filename: string; content: string }, task: SourceStoryTask, extra: number[] = [], compactIndex = false, locatorOnly = false) {
   const selected = new Set(task.section_ids || [])
-  if (task.target_names?.length) state.sections.forEach((section, id) => {
+  if (task.target_names?.length && !(task.kind === 'characters' && task.section_ids)) state.sections.forEach((section, id) => {
     if (section.characters.some(c => task.target_names!.includes(c.name)) || task.target_names!.some(name => source.content.slice(section.offset, section.offset + section.length).includes(name))) selected.add(id)
   })
   for (const id of [...selected]) for (const neighbor of [id - 1, id + 1]) if (state.sections[neighbor]) selected.add(neighbor)
@@ -37,9 +37,16 @@ export function sourceStoryEvidenceInput(state: ScriptSourceAnalysis, source: { 
   const section_ids = [...selected].sort((a, b) => a - b)
   const ranges = section_ids.map(id => { const s = state.sections[id]!; return { section_id: id, offset: s.offset, length: s.length,
     content: source.content.slice(s.offset, s.offset + s.length) } })
+  const selectedSet = new Set(section_ids)
   return { filename: source.filename, total_length: source.content.length, selected_section_ids: section_ids, source_ranges: ranges,
-    position_index: state.sections.map((s, id) => ({ id, offset: s.offset, length: s.length, title: s.title, episode_number: s.episode_number,
-      names: s.characters.map(c => c.name), knowledge_locators: (s.knowledge || []).map(k => ({ statement: k.statement, kind: k.kind, status: k.status })), event_locators: s.events.map(e => ({ summary: e.summary, evidence_offset: e.evidence.offset })), open_threads: s.open_threads || [] })),
+    // Unread sections keep discovery cues without duplicating their event and rule summaries.
+    position_index: state.sections.map((s, id) => {
+      const location = { id, offset: s.offset, length: s.length, title: s.title, episode_number: s.episode_number }
+      if (!locatorOnly && (!compactIndex || selectedSet.has(id))) return { ...location,
+        names: s.characters.map(c => c.name), knowledge_locators: (s.knowledge || []).map(k => ({ statement: k.statement, kind: k.kind, status: k.status })), event_locators: s.events.map(e => ({ summary: e.summary, evidence_offset: e.evidence.offset })), open_threads: s.open_threads || [] }
+      const names = [...new Set(s.characters.map(c => c.name))]
+      return locatorOnly ? { ...location, names } : { ...location, names, open_threads: s.open_threads || [] }
+    }),
     facts: section_ids.map(id => indexedEvidence({ id,
       characters: task.target_names?.length ? state.sections[id]!.characters.filter(c => task.target_names!.includes(c.name)) : [],
       knowledge: state.sections[id]!.knowledge || [] })),

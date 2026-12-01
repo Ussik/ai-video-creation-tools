@@ -5,7 +5,7 @@ import type { GenerationModel, GenerationProvider, TextRequestMetrics } from '..
 import { TextProviderError, TextOutputLimitError, TextToolOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 import { textToolSession, type TextTool, type ToolOutput, type ToolTurn } from '../../infrastructure/providers/text-tools.js'
 import { modelStepSignal } from '../generation/model-execution.js'
-import { parseStructuredOutput } from '../generation/structured-output.js'
+import { completeStructuredRoot } from '../generation/structured-output.js'
 import { createAuthoritativeManualRepairSchema, createScriptDraftRepairOutputSchema, type DraftRepairOutput } from './script-draft-repair-generation.js'
 import type { ScriptDraftRepairContext } from './script-draft-repair-context.js'
 import type { GenerationSteps } from './script-generation-steps.js'
@@ -264,7 +264,9 @@ export async function runScriptDraftRepairTools(options: {
       outputs = []; continuation = undefined
       const actions: unknown[] = []
       if (!response.calls.length) {
-        const patch = parseStructuredOutput(response.text, patchSchema)
+        const root = completeStructuredRoot(response.text, { strictSyntax: true })
+        const parsed = root && patchSchema.safeParse(root.value)
+        const patch = parsed?.success ? parsed.data : undefined
         if (patch) {
           const event = { id: `${round}:direct-json`, name: 'submit_repair_patch' }
           options.onToolEvent?.({ ...event, status: 'running', summary: '校验模型直接返回的候选稿精确补丁' })

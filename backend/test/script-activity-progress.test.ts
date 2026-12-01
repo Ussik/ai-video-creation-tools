@@ -167,4 +167,11 @@ test('provider diagnostics survive strict execution-record persistence without a
   assert.deepEqual(scriptActivitiesSchema.parse(JSON.parse(JSON.stringify([entry]))), [entry])
   assert.equal(scriptActivitiesSchema.safeParse([{ ...entry, request_tool_count: -1 }]).success, false)
   assert.equal(scriptActivitiesSchema.safeParse([{ ...entry, private_reasoning: 'must not be stored' }]).success, false)
+  const recorder = activityRecorder(() => {})
+  const step = recorder.start({ kind: 'model', label: '模型处理', summary: '提取地点' })
+  const metrics = { input_source_chars: 640, request_category: 'targeted' as const, received_events: 2, future_provider_field: 'only provider diagnostics' }
+  const finished = recorder.finish(step, 'succeeded', metrics)
+  assert.equal(finished.received_events, 2)
+  assert.equal(Object.hasOwn(finished, 'future_provider_field'), false)
+  assert.deepEqual(scriptActivitiesSchema.parse(JSON.parse(JSON.stringify(recorder.entries))), recorder.entries)
 })

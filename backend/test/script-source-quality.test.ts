@@ -161,7 +161,9 @@ test('ordinary source analysis does not automatically invoke the explicit qualit
   try {
     analyzer.start(projectId, 'model'); const ready = await terminal(projectId)
     assert.equal(ready.status, 'ready', ready.error || ''); assert.equal(ready.quality, undefined)
-    assert.equal(prompts.length, 2); assert.ok(scriptSourceIndex(projectId)!.story_map?.length)
+    assert.equal(prompts.filter(prompt => prompt.includes('【原文片段】')).length, 1)
+    assert.equal(prompts.filter(prompt => prompt.includes('逐条核对事件陈述')).length, 1)
+    assert.ok(scriptSourceIndex(projectId)!.story_map?.length)
     assert.equal(db.prepare('SELECT content FROM script_source_documents WHERE project_id=?').get(projectId)!.content, content)
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM script_artifacts WHERE project_id=?').get(projectId)!.count, 0)
   } finally { await analyzer.close() }

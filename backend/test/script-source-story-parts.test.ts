@@ -398,11 +398,11 @@ test('source-only independent discoveries remain confined to the first character
   }
 })
 
-test('accepting known cross-batch people cannot hide invalid evidence, invented aliases or invalid chapter IDs', async t => {
+test('known cross-batch people can recover a missing directory citation without accepting invented aliases or invalid IDs', async t => {
   for (const issue of ['wrong_evidence', 'invented_alias', 'invalid_id', 'duplicate_id'] as const) await t.test(issue, async () => {
     const { state, source } = manuscript()
     let attempts = 0
-    await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const run = () => synthesizeSourceStory(state, async prompt => {
       const input = inputFrom(prompt)
       const value = reply(input) as { characters?: Array<{ name: string; aliases: string[]; description: string; section_ids: number[] }> }
       if (input.part.key === 'characters:0') {
@@ -413,12 +413,19 @@ test('accepting known cross-batch people cannot hide invalid evidence, invented 
         if (issue === 'invalid_id') extra.section_ids = [999]
         if (issue === 'duplicate_id') extra.section_ids = [20, 20]
         value.characters!.push(extra)
-        if (attempts === 2 && (issue === 'wrong_evidence' || issue === 'invented_alias')) {
+        if (attempts === 2 && issue === 'invented_alias') {
           assert.match(prompt, /人物任务「characters:0」中「角色20」/)
         }
       }
       return JSON.stringify(value)
-    }, () => {}, signal(), undefined, 1000, source), issue === 'wrong_evidence' || issue === 'invented_alias'
+    }, () => {}, signal(), undefined, 1000, source)
+    if (issue === 'wrong_evidence') {
+      const story = await run()
+      assert.equal(attempts, 1)
+      assert.ok(story.characters.find(character => character.name === '角色20')?.section_ids.includes(20))
+      return
+    }
+    await assert.rejects(run(), issue === 'invented_alias'
       ? /characters:0.*角色20.*没有所引章节.*证据/ : /真实且不重复的章节ID/)
     assert.equal(attempts, 2); assert.equal(state.story, undefined)
     assert.equal(state.story_work!.tasks.find(task => task.key === 'characters:0')!.result, undefined)
@@ -590,7 +597,7 @@ test('a missing-name attempt followed by a different terminal error does not ent
           assert.match(prompt, /遗漏了目录已有证据的姓名或别名/)
           if (finalError === 'transport') throw new Error('correction transport stopped')
           if (finalError === 'schema') return JSON.stringify({ characters: 'invalid-array' })
-          value.characters![0]!.section_ids = [0]
+          value.characters![0]!.aliases.push('原文没有的别名')
         }
       }
       return JSON.stringify(value)
@@ -960,11 +967,14 @@ test('long-story event coverage and identity evidence gates reject unresolved er
         invalidCalls++; (value.timeline as unknown[]).pop()
       }
       if (issue === 'thread_scope' && input.part.key === 'threads:0') {
-        invalidCalls++; (value.threads as Array<{ section_ids: number[] }>)[0]!.section_ids = [58]
+        invalidCalls++
+        const thread = (value.threads as Array<{ section_ids: number[]; primary_section_id?: number }>)[0]!
+        thread.section_ids = [58]
+        thread.primary_section_id = 0
       }
       return JSON.stringify(value)
     }, () => {}, signal(), undefined, 1000, source), issue === 'event' ? /遗漏.*关键事件/
-      : issue === 'thread_scope' ? /伏笔必须引用本次范围内/ : /没有所引章节.*证据/)
+      : issue === 'thread_scope' ? /主要归属章节/ : /没有所引章节.*证据/)
     assert.equal(invalidCalls, 2); assert.equal(state.story, undefined)
   })
 })

@@ -48,9 +48,9 @@ function clearAction(binding: string, memory: Map<string, PendingAction>) {
 }
 
 /** The recovery click authorizes local work; new model use needs its exact server-issued confirmation. */
-export default function ScriptSourceRequestRecovery({ source, selectedModelId, opened, unavailable = false, onClose, onRecovered, onRefreshed, onStateChange, onInvalidated, inlinePreparation = false, confirmationOpen = true }: {
+export default function ScriptSourceRequestRecovery({ source, selectedModelId, opened, unavailable = false, onClose, onRecovered, onRefreshed, onStateChange, onInvalidated, inlinePreparation = false, confirmationOpen = true, preparedOnly = false }: {
   source: ScriptSourceDocument; selectedModelId: string; opened: boolean; unavailable?: boolean
-  inlinePreparation?: boolean; confirmationOpen?: boolean
+  inlinePreparation?: boolean; confirmationOpen?: boolean; preparedOnly?: boolean
   onClose: () => void; onRecovered: (analysis: ScriptSourceAnalysis) => void
   onRefreshed?: (analysis: ScriptSourceAnalysis) => void; onStateChange?: (state: SourceRecoveryPresentation) => void
   onInvalidated?: () => Promise<void>
@@ -112,6 +112,14 @@ export default function ScriptSourceRequestRecovery({ source, selectedModelId, o
         : result.recovery.outcome === 'risk_required' ? 'risk_required' : 'stopped'
       callbacks.current.onStateChange?.({ state, message: result.recovery.message, summary: result.recovery.summary,
         ...(result.recovery.risk?.confirmation_kind ? { confirmation_kind: result.recovery.risk.confirmation_kind } : {}) })
+      // Carry the confirmation forward only for the exact single request the
+      // user saw. A different scope needs its own explicit decision.
+      if (inlinePreparation && !risk && latest.blockers.length === 1 && !latest.blocked_reason &&
+        latest.budget.can_resume && result.recovery.legacy_resume) {
+        lock.current = false
+        await resumeLegacy(result.recovery.legacy_resume, latest.blockers[0]!.id)
+        return
+      }
       if (result.recovery.outcome === 'running' && result.recovery.phase === 'queued' && ['queued', 'running'].includes(result.analysis.status)) callbacks.current.onRecovered(result.analysis)
       else callbacks.current.onRefreshed?.(result.analysis)
       if (localRunning) pollTimer.current = window.setTimeout(() => setRefresh(value => value + 1), 1000)
@@ -138,7 +146,7 @@ export default function ScriptSourceRequestRecovery({ source, selectedModelId, o
     }
   }
 
-  async function resumeLegacy(legacy: NonNullable<SourceRequestRecoveryProgress['legacy_resume']>) {
+  async function resumeLegacy(legacy: NonNullable<SourceRequestRecoveryProgress['legacy_resume']>, confirmedBlockerId?: string) {
     if (lock.current || current.current !== binding || unavailable) return
     lock.current = true; setSubmitting(true); setError(null)
     const expected = binding, expectedActivation = activation.current
@@ -148,7 +156,8 @@ export default function ScriptSourceRequestRecovery({ source, selectedModelId, o
       if (current.current !== expected || activation.current !== expectedActivation) return
       if (await adoptSubmittedResult(latest, expected, expectedActivation)) return
       if (current.current !== expected || activation.current !== expectedActivation) return
-      if (!sameIdentity(latest) || latest.analysis_id !== legacy.analysis_id || latest.cas_token !== legacy.cas_token || latest.local_active) {
+      if (!sameIdentity(latest) || latest.analysis_id !== legacy.analysis_id || latest.cas_token !== legacy.cas_token || latest.local_active ||
+        (confirmedBlockerId !== undefined && (latest.blockers.length !== 1 || latest.blockers[0]?.id !== confirmedBlockerId))) {
         const issue = new Error('请求或分析状态已变化，本次确认未提交；请查看最新分析状态后恢复。') as ApiError
         issue.status = 409; throw issue
       }
@@ -248,6 +257,15 @@ export default function ScriptSourceRequestRecovery({ source, selectedModelId, o
           summary: value.summary ? { ...value.summary, reason: value.blocked_reason || value.summary.reason } : undefined })
         callbacks.current.onClose(); return
       }
+      if (inlinePreparation) {
+        callbacks.current.onStateChange?.({ state: 'risk_required', message: value.reconciliation?.message || '已读取未完成请求。', summary: value.summary })
+        return
+      }
+      if (preparedOnly) {
+        callbacks.current.onStateChange?.({ state: 'stopped', message: value.reconciliation?.message || '请求状态已变化，请重新核对。' })
+        callbacks.current.onClose()
+        return
+      }
       await recover(value)
     }).catch(issue => {
       if (!active || current.current !== binding) return
@@ -257,24 +275,26 @@ export default function ScriptSourceRequestRecovery({ source, selectedModelId, o
     return () => { active = false; activation.current++; window.clearTimeout(pollTimer.current); if (current.current === binding) current.current = '' }
     // Callbacks are read through refs. A parent state refresh must not resubmit the same operation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opened, binding, path, refresh])
+  }, [opened, binding, path, refresh, preparedOnly])
 
   const risk = progress?.outcome === 'risk_required' ? progress.risk : undefined
   const legacy = progress?.outcome === 'risk_required' ? progress.legacy_resume : undefined
   const remainingUsage = risk?.confirmation_kind === 'remaining_model_usage' && !legacy
   if (inlinePreparation) {
     const savedCount = legacy?.saved_count ?? progress?.summary?.saved_count ?? details?.summary?.saved_count
-    const canConfirm = savedCount !== undefined && (!!legacy || !!risk) && !details?.local_active
-    if (!(opened && confirmationOpen && (!!risk || !!legacy))) return null
+    const canConfirm = !!details && !details.local_active && (!!legacy || !!risk || details.reconciliation?.can_reconcile === true)
+    const localOnly = !legacy && !risk && (details?.blockers.length !== 1 || !!details.blocked_reason || !details.budget.can_resume)
+    if (!(opened && confirmationOpen && details)) return null
     return <section role="group" aria-label="确认恢复未完成项">
-      <p className="sd-analysis-confirm-note">已完成的{savedCount ?? '已保存'}项会保留。部分请求未收到完整结果，重新请求可能产生重复费用。</p>
+      <p className="sd-analysis-confirm-note">{savedCount === undefined ? '已保存的结果会保留。' : `已完成的${savedCount}项会保留。`}{localOnly
+        ? '本次只检查已保存的回答和请求状态。' : '部分请求未收到完整结果，重新请求可能产生重复费用。'}</p>
       {error && <Alert color="red" role="alert">{error}</Alert>}
       <div className="sd-source-dialog-actions">
         <Button variant="default" disabled={submitting} onClick={() => callbacks.current.onClose()}>暂不继续</Button>
         <Button loading={submitting} disabled={!canConfirm || submitting || unavailable} onClick={() => {
           if (legacy) void resumeLegacy(legacy)
-          else if (details && risk) void recover(details, risk)
-        }}>继续未完成项</Button>
+          else if (details) void recover(details, risk)
+        }}>{localOnly ? '检查已保存结果' : '继续未完成项'}</Button>
       </div>
     </section>
   }

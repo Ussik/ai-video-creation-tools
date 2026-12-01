@@ -276,22 +276,10 @@ export function resolveSourceSections(result: SourceMapResult, passages: SourceP
       const unit = units.get(reference.unit_id)
       const inside = (value: SourceUnit | undefined) => !!value?.text.trim() && value.offset >= range.offset && value.offset + value.text.length <= range.offset + range.length
 
-      // Semantic check: summary/overview sections can reference adjacent section content
-      // Industry best practice: "semantic checks that catch errors a schema alone can never see"
-      const isSummarySection = /梗概|概述|简介|总览|导读|篇章|章节/.test(section.title)
-      const isAdjacentUnit = (value: SourceUnit | undefined) => {
-        if (!value) return false
-        // Allow referencing content from the next section for summary sections
-        const nextRange = ranges[sectionIndex + 1]
-        if (!nextRange) return false
-        return value.offset >= nextRange.offset && value.offset + value.text.length <= nextRange.offset + nextRange.length
-      }
-      const insideOrAdjacent = (value: SourceUnit | undefined) => inside(value) || (isSummarySection && isAdjacentUnit(value))
-
       const charRef = reference as z.infer<typeof characterEvidenceSchema>
       const present = charRef.occurrence_unit_id === undefined ? unit : units.get(charRef.occurrence_unit_id)
       if (!unit?.text.trim()) problem(`unit_id=${reference.unit_id} 必须引用真实非空原文`)
-      if (kind === 'events' && !insideOrAdjacent(unit)) {
+      if (kind === 'events' && !inside(unit)) {
         // Detect boundary mismatch: find which section this unit actually belongs to
         const actualSectionIndex = result.sections.findIndex((s, idx) => {
           const r = ranges[idx]!
@@ -309,7 +297,7 @@ export function resolveSourceSections(result: SourceMapResult, passages: SourceP
             : undefined
         )
       }
-      if (kind === 'characters' && !insideOrAdjacent(present)) problem(`人物须有本章出场依据；unit_id=${reference.unit_id}，occurrence_unit_id=${charRef.occurrence_unit_id ?? '未给出'}`)
+      if (kind === 'characters' && !inside(present)) problem(`人物须有本章出场依据；unit_id=${reference.unit_id}，occurrence_unit_id=${charRef.occurrence_unit_id ?? '未给出'}`)
       const supportIds = reference.supporting_unit_ids || []
       if (new Set(supportIds).size !== supportIds.length || supportIds.includes(reference.unit_id)) problem('辅助证据不能重复或重复主证据')
       const supports = supportIds.flatMap(id => {
@@ -333,7 +321,8 @@ export function resolveSourceSections(result: SourceMapResult, passages: SourceP
   return { sections, problems, ranges }
 }
 
-export function validateSourceCoverage(content: string, sections: ScriptSourceSection[], completeSource = content) {
+export function validateSourceCoverage(content: string, sections: ScriptSourceSection[], completeSource = content,
+  pendingEvidence: Array<{ kind: 'characters' | 'events'; item: unknown }> = []) {
   let offset = 0
   for (const section of sections) {
     // Auxiliary annotation issues are retained separately and never veto the map.
@@ -344,6 +333,7 @@ export function validateSourceCoverage(content: string, sections: ScriptSourceSe
       !!evidence.quote.trim() && completeSource.slice(evidence.offset, evidence.offset + evidence.quote.length) === evidence.quote
     const inside = (evidence: { offset: number; quote: string }) => evidence.offset >= section.offset && evidence.offset + evidence.quote.length <= offset
     for (const kind of ['characters', 'events'] as const) for (const item of section[kind]) {
+      if (pendingEvidence.some(pending => pending.kind === kind && JSON.stringify(pending.item) === JSON.stringify(item))) continue
       const evidence = item.evidence
       if (!exact(evidence) || !(kind === 'characters' ? inside(evidence.occurrence || evidence) : inside(evidence)) ||
         evidence.occurrence && (kind !== 'characters' || !exact(evidence.occurrence)) ||

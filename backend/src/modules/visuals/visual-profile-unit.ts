@@ -5,6 +5,8 @@ import { migrateOriginalVisualProfile, visualProfileMigrationAuditSchema } from 
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
+import { StreamWaitTimeoutError } from '@video-studio/shared/script/script-stream-policy'
+import { modelTaskPolicies } from '../generation/model-task-policy.js'
 import { generateStructuredOutput, initialStructuredOutputRequest, outputContract, type StructuredGenerator } from '../generation/model-output.js'
 import { completeStructuredRoot } from '../generation/structured-output.js'
 import type { StructuredOutputLocalPlanner } from '../generation/model-output-local-repair.js'
@@ -16,6 +18,13 @@ export const visualProfileLockedFields = ['draft_key', 'kind', 'name', 'variant'
 const contentFields = ['definition', 'view_requirements', 'shot_usage'] as const
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex')
+export const canvasProfileRequestOptions = {
+  budgetMs: 120_000, retryTransport: false, resumeTerminatedCorrection: true,
+  context: { policy: { ...modelTaskPolicies.generation, outputTokens: 8192, minimumOutputTokens: 2048 } },
+}
+export const isVisualProfileTransportFailure = (error: unknown): error is TextProviderError | StreamWaitTimeoutError =>
+  error instanceof StreamWaitTimeoutError || error instanceof TextProviderError &&
+    (error.retryable || ['accepted', 'output_started', 'unknown'].includes(error.delivery))
 type Locked = { draft_key: string; kind: string; name: string; variant: string; scene_ids: string[];
   base_profile_id?: string | null; base_draft_key?: string | null; state_delta?: string }
 
@@ -137,7 +146,7 @@ type VisualUnitInput<T> = {
   item: Locked; schema: z.ZodObject; prompt: string; legacySchema: z.ZodType<{ profiles: T[] }>; legacyPrompt: string;
   steps: GenerationSteps; stepId: string; stepInput: unknown; generate: StructuredGenerator; signal?: AbortSignal;
   validate: (profile: unknown) => T; validateLegacy: (value: { profiles: T[] }) => void; constraints: string; evidence: string;
-  retryToken?: string; freshPrompt?: string; seedRaw?: string;
+  retryToken?: string; freshPrompt?: string; seedRaw?: string; canvas?: boolean;
 }
 
 /** A retry owns a new, stable response slot. Original paid responses and their
@@ -313,6 +322,7 @@ async function generateVisualProfileUnitAttempt<T>(input: VisualUnitInput<T>): P
   }
   try {
     const content = await generateStructuredOutput('visual_profile_content', input.schema, generate, input.prompt, {
+      ...(input.canvas ? canvasProfileRequestOptions : {}),
       signal: input.signal, preserveInputIdentity: true, freezeCorrection: true, localRepairOnly: true, localSyntaxOnly: true,
       planLocalRepairOnUnmatchedRoot: true, stopOnBusinessError: true,
       planLocalRepair: visualProfileContentRepair(item, input.schema, input.constraints, input.evidence), validate: compose, normalize,
@@ -322,7 +332,7 @@ async function generateVisualProfileUnitAttempt<T>(input: VisualUnitInput<T>): P
     if (!(error instanceof Error) || input.signal?.aborted || error.name === 'AbortError') throw error
     // An interrupted response never reached content validation. Preserve the
     // provider's delivery facts and diagnostics for safe same-run recovery.
-    if (error instanceof TextProviderError) throw error
+    if (error instanceof TextProviderError || error instanceof StreamWaitTimeoutError) throw error
     const checkpoint = read('visual_profile_content', input.schema, input.prompt)
     const failure = error as Error & { code?: string; diagnostics?: string; raw_output?: string }
     if (error instanceof z.ZodError && settledVisualResponse(checkpoint)) failure.code = 'model_field_contract'

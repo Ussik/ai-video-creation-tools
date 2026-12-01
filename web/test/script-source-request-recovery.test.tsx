@@ -209,22 +209,21 @@ const conciseLegacy = { analysis_id: 'a1', cas_token: 'cas1', client_action_id: 
 const prepared = { ...result('risk_required'), recovery: { outcome: 'risk_required', phase: 'awaiting_risk', message: 'private checkpoint details', model_requests_started: false,
   legacy_resume: conciseLegacy, summary: conciseSummary } }
 
-test('inline preparation defers the concise fee dialog, binds backend count and locks double confirmation', async t => {
+test('inline recovery opens with a read and confirms the same request once', async t => {
   dom.window.sessionStorage.clear()
   const posts: Array<{ path: string; body: any }> = []
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
-    if (!init?.method) return Response.json(details)
+    if (!init?.method) return Response.json({ ...details, budget: { ...details.budget, can_resume: true }, blockers: [{ id: 'same-request' }], summary: conciseSummary })
     const path = String(url), body = JSON.parse(String(init.body)); posts.push({ path, body })
     if (path.endsWith('/prepare')) return Response.json(prepared)
     assert.equal(body.workflow_id, conciseLegacy.workflow_id)
     assert.equal(body.acknowledged_duplicate_risk, true)
     return Response.json({ analysis: recovered })
   })
-  const view = await mount(undefined, undefined, { inline: true, confirmationOpen: false })
+  const view = await mount(undefined, undefined, { inline: true })
   try {
-    assert.equal(posts.length, 1); assert.ok(posts[0]!.path.endsWith('/prepare'))
+    assert.equal(posts.length, 0)
     assert.equal(document.querySelector('[role="dialog"]'), null)
-    await view.confirm()
     assert.match(document.querySelector('[aria-label="确认恢复未完成项"]')!.textContent!, /已完成的4项会保留。部分请求未收到完整结果，重新请求可能产生重复费用。/)
     assert.doesNotMatch(document.querySelector('[aria-label="确认恢复未完成项"]')!.textContent!, /checkpoint|cas1|workflow-1/)
     await act(() => { button('继续未完成项').click(); button('继续未完成项').click() }); await settle()
@@ -234,7 +233,7 @@ test('inline preparation defers the concise fee dialog, binds backend count and 
 
 test('refresh restores the same prepared choice via GET and never prepares or confirms twice', async t => {
   dom.window.sessionStorage.clear()
-  let posts = 0, current: any = details
+  let posts = 0, current = { ...details, recovery_workflow: { action_id: 'workflow-1', client_action_id: 'original-action', analysis_id: 'a1', recovery: prepared.recovery } }
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
     if (!init?.method) return Response.json(current)
     posts++; const body = JSON.parse(String(init.body))
@@ -244,12 +243,12 @@ test('refresh restores the same prepared choice via GET and never prepares or co
   const first = await mount(undefined, undefined, { inline: true, confirmationOpen: false }); await first.destroy()
   const second = await mount(undefined, undefined, { inline: true, confirmationOpen: false })
   try {
-    assert.equal(posts, 1)
+    assert.equal(posts, 0)
     assert.equal(second.states.at(-1)!.state, 'risk_required')
     assert.equal(document.querySelector('[role="dialog"]'), null)
     await second.confirm(); assert.ok(button('暂不继续'))
     await act(() => button('暂不继续').click()); await settle()
-    assert.equal(posts, 1)
+    assert.equal(posts, 0)
   } finally { await second.destroy() }
 })
 
@@ -257,7 +256,7 @@ test('concurrent completion changes CAS and stops a prepared confirmation withou
   dom.window.sessionStorage.clear()
   let posts = 0, drifted = false
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
-    if (!init?.method) return Response.json({ ...details, ...(drifted ? { cas_token: 'new-cas', local_active: true } : {}) })
+    if (!init?.method) return Response.json({ ...details, budget: { ...details.budget, can_resume: true }, blockers: [{ id: 'same-request' }], ...(drifted ? { cas_token: 'new-cas', local_active: true } : {}) })
     posts++; assert.equal(posts, 1, 'confirmation must stop before a second POST')
     return Response.json(prepared)
   })

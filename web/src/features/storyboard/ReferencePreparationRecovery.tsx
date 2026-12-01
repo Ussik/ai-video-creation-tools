@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { Button, Modal, type ButtonProps } from '@mantine/core'
 import type { CanvasPreparationRecovery, CanvasPreparationSnapshot } from '@video-studio/shared/api/contracts'
 import type { ReferenceAction } from './useCanvasPreparationRecovery'
+import { referenceRecoveryView } from './useCanvasPreparationRecovery'
 import { ReferencePreparationProgress } from './ReferencePreparationProgress'
 import './reference-failure.css'
 
@@ -39,9 +40,9 @@ export function referenceIsWorking(capabilities?: CanvasPreparationRecovery, act
   return !!activity || capabilities?.state === 'running'
 }
 
-export default function ReferencePreparationRecovery({ capabilities, snapshot, sceneCount, busy, simple, error, activity, preparing, reason, sourceMessage, disabledReason, adopt, completed, reading, onReload, onRestart, onAbandon, onDiscard }: {
+export default function ReferencePreparationRecovery({ capabilities, snapshot, sceneCount, busy, simple, retryAvailable, error, activity, preparing, reason, sourceMessage, disabledReason, adopt, completed, reading, onReload, onRestart, onAbandon, onDiscard }: {
   capabilities?: CanvasPreparationRecovery; snapshot?: CanvasPreparationSnapshot; sceneCount: number; busy: boolean; simple?: boolean; error?: string; activity?: string; preparing?: boolean; reason?: string; sourceMessage?: string; disabledReason?: string; adopt?: boolean; completed?: boolean; reading?: boolean
-  onReload: () => void; onRestart: () => void; onAbandon?: () => void; onDiscard?: () => void
+  retryAvailable?: boolean; onReload: () => void; onRestart: () => void; onAbandon?: () => void; onDiscard?: () => void
 }) {
   const [confirm, setConfirm] = useState<'restart' | 'abandon' | 'discard' | null>(null), [details, setDetails] = useState(false), [oldResults, setOldResults] = useState(false)
   const retained = snapshot?.retained_results?.length ? snapshot.retained_results
@@ -56,18 +57,30 @@ export default function ReferencePreparationRecovery({ capabilities, snapshot, s
   const description = error ? '无法确认当前状态，请重试后继续。' : cancelling ? '已请求停止本地后续处理，正在核对最终状态；已发出的模型请求可能仍继续，已完成结果保留。' : working ? undefined : unknown ? '已停止自动重发，请先核对原请求结果。' : stale ? sourceMessage : adopt ? '新参考尚未采用，确认后加入画布。' : reason
   if (simple) {
     const failed = !!snapshot?.plan?.failed_units?.length || capabilities?.state === 'partial' || capabilities?.state === 'failed'
-    const canResume = capabilities?.can_retry_failed || capabilities?.can_continue
+    const failedUnits = snapshot?.plan?.failed_units || []
+    const pendingShots = new Set(failedUnits.flatMap(unit => unit.shot_ids || [])).size
+    const retainedProfiles = snapshot?.plan?.profiles.length || 0
+    const failedNames = [...new Set(failedUnits.filter(unit => unit.stage === 'coverage')
+      .map(unit => unit.name?.match(/「([^」]+)」/)?.[1] || unit.name).filter(Boolean))].slice(0, 2)
+    const canResume = retryAvailable ?? referenceRecoveryView(snapshot?.plan, capabilities).primaryLabel === '重试'
     const canRecover = canResume || capabilities?.can_restart_all || capabilities?.adoption?.can_prepare_current || capabilities?.inspection?.can_abandon
-    const resultTitle = error ? '暂时无法读取结果' : unknown ? '正在确认结果' : completed ? '已加入画布' : stale ? '分镜已更新' : adopt ? '已准备好，可以加入画布' : failed ? '未能加入画布' : reason ? '暂时无法加入画布' : ''
-    const coverageBlock = coverageOnly && !canResume && (capabilities?.continue_reason || reason)
+    const resultTitle = error ? '暂时无法读取结果' : unknown ? '模型请求结果待确认' : completed ? '已加入画布' : stale ? '分镜已更新' : adopt ? '已准备好，可以加入画布' : failed ? '未能加入画布' : reason ? '暂时无法加入画布' : ''
     let message = ''
-    if (error || unknown) message = '请刷新状态后继续。'
+    if (error) message = '请刷新状态后继续。'
+    else if (unknown) message = capabilities?.inspection?.can_abandon
+      ? '已保留完成进度。继续后，上次未确认的请求可能重复产生用量。'
+      : capabilities?.restart_reason || '上次模型请求的结果待确认，请刷新状态。'
     else if (stale) message = '请重新整理参考后加入画布。'
-    else if (coverageBlock) message = coverageBlock
+    else if (coverageOnly && pendingShots && canResume) message = `已保留 ${retainedProfiles} 份视觉档案。${pendingShots} 个镜头待核对：${failedNames.join('、')}。`
     else if (failed && canResume) message = capabilities?.state === 'failed' ? '模型连接中断，已有结果已保留，点击「重试」继续。' : '已有结果已保留，点击「重试」继续。'
-    else if (failed) message = canRecover ? '请重新整理后加入画布，已有结果会保留。' : '已有结果已保留，当前无法继续整理，请稍后刷新状态。'
+    else if (failed) {
+      const progress = retainedProfiles ? `已保留 ${retainedProfiles} 份视觉档案。` : ''
+      const pending = pendingShots ? `${pendingShots} 个镜头未完成${failedNames.length ? '：' + failedNames.join('、') : ''}。` : ''
+      const next = canRecover ? '可以重新整理。' : '已达到处理上限，当前没有可继续的操作。'
+      message = `${progress}${pending}${next}`
+    }
     else if (reason && !adopt) message = '请刷新状态，或选择本次使用的模型后继续。'
-    const showRefresh = error || unknown || !coverageBlock && !canRecover && (failed || !!reason && !adopt)
+    const showRefresh = error || unknown || !canRecover && (failed || !!reason && !adopt)
     return resultTitle ? <section className="reference-preparation-status" aria-label="画布准备结果"><div className="reference-run-status" role={error || failed ? 'alert' : 'status'}><strong>{resultTitle}</strong>{message && <p>{message}</p>}{showRefresh && <Button variant="subtle" size="compact-xs" disabled={reading} onClick={onReload}>刷新状态</Button>}</div></section> : null
   }
   const retainedCount = retained.reduce((sum, item) => sum + item.plan.profiles.length, 0)

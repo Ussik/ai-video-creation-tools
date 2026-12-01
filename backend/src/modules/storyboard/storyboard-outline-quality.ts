@@ -10,6 +10,7 @@ import { reportModelResult, withModelOperationStage } from '../generation/model-
 import { storyboardDirectingReviewSchema, validateStoryboardDirectingReview, type StoryboardDirectingReview } from './storyboard-directing.js'
 import { storyboardField, storyboardIssueFingerprint, storyboardValueSignature, storyboardRepairEffect, normalizeStoryboardEvidenceReferences, storyboardEvidenceScopeDiagnostics } from './storyboard-review-scope.js'
 import { modelTaskPolicies } from '../generation/model-task-policy.js'
+import { StreamWaitTimeoutError } from '@video-studio/shared/script/script-stream-policy'
 import type { StoryboardPlanningControl } from './storyboard-planning-tasks.js'
 
 type Outline = { scenes: Array<{ scene_id: string; scene_direction: unknown; shots: unknown[] }> }
@@ -95,7 +96,7 @@ function validateReport(
 export async function ensureStoryboardOutlineQuality<T extends Outline>(input: {
   outline: T; outlineKey: string; schema: z.ZodType<T>; validate(value: T): void
   generate: StructuredGenerator; control: Pick<StoryboardPlanningControl, 'steps' | 'retain' | 'signal'> & Partial<Pick<StoryboardPlanningControl, 'stage'>>
-  context: unknown; sourceTexts?: string[]
+  context: Record<string, unknown>; reviewRules?: string; sourceTexts?: string[]
 }): Promise<T> {
   const { control } = input, sourceTexts = input.sourceTexts || []
 
@@ -150,7 +151,11 @@ export async function ensureStoryboardOutlineQuality<T extends Outline>(input: {
       related_shot_index: z.number().int().min(0).max(maxIndex).nullable().describe('仅引用pairs直接邻镜；无关联时与related_scene_id同时为null'),
     })).max(100) })
     const reviewContext = storyboardOutlineReviewContext(scenes)
-    const outputKey = `${key}:structured_output:v1`
+    const legacyOutputKey = `${key}:structured_output:v1`
+    // The prompt is part of the stored request identity. Keep the original inputs
+    // when an older task already has a response or dispatch intent.
+    const useCompactRules = input.reviewRules !== undefined && !Object.hasOwn(control.steps, legacyOutputKey)
+    const outputKey = useCompactRules ? `${key}:structured_output:v2` : legacyOutputKey
     const checkpoint = structuredClone((restore(outputKey) || {}) as StructuredOutputCheckpoint)
     assertOutlineDeliveryResolved(checkpoint)
     let report: StoryboardDirectingReview
@@ -161,20 +166,25 @@ export async function ensureStoryboardOutlineQuality<T extends Outline>(input: {
       '规则服从本次创作者要求、项目事实、正式来源和JSON契约，不将审美建议升级为错误，不检查尚未扩写的摄影字段。' +
       '以整场全部镜头的联合覆盖核对准备、操作、确认和归位，每个动作只需一个主镜完成；不要求每镜重复整条链，后一镜已明确操作则前镜准备阶段有效。不能把最终状态当成中间步骤已完成，来源独立操作也不能被后续结果替代。' +
       '明确的省略、换场、反打与有意重复可以成立；不按左右词或字面相同机械判错。证据不足不臆造错误。\n' +
-      '只报具体矛盾，每个原因一次；message/evidence/repair简短。禁止删除或清空必填字段。每项error必须提供evidence_refs，逐字quote所引用field的现有值，' +
+      '只报具体矛盾，每个原因一次；message/evidence/repair简短。禁止删除或清空必填字段。每项error必须提供evidence_refs，选择程序给定的字段引用，' +
       '并以repair_scope给出operation:replace及精确fields；镜头字段只允许prompt/start_state/end_state/cut_note，场面调度只允许scene_direction.anchors/blocking/axis/dramatic_progression且shot_index:null。' +
       '每个待改字段必须有对应evidence_ref。不能改镜头数、顺序、ID、台词、声音计划或未经授权的时长。关联只允许直接相邻镜头；没有错误返回{"issues":[]}。\n' +
       'shot_index从0开始：第1镜是0，第4镜是3。issue.shot_index始终是受影响的本镜整数；只有场面调度的引用或修复范围shot_index为null。' +
       '根对象只有issues；每项必填code、scene_id、shot_index、related_scene_id、related_shot_index、severity、message、evidence、repair。无关联时两个related字段同时为null。只使用sequence.pairs中的相邻关系；不得照用户显示编号填入索引。' +
-      'evidence_refs必须优先返回程序提供的ref_id、scene_id、shot_index和field，禁止自行改写quote；程序会在校验副本中按ref_id核对当前字段原文，原报告内容保持不变。\n' +
+      'evidence_refs必须优先返回程序提供的ref_id、scene_id、shot_index和field，省略quote，由程序回填；程序会在校验副本中按ref_id核对当前字段原文，原报告内容保持不变。\n' +
       'outline_index的field_refs指向evidence_catalog内完整字段原文；逐字段按ref_id读取，未重复展开的字段并非缺失。\n' +
-      JSON.stringify({ source_context: input.context, ...reviewContext }),
-      { context: { policy: modelTaskPolicies.review }, signal: control.signal, stopOnBusinessError: true, validate, checkpoint, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
+      JSON.stringify({ source_context: useCompactRules ? { ...input.context, storyboard_rules: input.reviewRules } : input.context, ...reviewContext }),
+      { context: { policy: { ...modelTaskPolicies.review, outputTokens: 8192, minimumOutputTokens: 2048 } },
+        signal: control.signal, budgetMs: 120_000, retryTransport: false, stopOnBusinessError: true, validate, checkpoint, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
         correctionContext: 'response_only', minimalCorrectionContext: true,
         correctionInstructions: '仅整理原报告的格式和字段，不新增问题或事实；证据和替换范围只能依据以下当前大纲字段，无法核实不得编造。' +
           JSON.stringify(reviewContext),
         persistCheckpoint: () => control.retain(outputKey, structuredClone(checkpoint)) })) }
     catch (error) {
+      if (error instanceof StreamWaitTimeoutError && error.kind === 'total') {
+        throw Object.assign(new Error('大纲复核超过 120 秒，已保留大纲及当前复核进度。', { cause: error }),
+          { statusCode: 504, code: 'storyboard_outline_review_timeout', retryable: true })
+      }
       const rejected = restore(rejectedKey) as { report?: unknown } | undefined
       if (!correctable(error) || !rejected?.report) throw error
       report = storyboardDirectingReviewSchema.parse(rejected.report)

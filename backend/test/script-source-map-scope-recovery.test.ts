@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
-import { recoverAdjacentSourceMapScope } from '../src/modules/script/script-source-map-scope-recovery.js'
+import { recoverAdjacentSourceMapScope, sourceMapEvidenceRetry } from '../src/modules/script/script-source-map-scope-recovery.js'
 import { generateSourceMapOutput } from '../src/modules/script/script-source-map-output.js'
 import { resolveSourceSections, scriptSourcePassages, sourceMapSchema, workPassages } from '../src/modules/script/script-source-map.js'
 
@@ -22,6 +22,28 @@ const nextPrompt = (state: ScriptSourceAnalysis, sections: ReturnType<typeof res
   full_source: content, page: state.completed_chunks + 2, previous_section: { title: sections.at(-1)!.title, episode_number: sections.at(-1)!.episode_number },
 })
 const signal = () => new AbortController().signal
+
+test('adjacent chapter evidence is rejected before a directory page can be saved', () => {
+  const map = structuredClone(initial)
+  map.sections[0]!.title = '第一篇章'
+  map.sections[0]!.events[0]!.evidence.unit_id = 3
+  const resolved = resolveSourceSections(map, passages)
+  assert.deepEqual(resolved.problems.map(({ section, kind, index }) => ({ section, kind, index })),
+    [{ section: 0, kind: 'events', index: 0 }])
+})
+
+test('a legacy full-map failure resumes at the first page with invalid evidence', () => {
+  const state = makeState()
+  const resolved = resolveSourceSections(initial, passages)
+  state.sections = resolved.sections
+  state.sections[2]!.events[0]!.evidence = { offset: units[7]!.offset, quote: units[7]!.text }
+  state.completed_chunks = 2
+  delete state.work![0]!.result
+  const message = `「${state.sections[2]!.title}」原文证据校验失败，不能发布`
+  state.failure = { stage: 'content', message }
+  assert.deepEqual(sourceMapEvidenceRetry(state, content), { index: 1, message })
+})
+
 function pageItems(checkpoint: NonNullable<NonNullable<ScriptSourceAnalysis['work']>[number]['output_checkpoint']>) {
   return Object.values(checkpoint.pages?.steps || {}).flatMap(step => (step.value as { items: unknown[] }).items)
 }
@@ -76,12 +98,17 @@ for (const problem of ['mixed-current-evidence', 'mixed-future-evidence', 'not-i
     if (problem === 'revision-reuse') state.revision_reuse = { status: 'pending', input_hash: 'reuse', source_version: 'same-source',
       base_source_version: 'old', planned_pages: [1], reused_pages: [], reused_section_ids: [], reused_characters: 0 }
     const before = structuredClone(state)
-    assert.throws(() => recoverAdjacentSourceMapScope(state, passages, () => assert.fail('unsafe candidate must not bind a future task'),
-      () => assert.fail('unsafe candidate cannot overwrite the checkpoint')), issue => {
-      assert.equal((issue as { code?: string }).code, 'source_map_scope_recovery_unsupported')
-      return true
-    })
-    assert.deepEqual(state, before)
+    if (problem === 'mixed-current-evidence' || problem === 'mixed-future-evidence') {
+      assert.equal(recoverAdjacentSourceMapScope(state, passages, local => JSON.stringify(local), () => {}), true)
+      assert.ok(state.work![0]!.scope_recovery)
+    } else {
+      assert.throws(() => recoverAdjacentSourceMapScope(state, passages, () => assert.fail('unsafe candidate must not bind a future task'),
+        () => assert.fail('unsafe candidate cannot overwrite the checkpoint')), issue => {
+        assert.equal((issue as { code?: string }).code, 'source_map_scope_recovery_unsupported')
+        return true
+      })
+    }
+    if (problem !== 'mixed-current-evidence' && problem !== 'mixed-future-evidence') assert.deepEqual(state, before)
   })
 }
 

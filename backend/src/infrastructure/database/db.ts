@@ -238,6 +238,13 @@ export function initDb(): void {
       id TEXT NOT NULL, source_version TEXT NOT NULL, status TEXT NOT NULL,
       snapshot TEXT NOT NULL, updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS script_effective_manuscripts (
+      project_id TEXT NOT NULL REFERENCES script_source_documents(project_id) ON DELETE CASCADE,
+      source_version TEXT NOT NULL,
+      content TEXT NOT NULL,
+      blocks TEXT NOT NULL,
+      PRIMARY KEY (project_id, source_version)
+    );
     CREATE TABLE IF NOT EXISTS script_scenes (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       position INTEGER NOT NULL, heading TEXT NOT NULL,
@@ -390,6 +397,11 @@ export function initDb(): void {
       protocol TEXT NOT NULL DEFAULT 'responses',
       settings TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1,
       archived INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS model_structured_output_checks (
+      model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
+      configuration_hash TEXT NOT NULL,
+      result TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS assets (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -688,6 +700,13 @@ export function initDb(): void {
     if (!(db.prepare('PRAGMA table_info(script_director_tasks)').all() as Array<{ name: string }>).some(column => column.name === field)) db.exec(`ALTER TABLE script_director_tasks ADD COLUMN ${field} TEXT`)
   }
   const sceneColumns = db.pragma('table_info(script_scenes)') as Array<{ name: string }>
+  const scriptSourceColumns = db.pragma('table_info(script_source_documents)') as Array<{ name: string }>
+  if (!scriptSourceColumns.some(column => column.name === 'requires_normalization')) {
+    db.transaction(() => db.exec(`
+      ALTER TABLE script_source_documents ADD COLUMN requires_normalization INTEGER NOT NULL DEFAULT 0;
+      UPDATE script_source_documents SET requires_normalization=1;
+    `))()
+  }
   if (!sceneColumns.some(column => column.name === 'episode_number')) {
     db.exec('ALTER TABLE script_scenes ADD COLUMN episode_number INTEGER NOT NULL DEFAULT 0')
   }

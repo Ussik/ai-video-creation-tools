@@ -13,6 +13,7 @@ process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { buildApp } = await import('../src/app.js')
 const { db, newId } = await import('../src/infrastructure/database/db.js')
 const { effectiveScriptSource, originalScriptSource, scriptDocumentVersion, commitScriptSourceUpdate, onScriptSourceRevision } = await import('../src/modules/script/script-source-versions.js')
+const { buildEffectiveManuscript, saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
 const { repairScriptSource } = await import('../src/modules/script/script-draft-resolution.js')
 const { documentTools, getToolDraft, attachDraftSourceUpdate, editToolDraft } = await import('../src/modules/script/script-document-tools.js')
 const { directorStageContext, workflowGenerationDraftSchema } = await import('../src/modules/script/script-workflow.js')
@@ -23,7 +24,8 @@ const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(testData, { recursive: true, force: true }) })
 const originalText = '全剧60集。\n龟和龙加入合作，原因尚未展开。\n结局伙伴重聚。'
 const revisedText = originalText.replace('原因尚未展开。', '因为龙救下受困的龟，两者约定合作守护河流。')
-const stageDraft = () => workflowGenerationDraftSchema.parse({ stage: 'outline', artifacts: scriptStageArtifacts.outline.map(artifact_type => ({ artifact_type, title: scriptArtifactLabels[artifact_type], content: revisedText })), scenes: [] })
+const outlineContract = { stage: 'outline' as const, scope: 'project' as const, episode_number: 0, artifact_types: [...scriptStageArtifacts.outline] }
+const stageDraft = () => workflowGenerationDraftSchema.parse({ ...outlineContract, artifacts: scriptStageArtifacts.outline.map(artifact_type => ({ artifact_type, title: scriptArtifactLabels[artifact_type], content: revisedText })), scenes: [] })
 async function upload(id: string, content: string) {
   const boundary = 'revision-source'
   const result = await app.inject({ method: 'POST', url: `/api/projects/${id}/script/source`, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
@@ -72,7 +74,7 @@ function revisionSeed(projectId: string) {
 async function nativeDraft(project: any, sourceUpdate?: ScriptSourceUpdate) {
   const snapshot = (await app.inject({ method: 'GET', url: `/api/projects/${project.id}` })).json().script
   const tools = documentTools({ project, script: () => snapshot, workflow: 'outline', stage: directorStageContext(snapshot, { explicit: { stage: 'outline', episode_number: 0 } }),
-    messages: [{ role: 'user', text: '生成完整全剧大纲' }], checkApproval: async () => false, onEvent: () => {} })
+    taskContract: outlineContract, messages: [{ role: 'user', text: '生成完整全剧大纲' }], checkApproval: async () => false, onEvent: () => {} })
   await tools.execute('create_document_draft', stageDraft())
   const draft = getToolDraft(project.id)!
   return sourceUpdate ? attachDraftSourceUpdate(project.id, draft.id, sourceUpdate) : draft
@@ -135,7 +137,7 @@ test('a document tool session retains the original source binding across asynchr
   const snapshot = (await app.inject({ method: 'GET', url: `/api/projects/${project.id}` })).json().script
   const expected = scriptDocumentVersion(effectiveScriptSource(project.id)!)
   const tools = documentTools({ project, script: () => snapshot, workflow: 'outline', stage: directorStageContext(snapshot, { explicit: { stage: 'outline', episode_number: 0 } }),
-    messages: [{ role: 'user', text: '生成大纲' }], checkApproval: async () => false, onEvent: () => {}, validateCreation: async () => { await upload(project.id, '模型审读期间替换的原稿。') } })
+    taskContract: outlineContract, messages: [{ role: 'user', text: '生成大纲' }], checkApproval: async () => false, onEvent: () => {}, validateCreation: async () => { await upload(project.id, '模型审读期间替换的原稿。') } })
   await tools.execute('create_document_draft', stageDraft())
   const draft = getToolDraft(project.id)!
   assert.equal(draft.source_version, expected)
@@ -213,6 +215,7 @@ test('successive source repair rounds use proposed text without committing and r
   assert.throws(() => repairScriptSource(pending, source, [{ find: '原文不存在', replace: '修改', reason: '测试' }]))
 })
 function mapReply(prompt: string) {
+  if (prompt.includes('【统一剧本资料】')) return sourceAnalysisFixture(prompt)!
   if (prompt.includes('【原稿分析核对资料】')) {
     const input = JSON.parse(prompt.slice(prompt.lastIndexOf('【原稿分析核对资料】\n') + '【原稿分析核对资料】\n'.length))
     return JSON.stringify({ checked_section_ids: input.sections.map((section: { id: number }) => section.id), findings: [] })
@@ -235,7 +238,9 @@ test('revision save invalidates old maps and late results; rebuilt maps use revi
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
     calls++
     if (prompt.includes('原因尚未展开')) return new Promise<string>(resolve => { release = () => resolve(JSON.stringify({ sections: [{ start_unit: 0, title: '旧地图', episode_number: null, summary: '旧内容', characters: [], events: [] }] })); began() })
-    assert.match(prompt, /龙救下受困的龟/); return mapReply(prompt)
+    if (!prompt.includes('【原文片段】')) return sourceAnalysisFixture(prompt)!
+    assert.match(prompt, /龙救下受困的龟/)
+    return mapReply(prompt)
   })
   try {
     analyzer.start(project.id, 'mock'); await started; commitScriptSourceUpdate(project.id, proposed)
@@ -263,6 +268,12 @@ test('confirmed save reuses server-analyzed identical proposed content; rollback
   let calls = 0
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => { calls++; return mapReply(prompt) }, undefined, { configuration: () => configuration })
   // Start from a confirmed source whose current map is already ready.
+  const initialSource = effectiveScriptSource(project.id)!
+  const passages = scriptSourcePassages(initialSource.content)
+  const units = passages.flatMap(passage => passage.units)
+  saveEffectiveManuscript(initialSource, buildEffectiveManuscript(initialSource.content, passages, [{
+    first_unit: 0, last_unit: units.at(-1)!.id, kind: 'outline', speaker: null, scene_start: false, episode_number: null,
+  }]))
   const current = effectiveScriptSource(project.id)!
   const existing: ScriptSourceAnalysis = { id: newId(), source_version: scriptSourceVersion(current), model_id: 'mock',
     configuration_hash: sourceAnalysisConfigurationHash(configuration), status: 'ready', phase: 'ready', pipeline_version: sourceAnalysisPipelineVersion,
@@ -282,6 +293,7 @@ test('confirmed save reuses server-analyzed identical proposed content; rollback
     assert.equal(effectiveScriptSource(project.id)!.content, originalText)
     commitScriptSourceUpdate(project.id, proposed); await new Promise(resolve => setTimeout(resolve, 0))
     assert.equal(scriptSourceAnalysis(project.id)!.status, 'ready')
+    assert.equal(effectiveScriptSource(project.id)!.manuscript_status, 'ready')
     assert.deepEqual(scriptSourceAnalysis(project.id)!.story, prepared.story)
     assert.equal(calls, 3, 'confirmed identical source reuses validated private snapshot without another AI call')
     assert.equal(originalScriptSource(project.id)!.content, originalText)

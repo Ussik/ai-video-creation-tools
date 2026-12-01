@@ -9,8 +9,12 @@ const directory = await mkdtemp(join(tmpdir(), 'source-production-'))
 process.env.VIDEO_STUDIO_DATA_DIR = directory
 const { buildApp } = await import('../src/app.js')
 const { db, now, newId } = await import('../src/infrastructure/database/db.js')
-const { sourceProductionState, prepareSourceProduction } = await import('../src/modules/script/script-source-production.js')
-const { createScriptSourceAnalyzer } = await import('../src/modules/script/script-source-analysis.js')
+const { assertImportedSceneSources, sourceProductionState, prepareSourceProduction, sourceEpisodeProductionContext } = await import('../src/modules/script/script-source-production.js')
+const { createScriptSourceAnalyzer, scriptSourceVersion } = await import('../src/modules/script/script-source-analysis.js')
+const { scriptSourcePassages, sourceAnalysisPipelineVersion } = await import('../src/modules/script/script-source-map.js')
+const { buildEffectiveManuscript, migrateEffectiveManuscripts, readEffectiveManuscript, saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+const { scriptSourceBeforeNormalization, originalScriptSource } = await import('../src/modules/script/script-source-versions.js')
+const { readScriptSource, scriptSourceIndex } = await import('../src/modules/script/script-source-documents.js')
 const { clearGenerationCheckpoint, generationCheckpointStore } = await import('../src/modules/script/script-generation-checkpoints.js')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -25,6 +29,84 @@ const input = (id: string, number = 1, selected?: number[]) => {
   const state = sourceProductionState(id), episode = state.episodes.find(ep => ep.episode_number === number)!
   return { source_version: state.source_version, episode_number: number, episode_offset: episode.offset, scene_offsets: selected || episode.scenes.map(s => s.offset), duration: 30 }
 }
+test('production uses normalized numeric episode boundaries and adapts only the selected episode', () => {
+  const content = ['1', '巷口', '第一集秘密', '2', '门厅', '林舟：别回头'].join('\n')
+  const id = fixture(content), version = scriptSourceVersion({ filename: '原稿.md', content }), stamp = now()
+  const units = scriptSourcePassages(content).flatMap(passage => passage.units)
+  const spans = units.map(({ id: unit }) => ({ first_unit: unit, last_unit: unit,
+    kind: unit === 5 ? 'dialogue' : unit === 2 ? 'action' : 'heading',
+    speaker: unit === 5 ? '林舟' : null, scene_start: unit === 1 || unit === 4, episode_number: unit < 3 ? 1 : 2 }))
+  const snapshot = { id: 'normalized', status: 'running', source_version: version, pipeline_version: sourceAnalysisPipelineVersion,
+    sections: [], normalized_source: [{ offset: 0, length: content.length, spans }] }
+  db.prepare('INSERT INTO script_source_analyses VALUES (?,?,?,?,?,?)').run(id, snapshot.id, version, snapshot.status, JSON.stringify(snapshot), stamp)
+  assert.deepEqual(sourceProductionState(id).episodes.map(episode => episode.episode_number), [1, 2])
+  const context = sourceEpisodeProductionContext(id, 2)
+  assert.match(context, /林舟：别回头/)
+  assert.doesNotMatch(context, /第一集秘密|full_source_for_global_facts/)
+  assert.equal(prepareSourceProduction(id, input(id, 2)).imported_scene_ids.length, 1)
+})
+
+test('a complete legacy normalization materializes a standalone effective manuscript', () => {
+  const content = '2\r\n祠堂外\r\n阿九（OS）：别回头😀。\r\n'
+  const id = fixture(content), source = scriptSourceBeforeNormalization(id)!
+  const passages = scriptSourcePassages(content)
+  const spans = passages.flatMap(passage => passage.units).map(unit => ({
+    first_unit: unit.id, last_unit: unit.id, kind: unit.id < 2 ? 'heading' as const : 'os' as const,
+    speaker: unit.id < 2 ? null : '阿九', scene_start: unit.id === 1, episode_number: 2,
+  }))
+  assert.throws(() => buildEffectiveManuscript(content, passages, spans.slice(0, -1)), /统一稿/)
+  const version = scriptSourceVersion(source)
+  const snapshot = { source_version: version, normalized_source: [{ offset: 0, length: content.length, spans }] }
+  db.prepare('INSERT INTO script_source_analyses VALUES (?,?,?,?,?,?)').run(id, 'legacy-ready', version, 'ready', JSON.stringify(snapshot), now())
+  migrateEffectiveManuscripts(scriptSourceBeforeNormalization)
+  db.prepare('DELETE FROM script_source_analyses WHERE project_id=?').run(id)
+
+  const stored = readEffectiveManuscript(source)!
+  assert.equal(stored.blocks.map(block => block.text).join(''), content)
+  assert.equal(originalScriptSource(id)!.content, content)
+  assert.equal(scriptSourceIndex(id)!.position_index.episodes[0]!.episode_number, 2)
+  assert.equal(readScriptSource(id, 0, content.length).blocks?.at(-1)?.speaker, '阿九')
+  assert.match(sourceEpisodeProductionContext(id, 2), /"kind":"os"/)
+  assert.ok(sourceEpisodeProductionContext(id, 2).includes(JSON.stringify(content)))
+  assert.equal(readEffectiveManuscript({ ...source, updated_at: '2026-01-01T00:00:00.000Z' }), undefined)
+})
+
+test('analysis publishes the full effective manuscript before building its first directory page', async () => {
+  const content = '2\n祠堂外\n阿九：别回头。\n'
+  const id = fixture(content), source = scriptSourceBeforeNormalization(id)!
+  db.prepare('UPDATE script_source_documents SET requires_normalization=1 WHERE project_id=?').run(id)
+  assert.throws(() => readScriptSource(id, 0, content.length), /尚未生成完整统一稿/)
+  assert.deepEqual(sourceProductionState(id).episodes, [])
+  let resolveDirectory!: () => void
+  const directoryStarted = new Promise<void>(resolve => { resolveDirectory = resolve })
+  let actual: ReturnType<typeof readEffectiveManuscript>
+  let directoryPrompt = ''
+  const analyzer = createScriptSourceAnalyzer(async (_project, _model, prompt, contract) => {
+    if (contract?.name === 'script_source_normalize') {
+      const input = JSON.parse(prompt.split('【统一剧本资料】\n').at(-1)!)
+      return JSON.stringify({ spans: input.units.filter((unit: { id: number }) => unit.id >= input.first_unit && unit.id <= input.last_unit)
+        .map((unit: { id: number }) => ({ first_unit: unit.id, last_unit: unit.id, kind: unit.id < 2 ? 'heading' : 'dialogue',
+          speaker: unit.id < 2 ? null : '阿九', scene_start: unit.id === 1, episode_number: 2 })) })
+    }
+    actual = readEffectiveManuscript(source)
+    directoryPrompt = prompt
+    resolveDirectory()
+    throw new Error('fixture stops after observing the directory request')
+  })
+  try {
+    analyzer.start(id, 'mock', { explicitDispatch: true, extractionOnly: true })
+    await Promise.race([directoryStarted, new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('未开始生成目录')), 3000)
+      timer.unref()
+    })])
+    assert.equal(actual?.blocks.map(block => block.text).join(''), content)
+    assert.match(directoryPrompt, /normalized_spans/)
+    assert.match(directoryPrompt, /第 2 集/)
+    assert.equal(sourceProductionState(id).episodes[0]!.episode_number, 2)
+  } finally {
+    await analyzer.close()
+  }
+})
 test('directory preserves exact UTF-16 ranges, dialogue and unresolved ending without semantic judgement', () => {
   const content = '序言😀\n' + sourceText
   const episodes = sourceProductionDirectory(content)
@@ -121,13 +203,23 @@ async function textModel() {
 const episodeOutput = { artifacts: [{ artifact_type: 'episode_script', title: '第1集 正文', content: '1-1 夜 外 巷口\n林舟：别回头。\n来历仍然未知，故事未完。' }],
   scenes: [{ heading: '1-1 夜 外 巷口', location: '巷口', time_of_day: '夜', characters: '林舟', action: '来历仍然未知，故事未完。', dialogue: '林舟：别回头。', narration: '', duration: 30 }] }
 test('explicit single-episode adaptation uses one bounded writer, skips global audit, and waits for formal save', async t => {
-  const id = fixture('第1集 梗概\n林舟经过巷口，告诫同伴别回头。钟声来历尚未解释。'), model = await textModel()
+  const id = fixture(), model = await textModel()
+  const source = scriptSourceBeforeNormalization(id)!
+  const passages = scriptSourcePassages(sourceText)
+  const secondEpisode = sourceText.indexOf('# 第2集')
+  saveEffectiveManuscript(source, buildEffectiveManuscript(sourceText, passages, passages.flatMap(passage => passage.units).map(unit => ({
+    first_unit: unit.id, last_unit: unit.id, kind: 'outline', speaker: null, scene_start: false, episode_number: unit.offset < secondEpisode ? 1 : 2,
+  }))))
   let calls = 0
   t.mock.method(globalThis, 'fetch', async (_url, init?: RequestInit) => {
     calls++
-    const wire = JSON.stringify(JSON.parse(String(init?.body)))
+    const wire: string = JSON.parse(String(init?.body)).messages[0].content
     assert.ok(!wire.includes('只为创作者上传的原剧本建立检索地图'))
     assert.ok(!wire.includes('独立核对核心设定'))
+    assert.ok(wire.includes(JSON.stringify(sourceText.slice(0, secondEpisode))))
+    assert.ok(!wire.includes(JSON.stringify(sourceText)))
+    assert.match(wire, /仅第1集/)
+    assert.match(wire, /"blocks":\[\{[^\n]*"episode_number":1/)
     return Response.json({ choices: [{ message: { content: JSON.stringify(episodeOutput) } }] })
   })
   const response = await app.inject({ method: 'POST', url: `/api/projects/${id}/script/director/chat`, payload: { model_id: model.id, mode: 'script', use_tools: true,
@@ -192,11 +284,15 @@ test('saved legacy scenes are usable immediately without reimporting or passing 
 
 test('an affected original scene does not prevent preparing a different missing scene in the same episode', () => {
   const id = fixture(), target = input(id)
-  prepareSourceProduction(id, { ...target, scene_offsets: [target.scene_offsets[0]] })
+  const first = prepareSourceProduction(id, { ...target, scene_offsets: [target.scene_offsets[0]] })
   db.prepare('UPDATE script_source_documents SET content=?,updated_at=? WHERE project_id=?').run(sourceText.replace('风停了。', '风又起了。'), now(), id)
   const state = sourceProductionState(id), ep = state.episodes[0]
   assert.ok(ep.blocked_scene_offsets?.includes(ep.scenes[0].offset))
-  assert.equal(prepareSourceProduction(id, { ...input(id), scene_offsets: [ep.scenes[1].offset] }).imported_scene_ids.length, 1)
+  const second = prepareSourceProduction(id, { ...input(id), scene_offsets: [ep.scenes[1].offset] })
+  assert.equal(second.imported_scene_ids.length, 1)
+  const scene = (sceneId: string) => db.prepare('SELECT * FROM script_scenes WHERE id=?').get(sceneId) as Parameters<typeof assertImportedSceneSources>[1][number]
+  assert.throws(() => assertImportedSceneSources(id, [scene(first.imported_scene_ids[0]!)]), /有效稿正文已变化/)
+  assert.doesNotThrow(() => assertImportedSceneSources(id, [scene(second.imported_scene_ids[0]!)]))
 })
 
 test('the actual uploaded synopsis heading convention lists all 60 episodes without manufacturing screenplay scenes', () => {

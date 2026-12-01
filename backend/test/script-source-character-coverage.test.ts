@@ -86,6 +86,18 @@ test('an ASCII or fullwidth slash label is covered by one unchanged character re
   }
 })
 
+test('legacy labels with a separate cited role can be covered without rewriting the original directory', () => {
+  for (const note of ['（幕后大Boss）', '「幕后大Boss」', '《幕后大Boss》']) {
+    const target = '黑水龙王/九门尸魁' + note
+    const { evidence } = fixture([{ text: target, names: [target] }, { text: '黑水龙王和九门尸魁均在场。', names: [] }])
+    const entry = { name: '九门尸魁', aliases: ['黑水龙王'], section_ids: [0], roles: [{ text: '幕后大Boss', section_ids: [0] }] }
+    assert.equal(evidence.coversDirectoryName(entry, target), true, target)
+    assert.equal(evidence.coversDirectoryName({ ...entry, aliases: [] }, target), false)
+    assert.equal(evidence.coversDirectoryName({ ...entry, roles: [] }, target), false)
+    assert.equal(evidence.coversDirectoryName({ ...entry, section_ids: [1] }, target), false)
+  }
+})
+
 test('slash coverage never combines separate character records or accepts a missing or partial spelling', () => {
   const target = '黑水龙王/九门尸魁', { state, source, evidence } = fixture([{ text: `${target}在人物设定中登场。`, names: [target] }])
   for (const entry of [

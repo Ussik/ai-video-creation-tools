@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { z } from 'zod'
 import { createAutomaticOutputRecovery, reserveAutomaticOutputRecovery, withAutomaticOutputRecovery, independentOutputFailure } from '../src/modules/generation/automatic-output-recovery.js'
+import { storyPartLocalRepair } from '../src/modules/script/script-source-story-local-repair.js'
 import { sourceStructuredPolicy } from '../src/modules/generation/source-structured-policy.js'
 import { createSourceCharacterEvidence } from '../src/modules/script/script-source-character-evidence.js'
 import { splitSourceStoryScope, retainSourceScopeTransfers } from '../src/modules/script/script-source-story-scope-transfer.js'
@@ -73,6 +74,18 @@ test('independent validation failures do not stop siblings; unknown delivery doe
     seen.push(n); throw Object.assign(new Error('pending'), { statusCode: 422, delivery: 'unknown' })
   }, independentOutputFailure)
   assert.deepEqual(seen, [0])
+})
+
+test('an exhausted local correction stops only its task when the provider response is settled', async () => {
+  const seen: number[] = []
+  const result = await settleBounded([0, 1], 1, undefined, async n => {
+    seen.push(n)
+    if (n === 0) throw Object.assign(new Error('local correction exhausted'), { statusCode: 422, code: 'structured_correction_exhausted', delivery: 'completed' })
+    return n
+  }, independentOutputFailure)
+  assert.deepEqual(seen, [0, 1])
+  assert.equal(result[0]!.status, 'rejected')
+  assert.equal(result[1]!.status, 'fulfilled')
 })
 
 test('heading-only tail transfers intact, preserves strict evidence and replayable plan', () => {
@@ -176,4 +189,53 @@ test('exact sibling transfers survive either completion order, preserve facts an
   }
   assert.throws(() => splitSourceStoryScope(tasks[0] as any, { threads: [foreign] }, [...tasks, { ...tasks[1], key: 'threads:2' }] as any, 3), /唯一兄弟批次/)
   assert.throws(() => splitSourceStoryScope(tasks[0] as any, { threads: [{ ...foreign, section_ids: [99] }] }, tasks as any, 3), /唯一兄弟批次/)
+})
+
+test('cross-batch threads keep one explicit primary owner while retaining all evidence sections', () => {
+  const tasks = [
+    { key: 'threads:0', kind: 'threads', section_ids: Array.from({ length: 21 }, (_, id) => id) },
+    { key: 'threads:1', kind: 'threads', section_ids: Array.from({ length: 22 }, (_, id) => id + 21) },
+  ] as const
+  const firstBatch = splitSourceStoryScope(tasks[0] as any, {
+    threads: [{ setup: '第5章发现旧钥匙', payoff: '第30章打开地下室', section_ids: [5, 25, 30], primary_section_id: 5 }],
+  }, tasks as any, 43)
+  assert.equal(firstBatch.transfers.length, 0)
+  assert.deepEqual(firstBatch.owned.threads, [{ setup: '第5章发现旧钥匙', payoff: '第30章打开地下室', section_ids: [5, 25, 30], primary_section_id: 5 }])
+
+  const secondBatch = splitSourceStoryScope(tasks[1] as any, {
+    threads: [{ setup: '第25章听见钟声', payoff: '第35章钟声回收', section_ids: [25, 35], primary_section_id: 25 }],
+  }, tasks as any, 43)
+  assert.equal(secondBatch.transfers.length, 0)
+  assert.deepEqual(secondBatch.owned.threads[0], { setup: '第25章听见钟声', payoff: '第35章钟声回收', section_ids: [25, 35], primary_section_id: 25 })
+
+  assert.throws(() => splitSourceStoryScope(tasks[1] as any, {
+    threads: [{ setup: '章节归属矛盾', payoff: null, section_ids: [25, 35], primary_section_id: 5 }],
+  }, tasks as any, 43), /尚不能归入/)
+})
+
+test('a pre-dispatch denial can resume one exact reservation without adding to the budget', () => {
+  const budget = createAutomaticOutputRecovery()
+  budget.max_requests = 1
+  withAutomaticOutputRecovery(budget, () => {}, () => {
+    reserveAutomaticOutputRecovery('task', 'patch', {}, true)!()
+    assert.throws(() => reserveAutomaticOutputRecovery('task', 'changed patch', {}, true, { reuseUndispatchedReservation: true }), /预算/)
+    reserveAutomaticOutputRecovery('task', 'patch', {}, true, { reuseUndispatchedReservation: true })!('response')
+    assert.throws(() => reserveAutomaticOutputRecovery('task', 'patch', {}, true, { reuseUndispatchedReservation: true }), /相同/)
+  })
+  assert.equal(budget.requests.length, 1)
+  assert.equal(budget.requests[0]!.status, 'completed')
+})
+
+test('multiple unsupported character roles target the role lists and preserve unrelated character fields', () => {
+  const role = { text: '推断职位', section_ids: [0] }
+  const candidate = { characters: ['甲辰', '乙巳'].map(name => ({ name, aliases: [name + '的称呼'], roles: [role] })) }
+  const schema = z.object({ characters: z.array(z.object({ name: z.string(), aliases: z.array(z.string()),
+    roles: z.array(z.object({ text: z.string(), section_ids: z.array(z.number()) })).optional() })) })
+  const issues = candidate.characters.map(character => ({ task_key: 'characters:0', character_name: character.name, name: role.text,
+    section_ids: [0], evidence_section_ids: [] }))
+  const failure = { issues: [], error: { sourceEvidenceIssue: issues[0], sourceRoleEvidenceIssues: issues } }
+  const plan = storyPartLocalRepair(schema, 1, {})(candidate, failure)!
+  assert.deepEqual(plan.apply({ repairs: { characters_0_roles: [], characters_1_roles: [] } }),
+    { characters: candidate.characters.map(character => ({ ...character, roles: [] })) })
+  assert.throws(() => storyPartLocalRepair(schema, 1, {}, { legacyRoleRepair: true, rejectLegacyRoleRepair: true })(candidate, failure), /旧纠正请求只允许修改别名/)
 })

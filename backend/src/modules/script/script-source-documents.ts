@@ -1,3 +1,4 @@
+import { sourceEventProgress } from './script-source-facts.js'
 import { scriptSourcePassages } from './script-source-map.js'
 import { sourcePositionIndex } from '@video-studio/shared/script/script-source-position-index'
 import { knowledgeContext } from './script-source-knowledge.js'
@@ -7,16 +8,19 @@ import mammoth from 'mammoth'
 import { createHash } from 'node:crypto'
 import { basename, extname } from 'node:path'
 import { z } from 'zod'
-import { db, now, required, run, type Project } from '../../infrastructure/database/db.js'
+import { db, newId, now, required, run, type Project } from '../../infrastructure/database/db.js'
 import { idParams, parse } from '../../infrastructure/http/request.js'
 import { scriptSourceExtensions, scriptSourceFileLimit, scriptSourceCharacterLimit, type ScriptSourceDocument } from '@video-studio/shared/script/script-source-document'
 import { createScriptSourceAnalyzer, scriptSourceAnalysis, hasCompleteSourceAnalysis, type SourceAnalyzer, type SourceAnalysisConfiguration } from './script-source-analysis.js'
-import { effectiveScriptSource, originalScriptSource, scriptDocumentVersion } from './script-source-versions.js'
+import { effectiveScriptSource, originalScriptSource, requireEffectiveManuscript, scriptDocumentVersion } from './script-source-versions.js'
+import { manuscriptBlockContext, manuscriptPositionIndex, readEffectiveManuscript } from './script-effective-manuscript.js'
+import { resetSourceAnalysisGeneration } from './script-source-identity.js'
 import { completeSourceEvidence } from './script-source-material.js'
 import { sourceModelRecoveryBlocked } from './source-model-recovery.js'
 import { legacyTerminatedSourceRequest } from './source-model-legacy-recovery.js'
 import { prepareSourceWork, sourceAnalysisResume } from './script-source-checkpoints.js'
-import { sourceStoryProgress } from './script-source-story-progress.js'
+import { createSourceCharacterEvidence } from './script-source-character-evidence.js'
+import { retryableSourceStoryKeys, sourceStoryProgress } from './script-source-story-progress.js'
 import { hasUsableSourceQuality, sourceQualitySummary } from './script-source-quality.js'
 import { bindTaskReasoningById, textGenerationOptionsInput } from '../../infrastructure/providers/task-reasoning.js'
 import { taskReasoningChoices } from '@video-studio/shared/models/task-reasoning'
@@ -25,20 +29,39 @@ const maxFileBytes = scriptSourceFileLimit
 const maxCharacters = scriptSourceCharacterLimit
 const publicAnalysis = (analysis: ReturnType<typeof scriptSourceAnalysis>, content: string, projectId: string) => {
   if (!analysis) return null
-  const { story_scope_transfers: _scopeTransfers, automatic_recovery: _automaticRecovery, map_page_transfers: _mapPageTransfers, story_syntax_repairs: _storySyntaxRepairs, syntax_repairs: _syntaxRepairs, synthesis: _checkpoint, work: _work, story_work: _storyWork, story_candidate: _storyCandidate, story_response_run_ids: _storyResponseRun, quality_rebuild_for: _correction, quality_repair: _qualityRepair, quality_repair_output: _qualityRepairOutput, quality_repair_outputs: _qualityRepairOutputs, quality_work: _qualityWork, quality_review_audit: _qualityAudit, quality_loop_guard: _qualityGuard, quality_repair_batch: _qualityBatch, quality_repair_batches: _qualityBatches,
-    configuration_hash: _configuration, ordinary_story_dispatch: _ordinaryDispatch, quality_round_confirmation: _roundConfirmation,
+  const { story_scope_transfers: _scopeTransfers, automatic_recovery: _automaticRecovery, automatic_recovery_history: _automaticRecoveryHistory, map_page_transfers: _mapPageTransfers, story_syntax_repairs: _storySyntaxRepairs, syntax_repairs: _syntaxRepairs, synthesis: _checkpoint, work: _work, story_work: _storyWork, story_candidate: _storyCandidate, story_response_run_ids: _storyResponseRun, quality_rebuild_for: _correction, quality_repair: _qualityRepair, quality_repair_output: _qualityRepairOutput, quality_repair_outputs: _qualityRepairOutputs, quality_work: _qualityWork, quality_review_audit: _qualityAudit, quality_loop_guard: _qualityGuard, quality_repair_batch: _qualityBatch, quality_repair_batches: _qualityBatches,
+    configuration_hash: _configuration, analysis_generation: _generation, story_retry_by_task: _storyRetryByTask, checkpoint_retry: _checkpointRetry,
+    checkpoint_retry_history: _checkpointRetryHistory, directory_retry_history: _directoryRetryHistory, ordinary_story_dispatch: _ordinaryDispatch, quality_round_confirmation: _roundConfirmation,
     quality_dispatch_history: _dispatchHistory, controlled_recovery: _controlledRecovery, controlled_recovery_archive: _controlledRecoveryArchive,
-    review_feedback: _reviewFeedback, revision_reuse: _revisionReuse, ...snapshot } = analysis as SourceQualityProposalState
+    review_feedback: _reviewFeedback, revision_reuse: _revisionReuse, normalized_source: _normalizedSource, ...snapshot } = analysis as SourceQualityProposalState
   // Describe what an explicit retry can reuse, without mutating a task in GET.
   const checked = structuredClone(analysis)
   prepareSourceWork(content, checked)
-  const complete = hasCompleteSourceAnalysis({ ...effectiveScriptSource(projectId)!, content }, analysis)
+  const source = effectiveScriptSource(projectId)!
+  const complete = hasCompleteSourceAnalysis({ ...source, content }, analysis)
   const extraction = { ...checked, analysis_mode: 'extract' as const, ...(complete ? { status: 'ready' as const, phase: 'ready' as const } : {}) }
   const blocked = ['failed', 'paused'].includes(checked.status) && sourceModelRecoveryBlocked(projectId,
     [analysis.id, ...(analysis.story_response_run_ids || [])]) && !legacyTerminatedSourceRequest(projectId, analysis)
-  return { ...snapshot, ...(analysis.automatic_recovery ? { recovery_progress: { attempts: analysis.automatic_recovery.requests.length, completed_responses: analysis.automatic_recovery.requests.filter(r => r.status === 'completed').length, max_requests: analysis.automatic_recovery.max_requests } } : {}), analysis_mode: 'extract' as const,
+  const storyCharacters = snapshot.story?.characters || []
+  const evidence = createSourceCharacterEvidence(analysis, { content })
+  const story_role_evidence = storyCharacters.flatMap(character => (character.roles || []).flatMap(role => {
+    const located = evidence.locateRole(character, role)
+    return located ? [{ character_name: character.name, role: role.text, ...located }] : []
+  }))
+  const originalUnits = snapshot.story_facts?.length ? new Map(scriptSourcePassages(content).flatMap(passage => passage.units).map(unit => [unit.id, unit.text])) : undefined
+  const story_facts = snapshot.story_facts?.filter(fact => snapshot.story_fact_policy !== 'evidence-first' || fact.kind === 'role' || fact.verification_attempt !== undefined).map(fact => ({ ...fact, quote: fact.unit_ids.map(id => originalUnits?.get(id)).filter(Boolean).join('\n') || undefined }))
+  const event_progress = sourceEventProgress(checked)
+  const storyProgress = sourceStoryProgress(checked)
+  const retryableKeys = blocked || !storyProgress ? [] : retryableSourceStoryKeys(checked)
+  const resume = sourceAnalysisResume(extraction, blocked)
+  const completion = !complete && checked.status === 'failed'
+    ? resume.action === 'reconcile_request' ? 'request_unconfirmed' as const
+      : checked.sections.length || storyProgress?.completed ? 'partial' as const : undefined
+    : undefined
+  return { ...snapshot, story_facts, event_progress, ...(story_role_evidence.length ? { story_role_evidence } : {}), ...(analysis.automatic_recovery ? { recovery_progress: { attempts: analysis.automatic_recovery.requests.length, completed_responses: analysis.automatic_recovery.requests.filter(r => r.status === 'completed').length, max_requests: analysis.automatic_recovery.max_requests } } : {}), analysis_mode: 'extract' as const,
     ...(complete ? { status: 'ready' as const, phase: 'ready' as const, error: null, failure: undefined, progress: undefined } : {}),
-    story_progress: sourceStoryProgress(checked), resume: sourceAnalysisResume(extraction, blocked) }
+    story_progress: storyProgress && { ...storyProgress, can_retry: retryableKeys.length > 0, retryable_keys: retryableKeys },
+    completion, resume, effective_manuscript_ready: source.manuscript_status === 'ready' }
 
 }
 
@@ -49,7 +72,8 @@ export function scriptSourceDocument(projectId: string, includeAnalysis = true):
   return source ? includeAnalysis ? { ...source, analysis: publicAnalysis(scriptSourceAnalysis(projectId), source.content, projectId) } : source : null
 }
 
-export function scriptSourceContext(projectId: string, includeOriginal = false, compactDirectory = false, includeAnalysis = true, scope?: { stage: string; artifact_types?: string[] }): string {
+export function scriptSourceContext(projectId: string, includeOriginal = false, compactDirectory = false, includeAnalysis = true,
+  scope?: { stage: string; artifact_types?: string[] }, includeStructure = true): string {
   const source = scriptSourceDocument(projectId, includeAnalysis)
   if (!source) return ''
   if (includeOriginal) completeSourceEvidence(source)
@@ -65,7 +89,9 @@ export function scriptSourceContext(projectId: string, includeOriginal = false, 
     if (types.some(type => ['hooks', 'foreshadowing', 'reversals'].includes(type))) return ['timeline', 'threads', 'ending'].includes(key)
     return key === 'characters'
   }))
-  const position = sourcePositionIndex(source.content)
+  const effectiveManuscript = includeOriginal ? requireEffectiveManuscript(source) : readEffectiveManuscript(source)
+  const manuscript = includeStructure ? effectiveManuscript : undefined
+  const position = manuscript ? manuscriptPositionIndex(manuscript) : sourcePositionIndex(source.content)
   const index = scope ? { version: position.version, status: position.status, entries: position.entries.map(entry => ({
     id: entry.id, heading: entry.heading, offset: entry.offset, length: entry.length, episode_number: entry.episode_number,
   })) } : position
@@ -76,12 +102,17 @@ export function scriptSourceContext(projectId: string, includeOriginal = false, 
       ...(compactDirectory ? {} : { sections: analysis.sections.map((section, id) => ({ id, unit_id: section.unit_id ?? id, offset: section.offset, length: section.length,
         title: section.title, episode_number: section.episode_number, summary: section.summary.slice(0, 180) })) }) } : {}) }) +
     (analysis?.status === 'ready' || !includeAnalysis ? '' : '\n分析尚未完成，不能根据目录预览猜测。') +
-    (includeOriginal ? `\n当前有效稿完整原文：\n${JSON.stringify(source.content)}` : '\n正文通过原文位置按需读取；全剧信息用于定位，不能代替原文证据。') + '\n'
+    (includeOriginal ? `\n当前有效稿完整原文：\n${JSON.stringify(source.content)}` +
+      (manuscript ? '\n有效稿结构（位置对应上方正文）：\n' + JSON.stringify(manuscriptBlockContext(manuscript)) : '')
+      : '\n正文通过原文位置按需读取；全剧信息用于定位，不能代替原文证据。') + '\n'
 }
 
 export function scriptSourceIndex(projectId: string, compact = false, includeAnalysis = true) {
   const source = scriptSourceDocument(projectId, includeAnalysis)
   if (!source) return null
+  const manuscript = readEffectiveManuscript(source)
+  const input = effectiveScriptSource(projectId)
+  if (!manuscript && input?.requires_normalization) return null
   const sections: Array<{ offset: number; length: number; heading: string; preview: string }> = []
   const size = 5000
   for (let offset = 0; offset < source.content.length; offset += size) {
@@ -91,7 +122,8 @@ export function scriptSourceIndex(projectId: string, compact = false, includeAna
     sections.push({ offset, length: content.length, heading: heading.slice(0, 100), preview: content.slice(0, 180) })
   }
   return { filename: source.filename, updated_at: source.updated_at, revision: source.revision || 0, source_kind: 'effective' as const,
-    source_version: scriptDocumentVersion(source), total_length: source.content.length, position_index: sourcePositionIndex(source.content), sections,
+    source_version: scriptDocumentVersion(source), total_length: source.content.length,
+    position_index: manuscript ? manuscriptPositionIndex(manuscript) : sourcePositionIndex(source.content), sections,
     ...(includeAnalysis ? { analysis_status: source.analysis?.status || 'not_started' } : {}),
     ...(source.analysis?.status === 'ready' ? { analysis_source_version: source.analysis.source_version, knowledge: knowledgeContext(source.analysis.sections, scriptSourcePassages(source.content).flatMap(p => p.units)), quality_summary: source.analysis.quality_summary, quality_findings: source.analysis.quality?.findings, story: source.analysis.story, story_map: source.analysis.sections.map((section, id) => ({
       id, unit_id: section.unit_id ?? id, continues_previous: !!section.continues_previous,
@@ -120,6 +152,7 @@ function retrievalSource(projectId: string, options: ScriptSourceReadOptions) {
     reject('当前项目没有上传剧本')
   }
   const sourceVersion = scriptDocumentVersion(source)
+  requireEffectiveManuscript(source)
   if (options.source_version !== undefined && options.source_version !== sourceVersion) {
     throw Object.assign(new Error('当前有效稿版本已变化，请重新读取资料索引，不能沿用旧原文位置'), { statusCode: 409 })
   }
@@ -132,7 +165,9 @@ export function readScriptSource(projectId: string, offset: number, length: numb
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > maxCharacters) reject('原文读取位置或长度无效')
   if (offset > source.content.length) reject('读取位置超过剧本长度')
   const end = Math.min(source.content.length, offset + length)
+  const manuscript = readEffectiveManuscript(source)
   return { ...metadata, content: source.content.slice(offset, end), offset, next_offset: end,
+    ...(manuscript ? { blocks: manuscriptBlockContext(manuscript, offset, end - offset) } : {}),
     complete: end === source.content.length, complete_source: offset === 0 && end === source.content.length }
 }
 
@@ -214,7 +249,7 @@ export async function extractScriptText(filename: string, buffer: Buffer): Promi
 }
 
 export function registerScriptSourceRoutes(app: FastifyInstance, context: { generateText: SourceAnalyzer; analysisConfiguration?: SourceAnalysisConfiguration }) {
-  const analyzer = createScriptSourceAnalyzer(context.generateText, undefined, { configuration: context.analysisConfiguration })
+  const analyzer = createScriptSourceAnalyzer(context.generateText, undefined, { configuration: context.analysisConfiguration, automaticRetries: true })
   app.addHook('onReady', async () => { analyzer.recover() })
   app.addHook('preClose', async () => { await analyzer.close() })
   app.get('/api/projects/:id/script/source/analysis', async request => {
@@ -227,13 +262,16 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
     required<Project>('projects', id)
     const data = parse(z.object({ model_id: z.string().trim().min(1).max(120), source_updated_at: z.string().min(1), text_generation_options: textGenerationOptionsInput,
       review_feedback: z.string().trim().min(1).max(6000).optional(),
+      reset_extraction_recovery: z.boolean().optional(),
+      retry_analysis_id: z.string().min(1).max(120).optional(),
       confirm_new_quality_round: z.literal(true).optional(),
       quality_scope: z.object({ analysis_id: z.string().min(1).max(120), review_hash: z.string().regex(/^[a-f0-9]{64}$/),
         findings_hash: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional() }).strict(), request.body)
     if (scriptSourceDocument(id)?.updated_at !== data.source_updated_at) throw Object.assign(new Error('原剧本来源已变化，请刷新后重新分析'), { statusCode: 409 })
     if (data.review_feedback || data.quality_scope || data.confirm_new_quality_round) throw Object.assign(new Error('原稿分析只整理和复用资料，不再启动质量审核、修补、复核循环。'), { statusCode: 409 })
     return publicAnalysis(analyzer.start(id, data.model_id, { sourceUpdatedAt: data.source_updated_at, explicitDispatch: true, extractionOnly: true,
-      textGenerationOptions: data.text_generation_options }), effectiveScriptSource(id)!.content, id)
+      textGenerationOptions: data.text_generation_options, resetExtractionRecovery: data.reset_extraction_recovery,
+      retryAnalysisId: data.retry_analysis_id }), effectiveScriptSource(id)!.content, id)
   })
   app.post('/api/projects/:id/script/source/analysis/revalidate', async request => {
     const { id } = parse(idParams, request.params)
@@ -241,6 +279,43 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
     const data = parse(z.object({ analysis_id: z.string().min(1).max(120), source_updated_at: z.string().min(1) }).strict(), request.body)
     const analysis = await analyzer.revalidate(id, { analysisId: data.analysis_id, sourceUpdatedAt: data.source_updated_at })
     return publicAnalysis(analysis, effectiveScriptSource(id)!.content, id)
+  })
+  app.post('/api/projects/:id/script/source/analysis/retry', async request => {
+    const { id } = parse(idParams, request.params)
+    required<Project>('projects', id)
+    const data = parse(z.object({ analysis_id: z.string().min(1).max(120), source_updated_at: z.string().min(1) }).strict(), request.body)
+    const document = effectiveScriptSource(id), state = scriptSourceAnalysis(id)
+    if (!document || document.updated_at !== data.source_updated_at || state?.id !== data.analysis_id ||
+      !['failed', 'paused'].includes(state.status)) throw Object.assign(new Error('分析状态已变化，请刷新后重试。'), { statusCode: 409 })
+    const snapshot = (analysis: typeof state) => publicAnalysis(analysis, document.content, id)
+    const prepared = analyzer.resumePreparedRequest(id, state.id, document.updated_at)
+    if (prepared) return snapshot(prepared)
+    const details = analyzer.requestRecovery(id)
+    if (details.reconciliation.checkpoint_unknown || details.blockers.length) {
+      const workflow = details.recovery_workflow
+      const pending = workflow?.recovery.outcome === 'running' || workflow?.recovery.outcome === 'risk_required'
+      const recovered = await analyzer.reconcileRequest(id, {
+        analysis_id: state.id, cas_token: details.cas_token, client_action_id: pending ? workflow.client_action_id : newId(),
+        decision: 'reconcile_local',
+      }, true)
+      if (recovered.recovery.outcome === 'risk_required') return {
+        ...snapshot(recovered.analysis),
+        retry_requires_confirmation: Boolean(recovered.recovery.legacy_resume),
+      }
+      if (recovered.analysis.status === 'ready' || recovered.recovery.outcome === 'running') return snapshot(recovered.analysis)
+      const latest = analyzer.requestRecovery(id)
+      if (latest.reconciliation.checkpoint_unknown || latest.blockers.length) return snapshot(recovered.analysis)
+    }
+    if (!details.reconciliation.checkpoint_unknown && !details.blockers.length &&
+      !state.controlled_recovery && state.story_work?.tasks.some(task =>
+        task.failure?.code === 'source_character_coverage_missing' && task.output_candidate)) {
+      const replayed = await analyzer.revalidate(id, { analysisId: state.id, sourceUpdatedAt: document.updated_at })
+      if (replayed.status === 'ready') return snapshot(replayed)
+    }
+    const latest = scriptSourceAnalysis(id)
+    if (latest?.id !== state.id) throw Object.assign(new Error('分析状态已变化，请刷新后重试。'), { statusCode: 409 })
+    return snapshot(analyzer.start(id, latest.model_id, { sourceUpdatedAt: document.updated_at, explicitDispatch: true,
+      extractionOnly: true, checkpointRetryId: latest.id }))
   })
   app.get('/api/projects/:id/script/source/analysis/request-recovery', async request => {
     const { id } = parse(idParams, request.params)
@@ -296,10 +371,6 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
   app.post('/api/projects/:id/script/source', async request => {
     const { id } = parse(idParams, request.params)
     required<Project>('projects', id)
-    const activeAnalysis = scriptSourceAnalysis(id)
-    if (activeAnalysis && ['queued', 'running'].includes(activeAnalysis.status)) {
-      throw Object.assign(new Error('当前正在分析剧本，分析完成或暂停后才能替换原稿'), { statusCode: 409, code: 'script_source_analysis_active' })
-    }
     const query = parse(z.object({ model_id: z.string().trim().min(1).max(120).optional(), reasoning: z.enum(taskReasoningChoices).optional() }).strict(), request.query)
     const textGenerationOptions = query.reasoning ? { reasoning: query.reasoning } : undefined
     if (query.reasoning && !query.model_id) reject('选择推理等级时必须指定文本模型')
@@ -322,6 +393,10 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
       if (query.model_id && !scriptSourceAnalysis(id)) analyzer.start(id, query.model_id, { explicitDispatch: true, extractionOnly: true, textGenerationOptions })
       return scriptSourceDocument(id)
     }
+    const activeAnalysis = scriptSourceAnalysis(id)
+    if (activeAnalysis && ['queued', 'running'].includes(activeAnalysis.status)) {
+      throw Object.assign(new Error('当前正在分析剧本，分析完成或暂停后才能替换原稿'), { statusCode: 409, code: 'script_source_analysis_active' })
+    }
     const timestamp = new Date(Math.max(Date.now(), previous ? Date.parse(previous.updated_at) + 1 : 0, effective ? Date.parse(effective.updated_at) + 1 : 0)).toISOString()
     if (!unchanged) analyzer.cancel(id)
     db.transaction(() => {
@@ -331,8 +406,8 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
         run('INSERT OR IGNORE INTO script_step_checkpoints (project_id,namespace,cache_key,payload,updated_at) VALUES (?,?,?,?,?)',
           id, `source-history:${key}`, key, JSON.stringify({ source: previous, analysis: previousAnalysis }), timestamp)
       }
-      run(`INSERT INTO script_source_documents (project_id, filename, content, updated_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT(project_id) DO UPDATE SET filename=excluded.filename, content=excluded.content, updated_at=excluded.updated_at`,
+      run(`INSERT INTO script_source_documents (project_id, filename, content, updated_at, requires_normalization) VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(project_id) DO UPDATE SET filename=excluded.filename, content=excluded.content, updated_at=excluded.updated_at, requires_normalization=1`,
         id, filename, content, timestamp)
       // Replacement keeps its document-version boundary for pending drafts,
       // while identical source text retains its independent analysis identity.
@@ -348,10 +423,13 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
   app.delete('/api/projects/:id/script/source', async request => {
     const { id } = parse(idParams, request.params)
     required<Project>('projects', id)
+    db.transaction(() => {
+      const removed = db.prepare('DELETE FROM script_source_documents WHERE project_id=?').run(id)
+      if (removed.changes) resetSourceAnalysisGeneration(id)
+      run("DELETE FROM script_step_checkpoints WHERE project_id=? AND namespace IN ('source-proposal','source-proposal-base','source-proposal-usage','source-revision-base')", id)
+      run('UPDATE projects SET updated_at=? WHERE id=?', now(), id)
+    }).immediate()
     analyzer.cancel(id)
-    run('DELETE FROM script_source_documents WHERE project_id=?', id)
-    run("DELETE FROM script_step_checkpoints WHERE project_id=? AND namespace IN ('source-proposal','source-proposal-base','source-proposal-usage','source-revision-base')", id)
-    run('UPDATE projects SET updated_at=? WHERE id=?', now(), id)
     return { removed: true }
   })
   return analyzer

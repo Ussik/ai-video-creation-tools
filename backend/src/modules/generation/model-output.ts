@@ -2,7 +2,7 @@ import { catalogOutputCandidate } from './catalog-output-candidate.js'
 import { sourceStructuredPolicy } from './source-structured-policy.js'
 import { automaticOutputRecoveryActive, automaticOutputRecoveryCompleted, reserveAutomaticOutputRecovery, type AutomaticOutputRecoveryContext } from './automatic-output-recovery.js'
 import { recoverStageContentSyntax } from './stage-content-syntax.js'
-import { recoverUniqueQuotedLines } from './model-output-syntax-repair.js'
+import { recoverDirectoryQuotedLines, recoverUniqueQuotedLines } from './model-output-syntax-repair.js'
 import { currentStructuredOutputCheckpointFactory, type StructuredOutputCheckpoint, type StructuredOutputPersistence } from './model-output-checkpoints.js'
 export type { StructuredOutputCheckpoint } from './model-output-checkpoints.js'
 import { reportModelResult, type ModelResultStatus } from './model-result-observation.js'
@@ -18,8 +18,8 @@ import { retryReadOnlyGeneration } from './read-only-retry.js'
 import { isSourceAnalysisContract } from './source-analysis-contracts.js'
 import type { StructuredOutputLocalPlanner, StructuredOutputLocalRepair } from './model-output-local-repair.js'
 export type { StructuredOutputLocalPlanner, StructuredOutputLocalRepair } from './model-output-local-repair.js'
-import { modelContextFor, withModelRequestContext, type ModelRequestContext } from './model-task-policy.js'
-import { projectExtraRootFields, applyStructuralRepair, planStructuralRepair, preservesOutsideStructuralTargets, structuralRepairInstructions, structuralRepairChanges, unexpectedStructuralNormalization,
+import { allowsModelAnnotations, currentModelRequestContext, modelContextFor, requiresCompleteModelResult, withModelRequestContext, type ModelRequestContext } from './model-task-policy.js'
+import { isModelAnnotation, projectExtraRootFields, projectModelAnnotations, applyStructuralRepair, planStructuralRepair, preservesOutsideStructuralTargets, structuralRepairInstructions, structuralRepairChanges, unexpectedStructuralNormalization,
   type StructuralRepairPlan, type StructuralRepairLocalContext } from './model-output-repair.js'
 
 export type OutputContract = { name: string; schema: Record<string, unknown>; wrapped?: boolean;
@@ -320,7 +320,20 @@ export function initialStructuredOutputRequest(name: string, schema: z.ZodType, 
 }
 
 export function applyOutputContract(body: unknown, protocol: string | undefined, settings: JsonSchema, contract?: OutputContract): unknown {
-  if (!contract || !settings.structured_output_mode || settings.structured_output_mode === 'prompt') return body
+  if (!contract || !settings.structured_output_mode) return body
+  if (settings.structured_output_mode === 'prompt') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return body
+    const current = body as JsonSchema
+    if (protocol === 'responses' && current.text && typeof current.text === 'object' && 'format' in current.text) {
+      const { format: _format, ...text } = current.text as JsonSchema
+      return { ...current, text }
+    }
+    if (protocol === 'chat_completions' && 'response_format' in current) {
+      const { response_format: _format, ...rest } = current
+      return rest
+    }
+    return body
+  }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('结构化输出需要对象形式的请求模板')
   if (protocol !== 'responses' && protocol !== 'chat_completions') throw new Error('当前文本协议未配置结构化输出适配')
   const mode = settings.structured_output_mode
@@ -447,7 +460,8 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     const recoveryTask = fingerprint([name, inputHash || prompt])
     const finishRecovery = !options.completedOnly && !blockedCorrection && !blockedInitial &&
       (correction || /_(?:evidence|boundary|character)_repair$/.test(name))
-      ? reserveAutomaticOutputRecovery(recoveryTask, text, requestContract, failureStatus === 'invalid_business' || /evidence|boundary/.test(name), options.recoveryContext) : undefined
+      ? reserveAutomaticOutputRecovery(recoveryTask, text, requestContract, failureStatus === 'invalid_business' || /evidence|boundary/.test(name),
+        options.recoveryContext && { ...options.recoveryContext, reuseUndispatchedReservation: !!frozen && options.recoveryContext.reuseUndispatchedReservation }) : undefined
     if (checkpoint && !correction && options.guardInitialDispatch && !options.completedOnly) {
       if (checkpoint.initial_started) throw Object.assign(new Error('上次初始请求已开始且没有完整响应；现场已保留，不能在续接时自动重新提交'), {
         statusCode: 409, code: 'structured_initial_delivery_pending', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
@@ -484,7 +498,9 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       const activeMarker = correction ? checkpoint?.correction_started : checkpoint?.initial_started
       const sameAttempt = !options.completedOnly && (!intent || checkpoint?.input_hash === intent.initial_input_hash &&
         activeMarker?.intent_id === intent.intent_id && activeMarker.input_hash === intent.input_hash)
-      if (checkpoint && sameAttempt && correction && (localDenied || providerNotSent || delivery === 'rejected')) {
+      const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&
+        error.responseTerminated && error.retryable && !error.outputStarted
+      if (checkpoint && sameAttempt && correction && (localDenied || providerNotSent || delivery === 'rejected' || terminatedCorrection)) {
         delete checkpoint.correction_started; persistCheckpoint()
       }
       if (checkpoint && sameAttempt && !correction && (localDenied || providerNotSent || delivery === 'rejected' || error instanceof TextProviderError && (error.responseTerminated || error.delivery === 'completed'))) {
@@ -756,7 +772,7 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     const completedSyntax = attempt === 2 && options.recoverCompletedSyntax && checkpoint?.correction &&
       checkpoint.correction_request?.contract.name === name && checkpoint.correction_request.input_hash === checkpoint.correction.input_hash
     if (freshSyntax || completedSyntax) {
-      const recovered = recoverUniqueQuotedLines(raw) || (options.recoverContentSyntax ? recoverStageContentSyntax(raw) : undefined)
+      const recovered = recoverUniqueQuotedLines(raw) || (name === 'script_source_map' ? recoverDirectoryQuotedLines(raw) : undefined) || (options.recoverContentSyntax ? recoverStageContentSyntax(raw) : undefined)
       if (recovered) {
         raw = recovered.repairedRaw
         if (checkpoint) { checkpoint.syntax_repair = recovered.audit; persistCheckpoint() }
@@ -791,8 +807,22 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       context.addIssue({ code: 'custom', message: '结果不符合契约' })
       return z.NEVER
     })
+    const completeRoot = completeStructuredRoot(raw, { strictSyntax: true })
+    const wrappedRoot = contract.wrapped && completeRoot?.value && typeof completeRoot.value === 'object' && 'result' in completeRoot.value
+      ? completeRoot.value : undefined
+    const projectAnnotations = allowsModelAnnotations(name) && currentModelRequestContext()?.policy.readOnly === true
+    const blockedWrapper = wrappedRoot && Object.keys(wrappedRoot).some(key => key !== 'result' && (!projectAnnotations || !isModelAnnotation(key)))
     let result: T | null
-    if (name === 'visual_profile_catalog' && catalogCandidate) {
+    if (blockedWrapper) {
+      result = null
+      issues = ['结构化结果外层包含未授权的字段，须使用本次响应契约。']
+      issueScore = 1
+      issueCount = 1
+    } else if (requiresCompleteModelResult(name)) {
+      candidateContext = completeRoot ? { start: 0, end: raw.length, depth: 0, recovered: false } : undefined
+      const parsed = completeRoot && diagnosticSchema.safeParse(completeRoot.value)
+      result = parsed && parsed.success ? parsed.data : null
+    } else if (name === 'visual_profile_catalog' && catalogCandidate) {
       candidateContext = { start: 0, end: raw.length, depth: 0, recovered: !!catalogCandidate.audit }
       const parsed = diagnosticSchema.safeParse(catalogCandidate.value)
       result = parsed.success ? parsed.data : null
@@ -801,6 +831,22 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     rootObjectDetected = candidateContext?.depth === 0
     const rootRequired = ['storyboard_scene_plan', 'storyboard_shot_batch', 'storyboard_directing_review', 'visual_profile_catalog', 'visual_profile_content'].includes(name)
     const trustedCatalogRoot = name !== 'visual_profile_catalog' || !!catalogCandidate && !catalogCandidate.audit
+    // Project only a complete root of a data-producing contract. Tool and
+    // authorization replies keep their strict structure.
+    let projected: { original: unknown; value: unknown; removed: number } | undefined
+    if (result === null && !blockedWrapper && trustedCatalogRoot && !options.projectExtraFields && projectAnnotations) {
+      if (completeRoot) {
+        const unwrapped = wrappedRoot ? wrappedRoot.result : completeRoot.value
+        const candidate = restoreOptionalNulls(normalize(unwrapped), original)
+        const parsed = schema.safeParse(candidate)
+        const projection = !parsed.success && projectModelAnnotations(candidate, schema, parsed.error.issues)
+        if (projection) {
+          projected = { original: candidate, value: projection.value, removed: projection.removed }
+          result = projection.data
+          candidateContext = { start: 0, end: raw.length, depth: 0, recovered: false }
+        }
+      }
+    }
     if (result === null && issueScore <= 0) {
       // If no object resembles the contract, diagnose a complete JSON root
       // before falling back to its last nested object (e.g. a scene in an array).
@@ -821,7 +867,20 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       catch { /* Diagnostics must not replace the authoritative schema failure. */ }
     }
     if (result !== null && trustedCatalogRoot && (!rootRequired || candidateContext?.depth === 0)) {
-      try { options.validate?.(result); observeStructure('valid'); retainComplete(result); return result }
+      try {
+        options.validate?.(result)
+        if (projected) {
+          if (checkpoint) {
+            checkpoint.structural_repair = { candidate: structuredClone(projected.original), candidate_hash: fingerprint(projected.original),
+              targets: [], changes: structuralRepairChanges(projected.original, projected.value).map(change => ({ ...change, source: 'schema_normalization' as const })) }
+            persistCheckpoint()
+          }
+          reportModelResult({ phase: 'structure', status: 'valid', repair_applied: true, repair_strategy: 'local_extra_projection',
+            model_request_count: reusedOutput ? 0 : 1, local_validation_count: 1, correction_items: projected.removed })
+        } else observeStructure('valid')
+        retainComplete(result)
+        return result
+      }
       catch (error) {
         modelStepSignal(options.signal)?.throwIfAborted()
         const status = error && typeof error === 'object' && 'statusCode' in error ? error.statusCode : undefined

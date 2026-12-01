@@ -3,13 +3,12 @@ import { recordShotProfileOrigin } from '../storyboard/shot-resource-origins.js'
 import type { ScriptCanvasResult } from '@video-studio/shared/api/contracts'
 import { generationUnitStore } from '../generation/generation-unit-store.js'
 import { reportModelResult } from '../generation/model-result-observation.js'
-import { appearanceArbitration, appearanceFamily, coverageProfileKey } from '../visuals/visual-appearance-arbitration.js'
-import { coverageHash, coverageRecoveryPolicy, coverageRecoveryState } from '../visuals/visual-coverage-recovery.js'
-import { coverageUnitKey, fullCoveragePlan } from '../visuals/visual-coverage-workflow.js'
+import { appearanceArbitration, appearanceDecisionVersion, appearanceFamily, coverageProfileKey } from '../visuals/visual-appearance-arbitration.js'
+import { coverageRecoveryState } from '../visuals/visual-coverage-recovery.js'
+import { coverageReuseStepId, coverageUnitKey, fullCoveragePlan } from '../visuals/visual-coverage-workflow.js'
 import { assertCoverageResponseBinding, coverageReplaySeed, visualCoverageBinding } from '../visuals/visual-coverage-unit.js'
 import { createGenerationSteps } from '../script/script-generation-steps.js'
 import { completeStructuredRoot } from '../generation/structured-output.js'
-import { outputContract as coverageOutputContract } from '../generation/model-output.js'
 import { createHash } from 'node:crypto'
 import { canvasPreparationRuns } from './canvas-preparation-runs.js'
 import type { FastifyInstance } from 'fastify'
@@ -25,6 +24,9 @@ import { shotImagePrompt, shotVideoPrompt } from '@video-studio/shared/storyboar
 import { assertStoryboardReferenceBudget, storyboardReferenceBudget, storyboardReferenceBudgetIssues } from '../storyboard/storyboard-reference-budget.js'
 import { skillIdsInput } from '../skills/skills.js'
 import { scopeVisualReferenceCoverage, validateVisualReferenceCoverage, visualCoverageDifferences, visualReferenceCoverageSchema } from '../visuals/visual-reference-coverage.js'
+import { classifyAiFailure } from '../generation/ai-execution-state.js'
+import { assertImportedSceneSources } from '../script/script-source-production.js'
+import { effectiveManuscriptContext } from '../script/script-source-versions.js'
 
 type Context = {
   selectSkills?: CreationSkillSelector;
@@ -46,6 +48,7 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 type CheckpointUnitStatus = {
   status: 'complete' | 'blocked' | 'processing'
   failure_code: string | null
+  failure_kind?: ReturnType<typeof classifyAiFailure>['kind']
   checkpoint_source: 'original_raw' | 'correction' | 'validated_unit' | 'none'
   is_new_model_call: boolean
   attempt: number
@@ -73,6 +76,7 @@ function checkpointUnitStatus(projectId: string, namespace: string) {
         result.set(unit, {
           status,
           failure_code: status === 'blocked' ? (typeof value.failure_code === 'string' ? value.failure_code : 'visual_profile_checkpoint_blocked') : null,
+          ...(status === 'blocked' ? { failure_kind: classifyAiFailure(value).kind } : {}),
           checkpoint_source: source,
           is_new_model_call: false,
           attempt: correction ? 2 : 1,
@@ -95,6 +99,8 @@ export function scriptCanvasPreparationSnapshot(id: string, sceneIds: string[], 
   const script = context.script(id)
   const scenes = script.scenes.filter(scene => sceneIds.includes(scene.id))
   if (new Set(sceneIds).size !== sceneIds.length || scenes.length !== sceneIds.length) invalid('所选场次不属于当前项目或重复')
+  assertImportedSceneSources(id, scenes)
+  const manuscript = effectiveManuscriptContext(id)
   const style = projectVisualStyle(id)
   const shots = all<Shot>(`SELECT * FROM shots WHERE project_id=? AND deleted_at IS NULL${designId ? ' AND design_id=?' : ' AND superseded_by IS NULL'} ORDER BY position, id`,
     ...(designId ? [id, designId] : [id]))
@@ -115,6 +121,7 @@ export function scriptCanvasPreparationSnapshot(id: string, sceneIds: string[], 
   const signatureFor = (scene: ScriptScene) => hash({
     // Invalidate preparation caches created before definition refresh was supported.
     preparation_version: 4,
+    ...(manuscript ? { manuscript_version: manuscript.version } : {}),
     design: sceneDesigns.get(scene.id) ? one('SELECT id, name, instructions FROM storyboard_designs WHERE id=?', sceneDesigns.get(scene.id)) : null,
     brief: project.brief, outline: script.outline, characters: script.characters,
     referenceBudget, artifacts: (script.artifacts || []).filter(item => !item.episode_number || item.episode_number === scene.episode_number)
@@ -150,12 +157,13 @@ export function checkScriptCanvasPreparation(id: string, sceneIds: string[], con
       return { unit_key, name: `${profile.name} · ${profile.variant}`,
         status: checkpoint?.status || (profile.definition_status === 'ready' || !!profile.board_asset_id ? 'complete' as const : 'missing' as const),
         failure_code: checkpoint?.failure_code || null,
+        ...(checkpoint?.failure_kind ? { failure_kind: checkpoint.failure_kind } : {}),
         checkpoint_source: checkpoint?.checkpoint_source || (profile.definition_status === 'ready' || !!profile.board_asset_id ? 'validated_unit' as const : 'none' as const),
         is_new_model_call: checkpoint?.is_new_model_call === true,
         attempt: checkpoint?.attempt || 0 }
     })
   for (const [unit_key, checkpoint] of statuses) if (!unit_status.some(item => item.unit_key === unit_key)) unit_status.push({ unit_key, name: unit_key,
-    status: checkpoint.status, failure_code: checkpoint.failure_code, checkpoint_source: checkpoint.checkpoint_source,
+    status: checkpoint.status, failure_code: checkpoint.failure_code, ...(checkpoint.failure_kind ? { failure_kind: checkpoint.failure_kind } : {}), checkpoint_source: checkpoint.checkpoint_source,
     is_new_model_call: checkpoint.is_new_model_call, attempt: checkpoint.attempt })
   return { signature: state.signature, scene_ids: sceneIds, needs_analysis: state.needsAnalysis.map(scene => scene.id), unit_status }
 }
@@ -171,10 +179,15 @@ function preparationRuns(id: string, sceneIds: string[], designId: string | null
     coverageContext: (unit, profiles, checkpoint, savedStepId) => {
       if (unit.unit_key === coverageUnitKey) {
         const scenes = state.scenes.filter(scene => unit.scene_ids?.includes(scene.id))
-        const shots = state.shots.filter(shot => scenes.some(scene => scene.id === shot.source_scene_id))
+        const reusedRows = visualReferenceCoverageSchema.safeParse(checkpoint.steps[coverageReuseStepId]?.value)
+        const hasReusedRows = reusedRows.success && reusedRows.data.length > 0
+        const shots = state.shots.filter(shot => scenes.some(scene => scene.id === shot.source_scene_id) &&
+          (!hasReusedRows || !reusedRows.data.some(row => row.scene_id === shot.source_scene_id && row.shot_id === shot.id)))
         if (!scenes.length || scenes.length !== unit.scene_ids?.length || shots.length !== unit.shot_ids?.length
           || shots.some(shot => !unit.shot_ids?.includes(shot.id))) return
-        const selected = profiles.filter(profile => profile.scene_ids.every(sceneId => scenes.some(scene => scene.id === sceneId)))
+        const selected = profiles.filter(profile => hasReusedRows
+          ? profile.scene_ids.some(sceneId => scenes.some(scene => scene.id === sceneId))
+          : profile.scene_ids.every(sceneId => scenes.some(scene => scene.id === sceneId)))
         const original = selected.map(profile => {
           if (!profile.design_id) return profile
           const matches = Object.entries(checkpoint.steps).flatMap(([key, entry]) => {
@@ -229,10 +242,9 @@ function preparationRuns(id: string, sceneIds: string[], designId: string | null
       // Entire explicit families only; never drop a base from the repair scope.
       const families = new Set(selected.map(profile => appearanceFamily(profile, profiles)))
       if (profiles.some(profile => profile.scene_ids.includes(scene.id) && families.has(appearanceFamily(profile, profiles)) && !selected.includes(profile))) return
-      const plan = appearanceArbitration(shot, scene, selected)
-      const schema = coverageOutputContract('visual_reference_coverage', plan.schema).schema
-      const stepId = 'unit:' + coverageHash({ policy: 'visual-coverage-unit-v1', prompt: plan.prompt, schema }) + ':' + unit.unit_key
-      return { stepId, context_hash: coverageHash({ policy: coverageRecoveryPolicy, stepId, prompt: plan.requestPrompt, schema }),
+      const plan = appearanceArbitration(shot, scene, selected, profiles.filter(profile => profile.scene_ids.includes(scene.id)))
+      const binding = visualCoverageBinding({ key: unit.unit_key, ...plan })
+      return { ...binding, decisionVersion: appearanceDecisionVersion,
         locallyValid: (raw: string) => { const root = completeStructuredRoot(raw); if (!root) return false; try { plan.validate(plan.normalize(root.value)); return true } catch { return false } } }
     }, scopeProfiles: profiles => scopeVisualProfileDrafts(id,
     profileDraft.shape.profiles.parse(profiles).map((profile, index) => ({ ...profile, definition: profiles[index]!.definition, view_requirements: profiles[index]!.view_requirements,
@@ -287,7 +299,8 @@ export function registerScriptCanvasRoutes(app: FastifyInstance, context: Contex
       signal.throwIfAborted()
       if (scriptCanvasPreparationSnapshot(id, data.scene_ids, context, data.design_id).signature !== state.signature) conflict()
       drafts.push(await analyzeVisualProfiles(id, {
-      reuse_validated_profiles: !!data.prepare_current_from_run_id,
+      reuse_validated_profiles: selectedRun.reuse_validated_profiles,
+      checkpoint_run_id: selectedRun.checkpoint_run_id,
       retain_checkpoint: true, model_id: data.model_id || invalid('请选择文本模型，以整理缺少的视觉设定'),
       text_generation_options: selectedRun.text_generation_options,
       scene_ids, design_id, skill_ids: data.skill_ids, inherit_scene_references: true,
@@ -295,7 +308,7 @@ export function registerScriptCanvasRoutes(app: FastifyInstance, context: Contex
       refresh_scene_ids: [...state.refreshSceneIds].filter(sceneId => scene_ids.includes(sceneId)),
       unit_keys: data.unit_keys,
       skip_unit_keys: data.skip_unit_keys,
-      retry_unit: data.retry_unit, retry_units: data.retry_units, trusted_terminal_transport: selectedRun.terminal_transport,
+      retry_unit: data.retry_unit, retry_units: data.retry_units, confirmed_coverage_corrections: selectedRun.confirmed_coverage_corrections,
       run_id: selectedRun.id === 'legacy' ? undefined : selectedRun.id,
     }, context, signal))
     }

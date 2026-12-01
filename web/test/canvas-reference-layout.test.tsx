@@ -45,13 +45,13 @@ for (const entry of ['production', 'planner'] as const) for (const state of refe
     assert.equal(footer.querySelector('.reference-stop-action'), null, 'closing detaches; canvas entry points do not offer task cancellation')
     assert.ok(footer.querySelector('.reference-footer-primary-actions')?.contains(byText('关闭')!))
     const primary = footer.querySelector(entry === 'production' ? '.storyboard-production-primary' : '.storyboard-planner-primary')
-    assert.equal(!!primary, !working && state !== 'unknown' && state !== 'error', 'running states use compact footer progress instead of a grey primary')
+    assert.equal(!!primary, !working && !['unknown', 'error', 'limited'].includes(state), 'states without an available recovery action have no primary button')
     const status = document.querySelector('.reference-run-status')
     assert.equal(!!status, !working && state !== 'idle', 'the detailed upper status is absent while work runs')
     assert.equal(document.querySelectorAll('.reference-run-status').length, working || state === 'idle' ? 0 : 1)
     assert.equal(document.querySelectorAll('.reference-run-status button').length, ['error', 'unknown', 'limited'].includes(state) ? 1 : 0)
     assert.equal(byText('刷新状态') !== undefined, ['error', 'unknown', 'limited'].includes(state))
-    assert.equal(byText('重试') !== undefined, state === 'partial' || state === 'limited')
+    assert.equal(byText('重试') !== undefined, state === 'partial')
     if (working) {
       const activity = footer.querySelector('[aria-label="画布准备进度"]')!
       assert.ok(activity, 'running progress occupies the fixed footer')
@@ -76,7 +76,7 @@ for (const entry of ['production', 'planner'] as const) for (const state of refe
     if (state === 'limited') {
       assert.match(document.body.textContent!, /未能加入画布/)
       assert.equal(byText('继续覆盖检查'), undefined)
-      assert.ok((primary as HTMLButtonElement).disabled, 'exhausted capabilities never fabricate a retry')
+      assert.equal(primary, null, 'exhausted coverage does not leave a disabled retry')
       const reads = requests.length
       await act(() => byText('刷新状态')!.click())
       assert.equal(requests.length, reads + 1, 'refresh only reads status')

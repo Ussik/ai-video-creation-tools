@@ -3,9 +3,9 @@ import { evidenceWireValue } from './helpers/appearance-evidence.js'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { z } from 'zod'
-import { visualCoverageDifferences, validateVisualReferenceCoverage } from '../src/modules/visuals/visual-reference-coverage.js'
+import { visualCoverageDifferences, visualCoverageReferences, visualReferenceCoverageSchema, validateVisualReferenceCoverage } from '../src/modules/visuals/visual-reference-coverage.js'
 import { appearanceArbitration, applyAppearanceDecisions } from '../src/modules/visuals/visual-appearance-arbitration.js'
-import { prepareVisualCoverage } from '../src/modules/visuals/visual-coverage-workflow.js'
+import { fullCoveragePlan, prepareVisualCoverage } from '../src/modules/visuals/visual-coverage-workflow.js'
 import { createGenerationSteps } from '../src/modules/script/script-generation-steps.js'
 const fixture = JSON.parse(await readFile(new URL('./fixtures/visual-coverage-2317.json', import.meta.url), 'utf8'))
 const parse = (raw: string) => JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/gu, ''))
@@ -35,6 +35,15 @@ test('2317 complete candidate exposes every identity and image/video mismatch ra
   assert.ok(differences.some(item => item.object_key === derived && item.shot_id === 'shot-2'))
   assert.ok(differences.some(item => item.object_key === base && item.shot_id === 'shot-5'))
   assert.throws(() => validateVisualReferenceCoverage(correction, fixture.scenes, fixture.shots, fixture.profiles), (error: any) => error.differences.length === differences.length)
+})
+test('coverage normalization removes duplicated profile usage and fills visible-object reason locally', () => {
+  const references = visualCoverageReferences(fixture.scenes, fixture.shots)
+  const target = references.entries[0]!
+  const normalized = references.normalize({ visual_coverage: [{ ...target, source_ref: target.references[0]!.ref_id,
+    objects: [{ kind: 'prop', name: '旧站口', variant: '基础', usage: 'both', requires_profile: true, reason: '镜头中持续可见。', shot_usage: [{ shot_id: 'shot-1', usage: 'both' }] }] }] }) as any
+  assert.equal(normalized.visual_coverage[0].source_excerpt, target.references[0]!.quote)
+  assert.equal(normalized.visual_coverage[0].no_reference_reason, '')
+  assert.equal('shot_usage' in normalized.visual_coverage[0].objects[0], false)
 })
 test('2317 arbitration distinguishes initial state and transition; every fixed description and original candidate stays unchanged', () => {
   const before = structuredClone(fixture.profiles), original = structuredClone(correction)
@@ -122,7 +131,7 @@ test('unresolved coverage retains later validated shots while fencing new reques
   const calls: string[] = []
   const run = (selectedKeys?: readonly string[]) => prepareVisualCoverage({ scenes: fixture.scenes, shots: fixture.shots, profiles: fixture.profiles, selectedKeys,
     steps: createGenerationSteps({ checkpoint: state, save: value => { state = structuredClone(value) } }), hasHistorical: true,
-    historical: () => structuredClone(fixture.coverage_checkpoint), retries: new Map(), generate: async (prompt, contract) => {
+    historical: () => structuredClone(fixture.coverage_checkpoint), retries: new Map(), generate: async prompt => {
       const shotId = JSON.parse(prompt.match(/本次镜头证据：(.*?)(?:\n仅需仲裁|$)/)![1]!).shot_id
       calls.push(shotId)
       if (selectedKeys) {
@@ -130,8 +139,7 @@ test('unresolved coverage retains later validated shots while fencing new reques
         return JSON.stringify(evidenceWireValue(shot, answer(shot)))
       }
       assert.equal(shotId, 'shot-1')
-      if (contract?.name.endsWith('_local_repair')) throw new TypeError('isolated connection interrupted after dispatch')
-      return JSON.stringify({ decisions: {} })
+      throw new TypeError('isolated connection interrupted after dispatch')
     } })
   await run(['@appearance:shot-4'])
   const partial = await run()
@@ -143,8 +151,47 @@ test('unresolved coverage retains later validated shots while fencing new reques
   assert.ok(!partial.failed_units?.some(unit => unit.unit_key === '@appearance:shot-4'))
   const later = partial.profiles.find(profile => profile.draft_key === derived)?.shot_usage?.find(row => row.shot_id === 'shot-4')
   assert.equal(later?.usage, 'video')
-  assert.deepEqual(calls, ['shot-4', 'shot-1', 'shot-1'])
+  assert.deepEqual(calls, ['shot-4', 'shot-1'])
   const reopened = await run()
   assert.deepEqual(reopened.profiles, partial.profiles)
-  assert.deepEqual(calls, ['shot-4', 'shot-1', 'shot-1'])
+  assert.deepEqual(calls, ['shot-4', 'shot-1'])
+})
+
+test('coverage evidence is filled from the same shot and a different shot reference is rejected', () => {
+  const catalog = visualCoverageReferences(fixture.scenes, fixture.shots)
+  const row = correction.find((item: { shot_id: string }) => item.shot_id === catalog.entries[0]!.shot_id)!
+  const { source_excerpt: _excerpt, ...wire } = row
+  const current = catalog.entries[0]!.references[0]!
+  const foreign = catalog.entries[1]!.references[0]!
+  const resolved = catalog.normalize({ visual_coverage: [{ ...wire, source_ref: current.ref_id }] }) as { visual_coverage: unknown[] }
+  assert.equal(visualReferenceCoverageSchema.parse(resolved.visual_coverage)[0]!.source_excerpt, current.quote)
+  const invalid = catalog.normalize({ visual_coverage: [{ ...wire, source_ref: foreign.ref_id }] }) as { visual_coverage: unknown[] }
+  assert.equal(visualReferenceCoverageSchema.safeParse(invalid.visual_coverage).success, false)
+})
+
+test('saved coverage resolves a split display name to its unique locked profile, preserving the declared use', () => {
+  const shot = fixture.shots[0], scene = fixture.scenes[0]
+  const profiles = [
+    { kind: 'character', name: '许知夜', variant: '默认', draft_key: 'base', scene_ids: [scene.id], shot_usage: [{ shot_id: shot.id, usage: 'none' }] },
+    { kind: 'character', name: '许知夜—日常装', variant: '默认', draft_key: 'look', scene_ids: [scene.id], shot_usage: [{ shot_id: shot.id, usage: 'both' }] },
+  ]
+  const coverage = [{ scene_id: scene.id, shot_id: shot.id, source_excerpt: shot.image_prompt.slice(0, 100),
+    no_reference_reason: '', objects: [{ kind: 'character' as const, name: '许知夜', variant: '日常装', usage: 'both' as const,
+      requires_profile: true, reason: '角色使用当前场景的日常服装。' }] }]
+  const plan = fullCoveragePlan({ scenes: [scene], shots: [shot], profiles })
+  const resolved = plan.validate({ visual_coverage: coverage }).visual_coverage[0]!.objects[0]!
+  assert.deepEqual([resolved.name, resolved.variant, resolved.usage], ['许知夜—日常装', '默认', 'both'])
+  const conflicting = { ...profiles[1]!, name: '许知夜（日常装）', draft_key: 'duplicate' }
+  const ambiguous = fullCoveragePlan({ scenes: [scene], shots: [shot], profiles: [...profiles, conflicting] })
+  assert.throws(() => ambiguous.validate({ visual_coverage: coverage }), { code: 'visual_coverage_identity_ambiguous' })
+
+  const schema = z.toJSONSchema(plan.dispatchSchema)
+  assert.match(JSON.stringify(schema), /"enum":\["base","look"\]/)
+  const keyed = { ...coverage[0]!, source_ref: visualCoverageReferences([scene], [shot]).entries[0]!.references[0]!.ref_id,
+    objects: [{ profile_key: 'look', usage: 'both', requires_profile: true, reason: '角色使用当前场景的日常服装。' }] }
+  delete (keyed as { source_excerpt?: string }).source_excerpt
+  assert.equal(plan.dispatchSchema.safeParse({ visual_coverage: [keyed] }).success, true)
+  assert.deepEqual(plan.validate({ visual_coverage: [keyed] }).visual_coverage[0]!.objects[0], resolved)
+  keyed.objects[0]!.profile_key = 'foreign'
+  assert.throws(() => plan.validate({ visual_coverage: [keyed] }))
 })

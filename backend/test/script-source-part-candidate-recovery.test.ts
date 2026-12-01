@@ -134,8 +134,10 @@ test('a complete but unsupported legacy alias remains rejected rather than becom
     if (input(prompt).part.kind === 'characters') (value as { characters: Array<{ aliases: string[] }> }).characters[0]!.aliases = ['虚构别名']
     return JSON.stringify(value)
   }
-  const generate: StructuredGenerator = async prompt => invalid(prompt)
-  generate.readCompleted = async prompt => invalid(prompt)
+  const respond: StructuredGenerator = async (prompt, contract) => contract?.name === 'script_source_story_characters_local_repair'
+    ? '{"repairs":{"characters_0_aliases":["虚构别名"]}}' : invalid(prompt)
+  const generate: StructuredGenerator = (...args) => respond(...args)
+  generate.readCompleted = (...args) => respond(...args)
   await assert.rejects(run(f, generate), /虚构别名.*没有所引章节的原文或目录证据/)
   assert.equal(f.state.story_work!.tasks.find(task => task.key === 'characters:0')!.result, undefined)
   assert.equal(f.state.story_work!.tasks.find(task => task.key === 'characters:0')!.failure!.evidence!.name, '虚构别名')

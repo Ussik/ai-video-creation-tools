@@ -89,7 +89,7 @@ export interface StoryboardPlanningProgress {
 export type StoryboardFailureType = 'invalid_json' | 'invalid_schema' | 'invalid_business' | 'invalid_citation' |
   'dialogue_source_mismatch' | 'dialogue_ref_wrong_scene' | 'dialogue_ref_ambiguous' | 'dialogue_source_correction_contract' |
   'timing_mismatch' | 'timing_repair_contract' |
-  'transport' | 'budget_exhausted' | 'identity_conflict' | 'unknown'
+  'transport' | 'budget_exhausted' | 'identity_conflict' | 'delivery_pending' | 'unknown'
 export interface StoryboardPlanningTask {
   id: string
   project_id: string

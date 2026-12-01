@@ -1,7 +1,7 @@
 import { safeModelResult, modelOperationStages, modelOperationStageLabels, type ModelOperationStage } from './model-results.js'
 import { createHmac, randomBytes } from 'node:crypto'
 
-export type LangfuseTracer = { observation(options: { taskId: string; projectId?: string; modelId?: string; owner: string; label?: string }): {
+export type LangfuseTracer = { observation(options: { taskId: string; projectId?: string; modelId?: string; providerId?: string; route?: string; operationStage?: string; owner: string; label?: string }): {
   dispatch(value: unknown): void; metrics(value: unknown): void; result?(value: unknown): void; finish(state: 'succeeded' | 'failed' | 'cancelled'): void
   correlation?(): { enabled: boolean; sampled: boolean; trace_id?: string; root_span_id?: string; reason?: string }
 } }
@@ -21,6 +21,7 @@ export type ConfiguredLangfuseTracer = LangfuseTracer & { status(): LangfuseStat
 const noop = () => {}
 const emptyObservation = { dispatch: noop, metrics: noop, result: noop, finish: noop }
 const numbers = ['request_bytes', 'response_chars', 'first_event_ms', 'first_text_ms', 'input_tokens', 'output_tokens', 'reasoning_tokens', 'output_limit', 'cache_read_tokens',
+  'request_elapsed_ms', 'received_events', 'last_event_ms', 'event_silence_ms',
   'cache_write_tokens', 'estimated_input_tokens', 'context_window_tokens', 'reserved_output_tokens', 'http_status', 'framing_reserve_tokens', 'unit_index', 'unit_count', 'encoded_image_bytes', 'duplicate_image_occurrences'] as const
 const protocolCounts = ['request_tool_count', 'response_text_blocks', 'response_thinking_blocks', 'response_tool_use_blocks', 'response_other_blocks'] as const
 const nativeStopReasons = new Set(['end_turn', 'stop_sequence', 'tool_use', 'max_tokens', 'refusal', 'pause_turn'])
@@ -185,24 +186,30 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
       try { sampled = (options.owner === 'job' ? parseInt(jobTraceId(options.taskId).slice(0, 8), 16) / 0x100000000 : random()) < valid.sampleRate } catch { return emptyObservation }
       if (!sampled) return { ...emptyObservation, correlation: () => ({ enabled: true, sampled: false, reason: 'not_sampled' }) }
       const children = new Map<string, { id: string; name: string; generation: boolean; startedAt: number; metadata: Record<string, unknown>; settled: boolean; incomplete: boolean }>()
-      let resultCount = 0
+      let resultCount = 0, providerDispatches = 0, modelDispatches = 0
       let root: { id: string; spanId: string; startedAt: number; metadata: Record<string, unknown> } | undefined, finished = false, suppressed = false
       const identity = () => ({ owner: owners.has(options.owner) ? options.owner : 'unknown', task_ref: opaque('task', options.taskId),
-        ...(options.projectId ? { project_ref: opaque('project', options.projectId) } : {}), ...(options.modelId ? { model_ref: opaque('model', options.modelId) } : {}) })
+        ...(options.projectId ? { project_ref: opaque('project', options.projectId) } : {}), ...(options.modelId ? { model_ref: opaque('model', options.modelId) } : {}),
+        ...(options.providerId ? { provider_ref: opaque('provider', options.providerId) } : {}), ...(options.route ? { route: options.route.slice(0, 180) } : {}),
+        ...(options.operationStage ? { operation_stage: options.operationStage } : {}) })
       const safely = (work: () => void) => { try { work() } catch { state.failed++ } }
       return {
         correlation: () => ({ enabled: true, sampled: true, ...(root ? { trace_id: root.id, root_span_id: root.spanId } : {}),
           ...(suppressed ? { reason: 'queue_saturated' } : {}) }),
         dispatch(value) { safely(() => {
-          if (finished || suppressed) return
+          if (finished) return
           const source = record(value), key = opaque('request', source.request_id)
           if (!key || children.has(key)) return
+          const transport = transports.has(String(source.transport_kind)) ? String(source.transport_kind) : 'text'
+          providerDispatches++
+          if (transport === 'text' || source.kind === 'generation') modelDispatches++
+          if (suppressed) return
           if (children.size >= 256 || state.pending >= valid.maxPending) { state.dropped++; suppressed = true; return }
           const at = clock()
           if (!root) { root = { id: options.owner === 'job' ? jobTraceId(options.taskId) : randomBytes(16).toString('hex'), spanId: randomBytes(8).toString('hex'), startedAt: at, metadata: identity() }; state.lastTraceId = root.id; state.lastRootSpanId = root.spanId }
           const id = randomBytes(8).toString('hex'), metadata = { ...safeMetadata(source), request_ref: key }
           const purpose = stages.has(String(source.trace_stage)) ? String(source.trace_stage) : purposes.has(String(source.request_purpose)) ? String(source.request_purpose) : 'text'
-          const transport = transports.has(String(source.transport_kind)) ? String(source.transport_kind) : 'text', generation = transport === 'text'
+          const generation = transport === 'text'
           children.set(key, { id, name: (modelOperationStages.includes(source.operation_stage as ModelOperationStage)
             ? modelOperationStageLabels[source.operation_stage as ModelOperationStage] + (finite(source.unit_index) ? ` ${source.unit_index + 1}` : '') : purpose) + ':' + transport, generation, startedAt: at, metadata, settled: false, incomplete: false })
         }) },
@@ -253,6 +260,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
             ...(event.unit_index === undefined ? {} : { unit_index: event.unit_index }),
             ...(event.unit_count === undefined ? {} : { unit_count: event.unit_count }),
             ...(event.failure_code === undefined ? {} : { failure_code: event.failure_code }),
+            ...(event.failure_kind === undefined ? {} : { failure_kind: event.failure_kind }),
             ...(event.evidence_ref_ids === undefined ? {} : { evidence_ref_ids: event.evidence_ref_ids }),
             ...(event.evidence_fields === undefined ? {} : { evidence_fields: event.evidence_fields }),
             ...(event.evidence_validation === undefined ? {} : { evidence_validation: event.evidence_validation }),
@@ -289,7 +297,10 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
           // A late settlement exports its original child once; unfinished work
           // remains visible as root metadata and a diagnostic counter only.
           enqueue([span({ traceId: root.id, id: root.spanId, name: 'ai_operation', startedAt: root.startedAt, generation: false, root: true,
-            metadata: { ...root.metadata, state: next, final_state: root.metadata.final_state || next, incomplete_children: incomplete, duration_ms: Math.max(0, clock() - root.startedAt) }, issue: next === 'succeeded' ? undefined : next })])
+            metadata: { ...root.metadata, state: next, final_state: root.metadata.final_state || next,
+              provider_dispatch_count: providerDispatches, model_dispatch_count: modelDispatches,
+              auxiliary_dispatch_count: providerDispatches - modelDispatches,
+              incomplete_children: incomplete, duration_ms: Math.max(0, clock() - root.startedAt) }, issue: next === 'succeeded' ? undefined : next })])
         }) },
       }
     },

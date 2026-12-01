@@ -21,6 +21,21 @@ type RequestRow = { state: string; run_id: string; result: string | null; delive
 const digest = (value: unknown) => createHash('sha256').update(canonicalAiValue(value)).digest('hex')
 const requestScope = (identity: unknown, namespace?: string) => digest(namespace ? { identity, controlled_recovery: namespace } : identity)
 const ledgerKey = (base: string, namespace?: string) => namespace ? digest(['source-controlled-request-v1', namespace, base]) : base
+
+/** A completed recovery can outlive its analysis run. Read only the latest
+ * epoch for the exact directory request, keeping the original ledger intact. */
+function completedDirectoryRecovery(projectId: string, scope: string, key: string,
+  base: RequestRow | undefined, contractName: string | undefined): string | undefined {
+  if (base?.state !== 'dispatched' || contractName !== 'script_source_map') return
+  const latest = db.prepare(`SELECT state,delivery,result,consumed_at,local_request_id FROM source_request_recovery_epochs
+    WHERE project_id=? AND scope=? AND request_key=? ORDER BY sequence DESC LIMIT 1`)
+    .get(projectId, scope, key) as Pick<RequestRow, 'state' | 'delivery' | 'result'> & {
+      consumed_at: string | null; local_request_id: string | null
+    } | undefined
+  if (latest?.state === 'completed' && latest.delivery === 'completed' && latest.consumed_at && latest.local_request_id) {
+    return latest.result ?? undefined
+  }
+}
 export function initSourceModelRecovery() {
   db.exec(`CREATE TABLE IF NOT EXISTS source_model_runs (id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS source_model_requests (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -39,22 +54,18 @@ export function sourceModelRecoveryBlocked(projectId: string, runIds: string[]):
   return sourceRequestBlockers(projectId, runIds).length > 0
 }
 
-/** Recover lineage for a replacement run that replayed a directory request
- * identity previously dispatched by another run. The scope binds the source,
- * model and configuration. Match the shared request key as well as the scope. */
-export function sourceBlockedDirectoryRunIds(projectId: string, runId: string): string[] {
-  const candidates = db.prepare(`SELECT DISTINCT pending.run_id, pending.scope, pending.request_key
-    FROM source_model_requests pending
-    JOIN source_request_dispatch_links prior
-      ON prior.project_id=pending.project_id AND prior.scope=pending.scope AND prior.run_id=pending.run_id
-    JOIN source_request_dispatch_links current
-      ON current.project_id=prior.project_id AND current.scope=prior.scope AND current.request_key=prior.request_key
-    WHERE pending.project_id=? AND current.run_id=? AND pending.run_id<>? AND pending.state='dispatched'`)
-    .all(projectId, runId, runId) as Array<{ run_id: string; scope: string; request_key: string }>
-  const blockedRuns = sourceRequestBlockers(projectId, candidates.map(candidate => candidate.run_id))
-    .filter(blocker => candidates.some(candidate => candidate.run_id === blocker.run_id &&
-      candidate.scope === blocker.scope && candidate.request_key === blocker.request_key))
-  return [...new Set(blockedRuns.map(blocker => blocker.run_id))]
+/** Find the outstanding response for the current directory request by its
+ * actual wire identity. Shared earlier pages do not establish ownership. */
+export function sourceBlockedDirectoryRunIds(projectId: string, identity: unknown, requestKey: string): string[] {
+  const scope = requestScope(identity)
+  const base = db.prepare("SELECT run_id FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=? AND state='dispatched'")
+    .get(projectId, scope, requestKey) as { run_id: string } | undefined
+  if (!base) return []
+  const latest = db.prepare('SELECT run_id FROM source_request_recovery_epochs WHERE project_id=? AND scope=? AND request_key=? ORDER BY sequence DESC LIMIT 1')
+    .get(projectId, scope, requestKey) as { run_id: string } | undefined
+  return sourceRequestBlockers(projectId, [base.run_id, ...(latest ? [latest.run_id] : [])])
+    .filter(blocker => blocker.scope === scope && blocker.request_key === requestKey)
+    .map(blocker => blocker.run_id)
 }
 export function markSourceModelRun(projectId: string, id: string) {
   initSourceModelRecovery()
@@ -106,8 +117,10 @@ export function sourceModelCompletedReader(projectId: string, runId: string, ide
       if (row.state === 'completed' && row.delivery === 'completed' && row.result !== null) return row.result
       return
     }
-    const story = ['script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') ||
-      /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')
+    const directoryReply = completedDirectoryRecovery(projectId, scope, key, base, args[3]?.name)
+    if (directoryReply !== undefined) return directoryReply
+    const story = ['script_source_normalize', 'script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') ||
+      /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')
     const initialQuality = ['script_source_quality', 'script_source_quality_repair', 'script_source_quality_repair_batch'].includes(args[3]?.name || '') &&
       !args[2].includes('\n【一次格式修正】\n') && currentModelRequestContext()?.operationStage !== 'format_correction' &&
       !currentDerivedSourceCorrectionRequest() && !currentDerivedSourceRepairCorrectionRequest()
@@ -161,15 +174,25 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
     let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])
     let row = epoch ?? baseRow
-    existingBarrier = row?.state === 'dispatched' || !!row && ['accepted', 'output_started', 'unknown'].includes(row.delivery)
+    if (!epoch && !delivered.has(key)) {
+      const directoryReply = completedDirectoryRecovery(projectId, scope, key, baseRow, args[3]?.name)
+      if (directoryReply !== undefined) {
+        delivered.add(key)
+        return directoryReply
+      }
+    }
+    // A failed row is an explicitly terminated attempt. Its delivery records
+    // how far that previous attempt got, not whether this attempt was sent.
+    existingBarrier = row?.state === 'dispatched' || !!row && row.state !== 'failed' &&
+      ['accepted', 'output_started', 'unknown'].includes(row.delivery)
     if (existingBarrier) protectStructuredDispatchIntent(intent)
     // A compatible explicit continuation may recover an exact directory page, whole-story or
     // initial quality-repair reply. Correction prompts and quality-repair
     // structure patches remain new work; all replies still require the same
     // scope and request identity and pass the caller's full validation again.
-    const storyPart = /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')
+    const storyPart = /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')
     const inheritedStory = row !== undefined && completedStoryRuns.has(row.run_id) &&
-      (['script_source_map', 'script_source_map_page', 'script_source_story', 'script_source_story_structure_repair'].includes(args[3]?.name || '') ||
+      (['script_source_normalize', 'script_source_map', 'script_source_map_page', 'script_source_story', 'script_source_story_structure_repair'].includes(args[3]?.name || '') ||
         ['script_source_quality_repair', 'script_source_quality_repair_batch'].includes(args[3]?.name || '') && !args[2].includes('\n【一次格式修正】\n') &&
           currentModelRequestContext()?.operationStage !== 'format_correction' && !currentDerivedSourceRepairCorrectionRequest())
     if (row?.state === 'completed' && (row.run_id === runId || inheritedStory) && row.result !== null && !delivered.has(key)) {
@@ -220,7 +243,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       const model = identity && typeof identity === 'object' ? (identity as { model?: unknown }).model : undefined
       if (model !== args[1] || epoch || row?.state === 'dispatched' || frozenSourceRequest(projectId, scope, key)) return false
       const story = proof && proof.request_key === baseKey && options.ordinaryStoryDispatch &&
-        /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties)$/.test(args[3]?.name || '') &&
+        /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)$/.test(args[3]?.name || '') &&
         /^[a-f0-9]{64}$/.test(proof.candidate_hash) &&
         proof.task_key.split(':')[0] === args[3]!.name.replace('script_source_story_', '')
       const quality = qualityProof && qualityProof.request_key === baseKey && options.ordinaryQualityDispatch &&
@@ -276,12 +299,16 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     const blockSibling = (requireOrdinary = false) => {
       const otherPending = pendingSourceRecoveryEpochs(projectId, [runId, ...completedStoryRuns])
         .some(pending => pending.scope !== scope || pending.request_key !== key)
-      const oldUnknown = sourceRequestBlockers(projectId, [runId, ...completedStoryRuns])
-        .some(item => item.run_id !== runId && (item.scope !== scope || item.request_key !== key))
-      const independent = !oldUnknown && ordinaryDispatchAllowed()
+      // An unknown response belongs to one exact request. It blocks that
+      // request's replay, while unrelated tasks keep their own checkpoints
+      // and may continue. A sibling prepared permit still requires explicit
+      // lifecycle handling because it can authorize a different request.
+      const sameRequestUnknown = sourceRequestBlockers(projectId, [runId, ...completedStoryRuns])
+        .some(item => item.run_id !== runId && item.scope === scope && item.request_key === key)
+      const independent = ordinaryDispatchAllowed()
       if ((storyPart || currentInitialSourceQualityRequest() || currentDerivedSourceCorrectionRequest() ||
         currentDerivedSourceRepairCorrectionRequest() || repairCorrectionGate || requireOrdinary && repairInitialGate) &&
-        (oldUnknown || otherPending && !independent || requireOrdinary && !independent ||
+        (sameRequestUnknown || otherPending && !independent || requireOrdinary && !independent ||
           (currentDerivedSourceCorrectionRequest() || currentDerivedSourceRepairCorrectionRequest() || repairCorrectionGate) && !independent)) throw Object.assign(new Error('其他全剧整合子任务仍有待核对请求或专属恢复许可；当前子任务须有独立的新任务授权，不能借用旧请求的许可派发'), {
         statusCode: 409, code: 'source_request_sibling_pending', failure_stage: 'recovery', delivery: 'not_sent', retryable: false,
       })
@@ -478,8 +505,8 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   wrapped.readCompleted = async (...args) => {
     args[4].throwIfAborted()
     const boundary = args[3]?.name === 'script_source_map_boundary_repair'
-    if (!boundary && !['script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') &&
-      !/^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')) return
+    if (!boundary && !['script_source_normalize', 'script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') &&
+      !/^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')) return
     const key = ledgerKey(digest([args[1], args[2], args[3]]), options.requestNamespace)
     const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
     let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])

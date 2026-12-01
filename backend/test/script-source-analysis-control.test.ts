@@ -4,15 +4,22 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import Fastify from 'fastify'
+import { createHash } from 'node:crypto'
 import { sourceAnalysisFixture } from './fixtures/script-source-analysis.js'
+import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
+import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 
 const testData = await mkdtemp(join(tmpdir(), 'studio-source-analysis-control-'))
 process.env.VIDEO_STUDIO_DATA_DIR = testData
+const { initialStructuredOutputRequest } = await import('../src/modules/generation/model-output.js')
+const { sourceMapOutputPrompt } = await import('../src/modules/script/script-source-map-output.js')
+const { sourceDispatchRequestKey } = await import('../src/modules/script/source-story-dispatch-identity.js')
+const { sourceAnalysisRequestIdentity } = await import('../src/modules/script/script-source-identity.js')
 const { db, initDb, newId, now, run } = await import('../src/infrastructure/database/db.js')
-const { analyzeSourceSnapshot, createScriptSourceAnalyzer, scriptSourceAnalysis, scriptSourceVersion } = await import('../src/modules/script/script-source-analysis.js')
+const { analyzeSourceSnapshot, createScriptSourceAnalyzer, scriptSourceAnalysis, scriptSourceVersion, sourceMapPrompt } = await import('../src/modules/script/script-source-analysis.js')
 const { registerScriptSourceRoutes, scriptSourceDocument } = await import('../src/modules/script/script-source-documents.js')
 const { markSourceModelRun } = await import('../src/modules/script/source-model-recovery.js')
-const { sourceAnalysisPipelineVersion } = await import('../src/modules/script/script-source-map.js')
+const { scriptSourcePassages, sourceAnalysisPipelineVersion, sourceMapSchema, sourceWorkPlan } = await import('../src/modules/script/script-source-map.js')
 initDb()
 after(async () => { db.close(); await rm(testData, { recursive: true, force: true }) })
 
@@ -97,10 +104,10 @@ test('two analyses run together, the third reports its queue position, and queue
 
 test('pausing synthesis preserves unknown request protection and only reuses the exact late complete response', async () => {
   const item = project('运行暂停'), entered = deferred(), lateResult = deferred()
-  let mapCalls = 0, synthesisCalls = 0, reviewCalls = 0, interruptedSignal: AbortSignal | undefined
+  let mapCalls = 0, overviewCalls = 0, reviewCalls = 0, interruptedSignal: AbortSignal | undefined
   const analyzer = createScriptSourceAnalyzer(async (_project, _model, prompt, _contract, signal) => {
     if (prompt.includes('【原文片段】')) mapCalls++
-    if (prompt.includes('【全剧整合资料】') && ++synthesisCalls === 1) {
+    if (prompt.includes('【全剧整合资料】') && prompt.includes('"kind":"overview"') && ++overviewCalls === 1) {
       interruptedSignal = signal; entered.resolve()
       await lateResult.promise // Deliberately emulate an upstream that ignores cancellation.
     }
@@ -121,7 +128,7 @@ test('pausing synthesis preserves unknown request protection and only reuses the
     const resumed = analyzer.start(item.id, 'model')
     assert.equal(resumed.started_at, undefined, 'resume queues a new execution without reusing the paused clock')
     const blocked = await ready(item.id, 'failed')
-    assert.equal(synthesisCalls, 1, 'immediate resume must not repurchase an in-flight unknown response')
+    assert.equal(overviewCalls, 1, 'immediate resume must not repurchase an in-flight unknown response')
     assert.deepEqual(blocked.sections, before.sections)
     lateResult.resolve(); await tick(); await tick()
     const continued = analyzer.start(item.id, 'model')
@@ -131,7 +138,8 @@ test('pausing synthesis preserves unknown request protection and only reuses the
     assert.equal(result.id, continued.id)
     assert.deepEqual(result.sections, before.sections)
     assert.equal(mapCalls, 1, 'resuming reuses the full-source map already saved before pause')
-    assert.equal(synthesisCalls, 1); assert.equal(reviewCalls, 1)
+    assert.equal(overviewCalls, 1, 'the late overview is reused while the remaining extraction tasks run')
+    assert.equal(reviewCalls, 0)
     lateResult.resolve(); await tick(); await tick()
     assert.equal(scriptSourceAnalysis(item.id)!.id, continued.id)
     assert.equal(scriptSourceAnalysis(item.id)!.status, 'ready', 'the cancelled request cannot overwrite the resumed task')
@@ -150,9 +158,10 @@ test('service recovery preserves paused progress without starting a model until 
   first.pause(item.id, original.id)
   const paused = scriptSourceAnalysis(item.id)!
   await first.close(); lateResult.resolve(); await tick()
-  let calls = 0, mapCalls = 0
+  let calls = 0, mapCalls = 0, overviewCalls = 0
   const second = createScriptSourceAnalyzer(async (_project, _model, prompt) => {
     calls++; if (prompt.includes('【原文片段】')) mapCalls++
+    if (prompt.includes('【全剧整合资料】') && prompt.includes('"kind":"overview"')) overviewCalls++
     return sourceAnalysisFixture(prompt)!
   }, limits)
   try {
@@ -163,7 +172,8 @@ test('service recovery preserves paused progress without starting a model until 
     assert.equal(calls, 0, 'a conversation readiness check also leaves the task paused')
     second.start(item.id, 'model'); const result = await ready(item.id)
     assert.deepEqual(result.sections, paused.sections)
-    assert.equal(mapCalls, 0); assert.equal(calls, 1, 'a completed late upstream reply is reused, leaving only independent review after explicit resume')
+    assert.equal(mapCalls, 0); assert.equal(overviewCalls, 0, 'the late overview is reused after restart')
+    assert.ok(calls > 0, 'explicit resume generates the other unfinished tasks')
   } finally { await second.close(); run('DELETE FROM projects WHERE id=?', item.id) }
 })
 
@@ -233,7 +243,7 @@ test('restart pauses journaled tasks without model calls and explicit continuati
     analyzer.start(items[0]!.id, 'model', { extractionOnly: true })
     const completed = await ready(items[0]!.id)
     assert.ok(Date.parse(completed.started_at!) >= resumedAt)
-    assert.equal(calls, 2, 'only map and synthesis, no quality review')
+    assert.equal(calls, 6, 'one map, four synthesis tasks and one event check')
     for (const item of items.slice(1)) assert.equal(scriptSourceAnalysis(item.id)!.status, 'paused')
   } finally {
     await analyzer.close()
@@ -372,21 +382,22 @@ test('public analysis marks uncertain dispatch as blocked without changing the l
 test('a replacement analysis exposes the unresolved request from the same directory run', async () => {
   const item = project('跨轮次目录恢复'), runId = 'replacement-directory', previousId = 'previous-directory'
   const document = { project_id: item.id, filename: '跨轮次目录恢复.txt', content: '跨轮次目录恢复：林舟得到钥匙，调查结束后回家。', updated_at: item.stamp }
-  const state = { id: runId, source_version: scriptSourceVersion(document), model_id: 'model', status: 'failed',
+  const passages = scriptSourcePassages(document.content)
+  const state: ScriptSourceAnalysis = { id: runId, source_version: scriptSourceVersion(document), model_id: 'model', status: 'failed',
     phase: 'reading', analysis_mode: 'extract', pipeline_version: sourceAnalysisPipelineVersion,
+    configuration_hash: 'fixture-config', work: sourceWorkPlan(passages), error: null,
     completed_chunks: 0, total_chunks: 1, sections: [], updated_at: now(),
     failure: { stage: 'content', message: '文本模型生成失败：上次原稿分析请求的受理结果未知，不能自动重新生成。' } }
+  const request = initialStructuredOutputRequest('script_source_map', sourceMapSchema, sourceMapOutputPrompt(sourceMapPrompt(document, passages, state)))
+  const requestKey = sourceDispatchRequestKey(state.model_id, request.prompt, request.contract)
+  const scope = createHash('sha256').update(canonicalAiValue(sourceAnalysisRequestIdentity(state))).digest('hex')
   markSourceModelRun(item.id, runId)
   markSourceModelRun(item.id, previousId)
   run('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)',
     item.id, runId, state.source_version, state.status, JSON.stringify(state), state.updated_at)
-  for (const owner of [runId, previousId, 'unrelated-directory']) {
-    run('INSERT INTO source_request_dispatch_links (project_id,scope,request_key,run_id,source_updated_at,local_request_id) VALUES (?,?,?,?,?,?)',
-      item.id, owner === 'unrelated-directory' ? 'other-scope' : 'same-scope', 'first-page', owner, item.stamp, owner)
-  }
-  for (const [scope, owner] of [['same-scope', previousId], ['other-scope', 'unrelated-directory']]) {
+  for (const [requestScope, key, owner] of [[scope, requestKey, previousId], [scope, 'different-page', 'unrelated-directory']]) {
     run('INSERT INTO source_model_requests (project_id,scope,request_key,run_id,state,delivery,updated_at) VALUES (?,?,?,?,?,?,?)',
-      item.id, scope, 'second-page', owner, 'dispatched', 'unknown', item.stamp)
+      item.id, requestScope, key, owner, 'dispatched', 'unknown', item.stamp)
   }
   const analyzer = createScriptSourceAnalyzer(async () => { throw new Error('no model call expected') })
   try {

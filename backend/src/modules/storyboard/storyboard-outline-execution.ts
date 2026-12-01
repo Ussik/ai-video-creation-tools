@@ -12,9 +12,9 @@ export function pendingOutlineDelivery(value: unknown): boolean {
  * block unknown delivery; it never authorizes adoption or a replacement call. */
 export function pendingOutlineRecheck(steps: Record<string, unknown>, outlineKey: string) {
   const keys = Object.keys(steps).filter(key => key.startsWith(`${outlineKey}:quality:v1:`)
-    && /^[a-f0-9]{64}:recheck:structured_output:v1$/.test(key.slice(`${outlineKey}:quality:v1:`.length)))
+    && /^[a-f0-9]{64}:recheck:structured_output:v[12]$/.test(key.slice(`${outlineKey}:quality:v1:`.length)))
   return keys.find(key => {
-    const prefix = key.replace(/:recheck:structured_output:v1$/, '')
+    const prefix = key.replace(/:recheck:structured_output:v[12]$/, '')
     return Object.hasOwn(steps, `${prefix}:report`) && Object.hasOwn(steps, `${prefix}:repair`) && pendingOutlineDelivery(steps[key])
   })
 }
@@ -30,15 +30,15 @@ export function storyboardOutlineExecution(steps: Record<string, unknown>) {
   const markerPrefix = typeof marker?.quality_prefix === 'string' && marker.outline_key === outlineKey
     && marker.quality_prefix.startsWith(`${outlineKey}:quality:v1:`)
     && /^[a-f0-9]{64}$/.test(marker.quality_prefix.slice(`${outlineKey}:quality:v1:`.length)) ? marker.quality_prefix : undefined
-  const prefix = pendingRecheck?.replace(/:recheck:structured_output:v1$/, '') || markerPrefix || `${outlineKey}:quality:v1:${storyboardValueSignature(steps[outlineKey])}`
+  const prefix = pendingRecheck?.replace(/:recheck:structured_output:v[12]$/, '') || markerPrefix || `${outlineKey}:quality:v1:${storyboardValueSignature(steps[outlineKey])}`
   const hasRepair = Object.hasOwn(steps, `${prefix}:report`) && Object.hasOwn(steps, `${prefix}:repair`)
   let stage: OutlineReviewStage | undefined
-  if (pendingRecheck || hasRepair && (Object.hasOwn(steps, `${prefix}:recheck:structured_output:v1`) || marker?.stage === 'rechecking')) stage = 'rechecking'
+  if (pendingRecheck || hasRepair && (Object.hasOwn(steps, `${prefix}:recheck:structured_output:v1`)
+    || Object.hasOwn(steps, `${prefix}:recheck:structured_output:v2`) || marker?.stage === 'rechecking')) stage = 'rechecking'
   else if (marker?.outline_key === outlineKey && ['reviewing', 'repairing', 'rechecking'].includes(String(marker.stage))) stage = marker.stage as OutlineReviewStage
   if (!stage) return undefined
-  const outputKey = stage === 'rechecking' ? `${prefix}:recheck:structured_output:v1`
-    : stage === 'repairing' ? `${prefix}:repair:structured_output:v1` : `${prefix}:report:structured_output:v1`
-  return { outlineKey, stage, delivery_pending: pendingOutlineDelivery(steps[outputKey]) }
+  const outputKey = `${prefix}:${stage === 'rechecking' ? 'recheck' : stage === 'repairing' ? 'repair' : 'report'}:structured_output`
+  return { outlineKey, stage, delivery_pending: pendingOutlineDelivery(steps[`${outputKey}:v1`]) || pendingOutlineDelivery(steps[`${outputKey}:v2`]) }
 }
 export function assertOutlineDeliveryResolved(checkpoint: unknown): void {
   if (!pendingOutlineDelivery(checkpoint)) return

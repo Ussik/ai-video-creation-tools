@@ -29,3 +29,35 @@ test('cancellation preserves complete units and never dispatches the next unit',
     generate: async id => { calls.push(id); return id }, validate: (value,id) => { if (id === 'a') queueMicrotask(() => controller.abort()); return value } }))
   assert.deepEqual(calls, ['a'])
 })
+
+test('independent locations overlap and resume retains a sibling that finishes after failure', async () => {
+  const steps = createGenerationSteps()
+  const bank = Promise.withResolvers<void>()
+  const firstPage = Promise.withResolvers<void>()
+  const bothStarted = Promise.withResolvers<void>()
+  const calls: string[] = []
+  let fail = true
+  const run = () => executeGenerationUnits({
+    identity: 'locations', units: ['village/1', 'village/2', 'bank/1', 'station/1'], steps,
+    concurrency: 2, predecessor: id => id === 'village/2' ? 'village/1' : undefined,
+    label: id => id,
+    generate: async (id, completed) => {
+      calls.push(id)
+      if (id === 'bank/1') { bothStarted.resolve(); await bank.promise }
+      if (id === 'village/1' && fail) { await firstPage.promise; throw new Error('disconnected') }
+      if (id === 'village/2') assert.equal(completed.get('village/1'), 'village/1')
+      return id
+    }, validate: value => String(value),
+  })
+  const pending = assert.rejects(run(), /disconnected/)
+  assert.deepEqual(calls, ['village/1', 'bank/1'])
+  await bothStarted.promise
+  firstPage.resolve()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  bank.resolve()
+  await pending
+  assert.deepEqual(calls, ['village/1', 'bank/1'])
+  fail = false
+  assert.deepEqual([...await run()].map(([id]) => id), ['village/1', 'village/2', 'bank/1', 'station/1'])
+  assert.equal(calls.filter(id => id === 'bank/1').length, 1)
+})

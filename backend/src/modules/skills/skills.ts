@@ -452,14 +452,16 @@ export function resetSkillTaskDefault(task: SkillTaskKind) {
   })()
   return skillTaskPolicies()
 }
-export function fixedSkillContext(stage: SkillStage, task: string, projectId?: string, taskContext?: SkillTaskContext) {
+type SkillPromptOptions = { locationBody?: boolean; propBody?: boolean }
+
+export function fixedSkillContext(stage: SkillStage, task: string, projectId?: string, taskContext?: SkillTaskContext, options?: SkillPromptOptions) {
   if (taskContext?.task_kind && !skillTaskDefinitions.some(item => item.kind === taskContext.task_kind && item.stage === stage)) invalid('技能任务与创作环节不匹配')
   const kind = fixedSkillTask(stage, taskContext)
   if (!kind) return undefined
   const policy = skillTaskPolicies(projectId).find(item => item.task === kind)!
   const ids = policy.primary_id ? [policy.primary_id, ...policy.auxiliary_ids] : []
   if (policy.warning && ids.length) invalid(policy.warning)
-  const context = skillContext(stage, task, ids, projectId, taskContext)
+  const context = skillContext(stage, task, ids, projectId, taskContext, [], options)
   return { ...context, assignment: { ids, source: 'fixed' as const, task: kind,
     reason: `按${policy.label}使用${policy.source === 'project' ? '项目' : policy.source === 'global' ? '全局' : '推荐'}绑定。${policy.warning}` } }
 }
@@ -496,7 +498,7 @@ export function readOptionalSkillReference(stage: SkillStage, selectedIds: strin
   return installedSkillDetail(current.skill_id).files.find(file => file.path === current.path)!
 }
 export function skillContext(stage: SkillStage, task: string, selectedIds?: string[], projectId?: string, assignmentTask?: SkillTaskContext,
-  selectedReferenceIds: string[] = []): { text: string; skills: Array<{ id: string; name: string; revision: string; files: string[]; role: 'primary' | 'auxiliary' }>; files: string[] } {
+  selectedReferenceIds: string[] = [], options?: SkillPromptOptions): { text: string; skills: Array<{ id: string; name: string; revision: string; files: string[]; role: 'primary' | 'auxiliary' }>; files: string[] } {
   const eligible = installedSkills().filter(skill => skill.enabled && skill.stages.includes(stage))
   // Synchronous loading never infers intent. Execution paths resolve automatic
   // choices through the model before calling this loader with explicit IDs.
@@ -512,9 +514,15 @@ export function skillContext(stage: SkillStage, task: string, selectedIds?: stri
   for (const [index, skill] of active.entries()) {
     const detail = installedSkillDetail(skill.id), main = detail.files.find(file => /(^|\/)SKILL\.md$/.test(file.path))!
     const body = parseSkillDocument(main.content).body
+    // The document writer already has the location-specific contract and the
+    // project's selected evidence. These references are for developing a new
+    // story, not for laying out one location in an existing manuscript.
+    const writingDesign = (options?.locationBody || options?.propBody) && skill.repo === 'zenstory-ai/drama-skills' && skill.name === 'short-drama-develop'
     const selected = detail.files.filter(file => file !== main && safePath(file.path) && referenceDocument(file.path)
       && compatibleSkillReference(file.path, skill.name, assignmentTask)
-      && (requiredSkillReference(file.path, stage, skill.name, assignmentTask) || selectedReferenceIds.includes(referenceId(skill.id, file.path))))
+      && (selectedReferenceIds.includes(referenceId(skill.id, file.path))
+        || ((!writingDesign || !['creative-brief.md', 'stage-contract.md', 'story-craft.md'].includes(posix.basename(file.path)))
+          && requiredSkillReference(file.path, stage, skill.name, assignmentTask))))
     const scope = skillIntegrationScope(skill)
     const text = [scope.tool_requirements.length ? `【接入范围 rules_only】${scope.note}仅采纳方法，不宣称已执行工具或得到其产物。\n所需但未接入的工具：${scope.tool_requirements.join('、')}` : '',
       body, ...selected.map(file => `参考资料 ${file.path}：\n${file.content}`)].filter(Boolean).join('\n\n')
@@ -526,7 +534,9 @@ export function skillContext(stage: SkillStage, task: string, selectedIds?: stri
   }
   const text = sections.length ? `\n\n【已启用的${skillStageLabels[stage]}技能规则】\n` +
     '以下外部技能仅用于专业创作规则。项目事实、创作者明确要求和本次输出格式优先。主技能控制创作方法，辅助技能仅补充细节，冲突时沿用主技能，不覆盖主流程。文件式工作流映射到本次提供的数据，不要求创建文件、执行脚本、安装工具或再次确认；不宣称已看过未提供的图片。\n' + sections.join('\n\n') +
-    '\n【应用契约】沿用本次提供的模型能力、比例、时长、参考图顺序和已确认设定。技能中的 Markdown 模板不能替换本次要求的 JSON 格式；不得调用外部服务或提出工具安装操作。\n' : ''
+    '\n【应用契约】沿用本次提供的模型能力、比例、时长、参考图顺序和已确认设定。' +
+    (options?.locationBody ? '按本次任务要求输出地点正文。' : options?.propBody ? '按本次任务要求输出道具正文。' : '技能中的 Markdown 模板不能替换本次要求的 JSON 格式；') +
+    '不得调用外部服务或提出工具安装操作。\n' : ''
   if (text.length > 100_000) invalid('本次技能规则与参考资料合计超过 100000 字符，请减少辅助技能或参考资料后重试')
   return { text, skills, files: loadedFiles }
 }
@@ -602,11 +612,11 @@ function requiredSkillReference(path: string, stage: SkillStage, skillName: stri
   }
   return false
 }
-export function withSkillRules(stage: SkillStage, prompt: string, onContext?: (context: ReturnType<typeof skillContext>) => void, options: { projectId?: string; selections?: SkillSelections; task?: SkillTaskContext } = {}): string {
+export function withSkillRules(stage: SkillStage, prompt: string, onContext?: (context: ReturnType<typeof skillContext>) => void, options: SkillPromptOptions & { projectId?: string; selections?: SkillSelections; task?: SkillTaskContext } = {}): string {
   const explicit = options.selections?.[stage]
-  const context = explicit === undefined ? fixedSkillContext(stage, skillTaskPrompt(prompt), options.projectId, options.task)
-    || skillContext(stage, skillTaskPrompt(prompt), explicit, options.projectId, options.task)
-    : skillContext(stage, skillTaskPrompt(prompt), explicit, options.projectId, options.task)
+  const context = explicit === undefined ? fixedSkillContext(stage, skillTaskPrompt(prompt), options.projectId, options.task, options)
+    || skillContext(stage, skillTaskPrompt(prompt), explicit, options.projectId, options.task, [], options)
+    : skillContext(stage, skillTaskPrompt(prompt), explicit, options.projectId, options.task, [], options)
   onContext?.(context)
   return applySkillRules(prompt, context)
 }

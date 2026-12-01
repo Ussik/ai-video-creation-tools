@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
 import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
-import type { OutputContract } from '../src/modules/generation/model-output.js'
-import { generateSourceMapOutput } from '../src/modules/script/script-source-map-output.js'
+import { initialStructuredOutputRequest, type OutputContract } from '../src/modules/generation/model-output.js'
+import { generateSourceMapOutput, sourceMapOutputPrompt } from '../src/modules/script/script-source-map-output.js'
 import { resolveSourceSections, scriptSourcePassages, sourceMapSchema, sourceSectionRanges, workPassages } from '../src/modules/script/script-source-map.js'
 
 type Checkpoint = NonNullable<NonNullable<ScriptSourceAnalysis['work']>[number]['output_checkpoint']>
@@ -70,9 +70,11 @@ test('a fresh helper resumes durable directory items after a later continuation 
     if (contract!.name === 'script_source_map') { wholeCalls++; throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length') }
     assert.equal(contract!.name, 'script_source_map_page')
     if (++pageCalls === 2) throw interruption
-    return JSON.stringify({ items: [sections[1]], complete: false })
+    return JSON.stringify({ items: JSON.stringify([sections[1]]) })
   }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue === interruption)
   const restored = store.saved()
+  assert.equal(restored.continuation_floor, facts[0]!.id)
+  delete restored.continuation_floor // Simulate a checkpoint saved before the floor was persisted.
   assert.deepEqual(savedItems(restored), sections.slice(0, 2))
   assert.equal(restored.raw, undefined, 'an incomplete full response is never stored as a complete candidate')
   const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
@@ -179,4 +181,21 @@ test('a truncated continuation normalizes supported aliases in closed items befo
   assert.equal(pageCalls, 2)
   assert.deepEqual(result.sections, expected)
   assert.equal(resolveSourceSections(result, selected).problems.length, 0)
+})
+
+test('replays a complete saved directory response with bare speech quotes inside text fields', async () => {
+  const store = storage()
+  const response = structuredClone(sections)
+  response[0]!.summary = '林舟说："钥匙找到了",随后转身。'
+  response[0]!.open_threads = ['他所说"钥匙"的来历']
+  const malformed = JSON.stringify({ sections: response }, null, 2).replaceAll('\\\"', '"')
+  store.checkpoint.input_hash = initialStructuredOutputRequest('script_source_map', sourceMapSchema, sourceMapOutputPrompt(prompt)).input_hash
+  store.checkpoint.raw = malformed
+  store.checkpoint.original_raw = malformed
+  const result = await generateSourceMapOutput(prompt, selected, async () => assert.fail('saved response must be recovered locally'), {
+    signal: signal(), checkpoint: store.checkpoint, persist: store.persist, localRepairOnly: true,
+  })
+  assert.deepEqual(result.sections, response)
+  assert.equal(store.checkpoint.original_raw, malformed)
+  assert.equal(store.checkpoint.syntax_repair?.escape_offsets.length, 4)
 })

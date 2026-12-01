@@ -142,13 +142,16 @@ test('a complete outline locks timing and dialogue while each expansion contains
   assert.deepEqual(f.progress, [
     { phase: 'outline', completed_shots: 0, total_shots: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 0, total_shots: 4, recovery: 'none' },
+    { phase: 'shots', completed_shots: 0, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 2, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 0, recovery: 'none' },
+    { phase: 'shots', completed_shots: 2, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 2, recovery: 'none' },
     { phase: 'shots', completed_shots: 3, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 2, recovery: 'none' },
+    { phase: 'shots', completed_shots: 3, total_shots: 4, current_scene_id: 'scene-b', current_shot_index: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 4, total_shots: 4, current_scene_id: 'scene-b', current_shot_index: 0, recovery: 'none' },
   ])
 })
 
-test('a stream reset retries only its batch, then explicit recovery reuses the validated outline and earlier shots', async () => {
+test('a terminal stream error preserves the validated outline and earlier shots for explicit recovery', async () => {
   const f = fixture()
   f.options.generate = async (prompt, contract) => {
     const value = f.reply(prompt, contract)
@@ -160,7 +163,7 @@ test('a stream reset retries only its batch, then explicit recovery reuses the v
     return JSON.stringify(value)
   }
   await assert.rejects(generateStoryboardPlanningBatches(f.options), /upstream stream disconnected/)
-  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1', 'scene-a:2', 'scene-a:2'])
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1', 'scene-a:2'])
   assert.equal(Object.keys(f.steps).length, 2, 'incomplete transport text is never checkpointed')
   assert.equal(f.finalized(), 0)
   const resumed = fixture(structuredClone(f.steps))
@@ -170,15 +173,14 @@ test('a stream reset retries only its batch, then explicit recovery reuses the v
   assert.equal(resumed.finalized(), 1)
 })
 
-test('invalid duplicate, reordered and foreign-scene batches never become checkpoints', async t => {
-  for (const mode of ['duplicate', 'reordered', 'foreign'] as const) await t.test(mode, async () => {
+test('invalid duplicate and foreign-scene batches never become checkpoints', async t => {
+  for (const mode of ['duplicate', 'foreign'] as const) await t.test(mode, async () => {
     const f = fixture()
     f.options.generate = async (prompt, contract) => {
       const value = f.reply(prompt, contract)
       if ('shots' in value) {
         if (mode === 'foreign') value.scene_id = 'unselected-scene'
-        else if (mode === 'duplicate') value.shots[1]!.shot_index = value.shots[0]!.shot_index
-        else value.shots.reverse()
+        else value.shots[1]!.shot_index = value.shots[0]!.shot_index
       }
       return JSON.stringify(value)
     }
@@ -188,6 +190,20 @@ test('invalid duplicate, reordered and foreign-scene batches never become checkp
     assert.equal(f.calls.length, mode === 'foreign' ? 3 : 2,
       mode === 'foreign' ? 'schema rejection may use the single bounded format correction' : 'business validation stops the rejected batch without a format correction')
   })
+})
+
+test('fresh batches with the correct shot identities are saved in outline order', async () => {
+  const f = fixture()
+  const expected = await generateStoryboardPlanningBatches(f.options)
+  const reversed = fixture()
+  reversed.options.generate = async (prompt, contract) => {
+    const value = reversed.reply(prompt, contract)
+    if ('shots' in value) value.shots.reverse()
+    return JSON.stringify(value)
+  }
+  assert.deepEqual(await generateStoryboardPlanningBatches(reversed.options), expected)
+  const retained = reversed.steps[savedBatchKey(reversed.steps, 'scene-a', 0)] as { shots: Array<{ shot_index: number }> }
+  assert.deepEqual(retained.shots.map(shot => shot.shot_index), [0, 1])
 })
 
 test('even a relaxed expansion schema cannot overwrite locked outline fields', async () => {
@@ -278,17 +294,42 @@ test('single-shot expansion reuses a validated outline and never replays a compl
   const options = { ...f.options, batchSize: 1 as const, structuralRepair: true, generate: async (prompt: string, contract?: any) => {
     const result = f.reply(prompt, contract)
     calls.push(f.calls.at(-1)!)
-    if (calls.at(-1) === 'scene-a:1') throw new Error('offline expansion stopped')
+    if (calls.at(-1) === 'scene-a:1') {
+      throw Object.assign(new TextProviderError('Upstream request failed', true, 'api_error', 200), {
+        delivery: 'accepted', responseTerminated: true,
+      })
+    }
     if (contract?.name === 'storyboard_scene_plan') assert.match(prompt, /anchors、blocking、axis、dramatic_progression、sound/)
     else assert.equal((result as any).shots.length, 1)
     return JSON.stringify(result)
   } }
-  await assert.rejects(generateStoryboardPlanningBatches(options), /offline expansion stopped/)
+  await assert.rejects(generateStoryboardPlanningBatches(options), /Upstream request failed/)
   assert.deepEqual(calls, ['outline', 'scene-a:0', 'scene-a:1'])
   const resumed = fixture(structuredClone(f.steps))
-  const result = await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1 })
+  const result = await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1, structuralRepair: true })
   assert.deepEqual(resumed.calls, ['scene-a:1', 'scene-a:2', 'scene-b:0'])
   assert.equal(result.scenes.flatMap(scene => scene.shots).length, 4)
+})
+
+test('single-shot expansion with an unterminated response preserves dispatch intent across resumes', async () => {
+  const f = fixture()
+  const options = { ...f.options, batchSize: 1 as const, structuralRepair: true,
+    async generate(prompt: string, contract?: Parameters<StructuredGenerator>[1]) {
+      const value = f.reply(prompt, contract)
+      if (f.calls.at(-1) === 'scene-a:1') {
+        throw Object.assign(new TextProviderError('stream disconnected', true, 'stream_read_error', 200), {
+          delivery: 'output_started', raw_output: '{"scene_id":"scene-a","shots":[',
+        })
+      }
+      return JSON.stringify(value)
+    },
+  }
+  await assert.rejects(generateStoryboardPlanningBatches(options), { code: 'structured_initial_delivery_pending' })
+  const resumed = fixture(structuredClone(f.steps))
+  await assert.rejects(generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1, structuralRepair: true }),
+    { code: 'structured_initial_delivery_pending' })
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0', 'scene-a:1'])
+  assert.deepEqual(resumed.calls, [])
 })
 
 test('single-shot recovery validates legacy pairs and retains every paid shot without a model request', async () => {

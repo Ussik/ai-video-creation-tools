@@ -41,15 +41,21 @@ export function visualProfilePreparationState(input: {
           next_action: '检查保留的原答和具体单元；仅刷新或再次点击不会增加纠正额度。' }),
       })
     },
-    async rules(resolve: () => Promise<Rules>, cachedOnly = false): Promise<Rules> {
+    async rules(resolve: () => Promise<Rules>, cachedOnly = false, previousNamespace?: string): Promise<Rules> {
       current()
-      const cached = store.read().steps.rules?.value as Rules | undefined
+      const previous = previousNamespace && { ...identity, namespace: previousNamespace }
+      const currentRules = store.read().steps.rules
+      const cached = (currentRules || (previous ? generationUnitStore(input.projectId,
+        `visual-preparation:${creativeInputHash(previousNamespace)}`, previous).read().steps.rules : undefined))?.value as Rules | undefined
       if (cached) {
         try {
           const refs = 'reference_assignment' in cached ? (cached.reference_assignment as { ids: string[] }).ids : []
           const rebuilt = skillContext('visual_assets', applySkillRules(input.task, { text: '', skills: [], files: [] }), cached.assignment.ids,
             input.projectId, { purpose: 'create' }, refs)
-          if (rebuilt.text === cached.text && creativeInputHash(rebuilt.skills) === creativeInputHash(cached.skills) && creativeInputHash(rebuilt.files) === creativeInputHash(cached.files)) return structuredClone(cached)
+          if (rebuilt.text === cached.text && creativeInputHash(rebuilt.skills) === creativeInputHash(cached.skills) && creativeInputHash(rebuilt.files) === creativeInputHash(cached.files)) {
+            if (!currentRules) store.save({ steps: { rules: { input_hash: creativeInputHash(identity), value: cached } } })
+            return structuredClone(cached)
+          }
         } catch { /* A failed reconstruction never supplies rules for generation. */ }
       }
       if (cachedOnly) throw Object.assign(new Error('本次续跑缺少可精确复用的技能记录，请先核对原任务配置；未重新选择技能或调用模型。'), {

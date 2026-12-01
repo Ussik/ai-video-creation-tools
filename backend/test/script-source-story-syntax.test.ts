@@ -6,7 +6,8 @@ import { generateStructuredOutput, type StructuredOutputCheckpoint } from '../sr
 import { reasonedQuotedLineRepair, recoverUniqueQuotedLines } from '../src/modules/generation/model-output-syntax-repair.js'
 import { synthesizeSourceStory } from '../src/modules/script/script-source-story.js'
 import { compactSourceStoryMaterials } from '../src/modules/script/script-source-story-parts.js'
-import { sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
+import { retryableSourceStoryKeys, sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
+import { createAutomaticOutputRecovery } from '../src/modules/generation/automatic-output-recovery.js'
 import { sourceAnalysisFixture } from './fixtures/script-source-analysis.js'
 
 const threadsSchema = z.object({ threads: z.array(z.object({ setup: z.string(), payoff: z.string().nullable(), section_ids: z.array(z.number()) }).strict()) }).strict()
@@ -69,7 +70,9 @@ test('partitioned synthesis saves recovered threads and audits through the actua
     if (input.evidence_input) { assert.equal(input.source.content, undefined); assert.ok(input.evidence_input.source_ranges.length) }
     else assert.equal(input.source.content, source.content)
     if (input.part.kind === 'threads') {
-      const value = { threads: [{ setup: '主角持有"照夜剑"。', payoff: '终局以"照夜剑"斩敌。', section_ids: [input.part.section_ids[0]] }] }
+      assert.equal(input.complete_source, false)
+      assert.ok(input.evidence_input.source_ranges.reduce((sum: number, range: { length: number }) => sum + range.length, 0) < source.content.length)
+      const value = { threads: [{ setup: '主角持有"照夜剑"。', payoff: '终局以"照夜剑"斩敌。', section_ids: [input.part.section_ids[0]], primary_section_id: input.part.section_ids[0] }] }
       return JSON.stringify(value, null, 2).replaceAll('\\"', '"')
     }
     return sourceAnalysisFixture(prompt)!
@@ -78,7 +81,63 @@ test('partitioned synthesis saves recovered threads and audits through the actua
   assert.ok(state.story_syntax_repairs?.some(item => item.task_key.startsWith('threads:')))
   assert.deepEqual(state.sections, sections)
   assert.equal(calls, total)
-  assert.equal(policy, 'source-story-v7')
+  assert.equal(policy, 'source-story-v8')
+})
+
+test('a scoped thread batch can request and cite its distant payoff', async () => {
+  const { state, source } = fixture()
+  const last = state.sections.length - 1
+  let calls = 0
+  await synthesizeSourceStory(state, async prompt => {
+    const marker = '【全剧整合资料】\n'
+    const input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
+    if (input.part.key !== 'threads:0') return sourceAnalysisFixture(prompt)!
+    const read: number[] = input.evidence_input.selected_section_ids
+    if (++calls === 1) {
+      assert.ok(!read.includes(last))
+      return JSON.stringify({ needs_section_ids: [last], reason: '核对末集回收' })
+    }
+    assert.ok(read.includes(last))
+    return JSON.stringify({ threads: [{ setup: '主角持剑。', payoff: '终局以剑斩敌。', section_ids: [0, last], primary_section_id: 0 }] })
+  }, () => {}, new AbortController().signal, undefined, undefined, source)
+  assert.equal(calls, 2)
+  assert.ok(state.story?.threads.some(item => item.section_ids.includes(last) && item.primary_section_id === 0))
+})
+
+test('a retry selects settled format failures and stops when any sibling outcome is unknown', () => {
+  const { state } = fixture()
+  state.status = 'failed'
+  state.automatic_recovery = createAutomaticOutputRecovery()
+  state.story_work = { input_hash: 'saved', tasks: [
+    { key: 'overview', result: { summary: 'saved' } },
+    { key: 'threads:0', execution: { status: 'failed' }, failure: { code: 'model_json_syntax', message: '格式错误' } },
+    { key: 'uncertainties:0', execution: { status: 'blocked' } },
+  ] }
+  assert.deepEqual(retryableSourceStoryKeys(state), ['threads:0'])
+  state.story_work.tasks.push({ key: 'threads:1', output_candidate: {
+    context_hash: 'pending', checkpoint: { initial_started: { input_hash: 'pending' } },
+  } })
+  assert.deepEqual(retryableSourceStoryKeys(state), [])
+})
+
+test('a content coverage failure schedules the failed character batch for fresh generation', () => {
+  const { state } = fixture()
+  state.status = 'failed'
+  state.automatic_recovery = createAutomaticOutputRecovery()
+  state.story_work = { input_hash: 'saved', tasks: [
+    { key: 'overview', result: { summary: 'saved' } },
+    { key: 'characters:0', execution: { status: 'failed' },
+      failure: { code: 'source_character_coverage_missing', message: '遗漏目录人物：沈渡' },
+      output_candidate: { context_hash: 'candidate', checkpoint: { input_hash: 'candidate', raw: '{"characters":[]}' } } },
+    { key: 'characters:1', result: { characters: [] } },
+  ] }
+  assert.deepEqual(retryableSourceStoryKeys(state), ['characters:0'])
+  state.story_work.tasks[1]!.failure = { message: '领域校验未通过', code: 'fixture_new_validator', rejected_response: true }
+  assert.deepEqual(retryableSourceStoryKeys(state), ['characters:0'])
+  state.story_work.tasks.push({ key: 'fact_verify:pending', output_candidate: {
+    context_hash: 'pending', checkpoint: { initial_started: { input_hash: 'pending' } },
+  } })
+  assert.deepEqual(retryableSourceStoryKeys(state), [])
 })
 
 test('compact context is a new projection, preserves locator facts and excludes quarantined knowledge', () => {

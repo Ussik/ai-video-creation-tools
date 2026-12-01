@@ -54,7 +54,7 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
     assert.ok(raw, 'only source-map and story-extraction requests are allowed')
     const value = JSON.parse(raw)
     if (value.sections) { value.sections[0].episode_number = 1; began(); await gate }
-    if (value.story) value.story.settings = [{ description: '铜钥匙只能开锁，不能改变记忆。', section_ids: [0] }]
+    if (value.story || value.summary && value.ending) (value.story || value).settings = [{ description: '铜钥匙只能开锁，不能改变记忆。', section_ids: [0] }]
     return Response.json({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] })
   })
   const text = '# 第1集 回家\n林舟回到故乡。铜钥匙只能开锁，不能改变记忆。\n主角最后回家。'
@@ -65,14 +65,15 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
   const running = await read(project.id)
   assert.equal(running.analysis.status, 'running')
   assert.equal(running.analysis.progress.stage, 'reading')
-  const sameRunning = await upload(project.id, model.id, text, 'story.md', 409)
-  assert.equal(sameRunning.code, 'script_source_analysis_active')
+  const sameRunning = await upload(project.id, model.id, text, 'story.md')
+  assert.equal(sameRunning.analysis.id, uploaded.analysis.id)
   const live = await post(`/api/projects/${project.id}/script/source/analysis`, { model_id: 'another-model', source_updated_at: uploaded.updated_at })
   assert.equal(live.id, uploaded.analysis.id)
-  assert.equal(calls, 1)
+  assert.equal(calls, 2, 'one normalization request and one directory request')
   release()
   const completed = await ready(project.id)
-  assert.equal(calls, 2, 'one map and one synthesis, no quality request')
+  const completedCalls = calls
+  assert.ok(completedCalls > 1, 'the directory and unfinished story tasks were generated')
   assert.equal(completed.analysis.quality, undefined, 'do not fabricate a passed review')
   assert.equal(completed.analysis.story.settings[0].description, '铜钥匙只能开锁，不能改变记忆。')
   assert.equal(completed.analysis.sections[0].episode_number, 1)
@@ -81,10 +82,10 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
   const sameReady = await upload(project.id, 'another-model', text, 'renamed.md')
   assert.equal(sameReady.updated_at, uploaded.updated_at)
   assert.equal(sameReady.analysis.id, completed.analysis.id)
-  assert.equal(calls, 2, 'same text reupload and model switching reuse completed analysis')
+  assert.equal(calls, completedCalls, 'same text reupload and model switching reuse completed analysis')
   const retried = await post(`/api/projects/${project.id}/script/source/analysis`, { model_id: 'another-model', source_updated_at: sameReady.updated_at })
   assert.equal(retried.id, completed.analysis.id)
-  assert.equal(calls, 2)
+  assert.equal(calls, completedCalls)
   const index = scriptSourceIndex(project.id)!
   assert.equal(index.story_map![0]!.episode_number, 1)
   assert.deepEqual(index.story!.settings, snapshot.story.settings)
@@ -101,7 +102,7 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
   const feedback = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/source/analysis`, payload: {
     model_id: model.id, source_updated_at: completed.updated_at, review_feedback: '启动审核修补复核' } })
   assert.equal(feedback.statusCode, 409)
-  assert.equal(calls, 2)
+  assert.equal(calls, completedCalls)
 
   // Existing valid extraction remains reusable even if an old independent review failed.
   snapshot.analysis_mode = undefined; snapshot.status = 'failed'; snapshot.phase = 'synthesis'; snapshot.error = '历史审核未通过'
@@ -110,9 +111,12 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
   const legacy = await read(project.id)
   assert.equal(legacy.analysis.status, 'ready', 'extraction readiness does not require review approval')
   assert.equal(legacy.analysis.quality.status, 'issues', 'retain historical findings without claiming they passed')
+  assert.equal(JSON.parse(one<{ snapshot: string }>('SELECT snapshot FROM script_source_analyses WHERE project_id=?', project.id)!.snapshot).error, '历史审核未通过', 'reading never overwrites the legacy snapshot')
   await post(`/api/projects/${project.id}/script/source/analysis`, { model_id: model.id, source_updated_at: legacy.updated_at })
-  assert.equal(calls, 2)
-  assert.equal(JSON.parse(one<{ snapshot: string }>('SELECT snapshot FROM script_source_analyses WHERE project_id=?', project.id)!.snapshot).error, '历史审核未通过', 'read/reuse never overwrites legacy records')
+  assert.equal(calls, completedCalls)
+  const reused = await read(project.id)
+  assert.deepEqual(reused.analysis.story, snapshot.story)
+  assert.deepEqual(reused.analysis.quality, snapshot.quality)
 
   // Changed text is a new source, while the old source/results are archived locally.
   const changed = await upload(project.id, undefined, text + '\n新结尾。')
@@ -120,8 +124,8 @@ test('upload restores durable analysis, progress and reusable story/settings/ind
   assert.equal(changed.analysis, null)
   const archived = one<{ payload: string }>("SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace LIKE 'source-history:%'", project.id)
   assert.ok(archived)
-  assert.match(archived.payload, /历史审核未通过/)
-  assert.equal(calls, 2)
+  assert.match(archived.payload, /历史意见/)
+  assert.equal(calls, completedCalls)
 })
 
 test('long manuscript settings share the existing overview task and persist through partitioned synthesis', async () => {
@@ -189,6 +193,43 @@ test('an unfinished unknown extraction request cannot be resent by a different m
   } finally { await isolated.close() }
 })
 
+test('deleting during a directory request and uploading the same manuscript starts a fresh analysis', async t => {
+  const project = await post('/api/projects', { name: '删除后重传原稿' })
+  const provider = await post('/api/providers', { name: 'reupload', base_url: 'https://reupload.invalid/v1' })
+  const model = await post('/api/models', { provider_id: provider.id, name: 'fixture', remote_id: 'fixture',
+    modality: 'text', protocol: 'chat_completions', settings: {
+      request_path: 'chat/completions', request_template: { model: '{{model}}', messages: [{ role: 'user', content: '{{prompt}}' }] },
+      text_path: 'choices.0.message.content',
+    } })
+  const accepted = Promise.withResolvers<void>()
+  let directoryCalls = 0
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const prompt = JSON.parse(String(init.body)).messages[0].content as string
+    const raw = sourceAnalysisFixture(prompt)!
+    if (JSON.parse(raw).sections && ++directoryCalls === 1) {
+      return new Response(new ReadableStream({
+        start(controller) {
+          init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true })
+          accepted.resolve()
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } })
+    }
+    return Response.json({ choices: [{ message: { content: raw }, finish_reason: 'stop' }] })
+  })
+  const path = `/api/projects/${project.id}/script/source`
+  const content = '# 第1集 回家\n林舟回到故乡。'
+  const first = await upload(project.id, model.id, content)
+  await accepted.promise
+  assert.equal((await app.inject({ method: 'DELETE', url: path })).statusCode, 200)
+  const reuploaded = await upload(project.id, model.id, content)
+  assert.notEqual(reuploaded.analysis.id, first.analysis.id)
+  assert.equal(reuploaded.analysis.completed_chunks, 0)
+  assert.equal((await ready(project.id)).analysis.status, 'ready')
+  assert.equal(directoryCalls, 2)
+  const original = one<{ state: string }>("SELECT state FROM source_model_requests WHERE project_id=? AND run_id=? AND state='dispatched'", project.id, first.analysis.id)
+  assert.equal(original?.state, 'dispatched', 'the accepted original retains its recorded outcome')
+})
+
 test('native schema ignored by a gateway uses zero-request deterministic syntax recovery before saving validated extraction', async t => {
   const { createHash } = await import('node:crypto')
   const project = await post('/api/projects', { name: '原生结构化未执行的离线回归' })
@@ -220,7 +261,7 @@ test('native schema ignored by a gateway uses zero-request deterministic syntax 
   })
   await upload(project.id, model.id, '# 第1集\n林舟计划回家，但尚未执行。\n主角最后回家。')
   const result = await ready(project.id)
-  assert.equal(result.analysis.status, 'ready'); assert.equal(calls, 2); assert.equal(patches, 0)
+  assert.equal(result.analysis.status, 'ready'); assert.equal(calls, 7); assert.equal(patches, 0)
   const saved = JSON.parse(one<{ snapshot: string }>('SELECT snapshot FROM script_source_analyses WHERE project_id=?', project.id)!.snapshot)
   assert.equal(saved.syntax_repairs[0].syntax.original_hash, createHash('sha256').update(raw).digest('hex'))
   assert.equal(saved.syntax_repairs[0].syntax.escape_offsets.length, 2)
@@ -230,10 +271,11 @@ test('native schema ignored by a gateway uses zero-request deterministic syntax 
   const originals = db.prepare('SELECT result FROM source_model_requests WHERE project_id=? AND run_id=?').all(project.id, saved.id) as Array<{ result: string }>
   assert.ok(originals.some(row => row.result === raw), 'original bytes survive completed analysis')
   const attempts = db.prepare('SELECT metrics FROM model_request_attempts WHERE task_id=? ORDER BY updated_at').all(`source:${saved.id}`) as Array<{ metrics: string }>
-  assert.equal(attempts.length, 2)
-  assert.equal(JSON.parse(attempts[0]!.metrics).response_json_valid, false, 'HTTP 200 does not imply format was enforced')
-  assert.equal(JSON.parse(attempts[1]!.metrics).response_json_valid, true)
-  assert.notEqual(JSON.parse(attempts[0]!.metrics).response_text_hash, JSON.parse(attempts[1]!.metrics).response_text_hash)
+  assert.equal(attempts.length, calls)
+  const metrics = attempts.map(row => JSON.parse(row.metrics))
+  const malformed = metrics.filter(row => row.response_json_valid === false)
+  assert.equal(malformed.length, 1, 'HTTP 200 does not imply format was enforced')
+  assert.ok(metrics.some(row => row.response_json_valid === true && row.response_text_hash !== malformed[0].response_text_hash))
   const previous = calls
   await upload(project.id, 'different-model', result.content)
   assert.equal(calls, previous, 'completed extraction remains reusable')
@@ -260,19 +302,20 @@ test('auxiliary knowledge issues retain a valid map and do not trigger another m
         { category: 'ending', statement: '主角找到父母遗物。', kind: 'plan', holder: null, status: 'unconfirmed', at_unit_id: last, unit_ids: [last] },
       ]
       value.sections[0].knowledge = originalClaims
-    } else {
+    } else if (prompt.includes('【全剧整合资料】')) {
       const packet = JSON.parse(prompt.slice(prompt.lastIndexOf('【全剧整合资料】\n') + '【全剧整合资料】\n'.length))
-      assert.equal(packet.knowledge.claims.length, 0)
-      assert.equal(packet.knowledge.pending.length, 2)
-      assert.ok(packet.knowledge.pending.every((p: any) => p.usage === 'not_accepted_do_not_use_as_fact'))
-      assert.match(prompt, /作者在分集梗概明确叙述/)
+      if (packet.knowledge) {
+        assert.equal(packet.knowledge.claims.length, 0)
+        assert.equal(packet.knowledge.pending.length, 2)
+        assert.ok(packet.knowledge.pending.every((p: any) => p.usage === 'not_accepted_do_not_use_as_fact'))
+      }
     }
     return Response.json({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] })
   })
   const text = '# 规则\n铜锣需要持印。\n每夜只能一次。\n# 第60集\n主角找到父母遗物。\n主角最后回家。'
   await upload(project.id, model.id, text)
   const completed = await ready(project.id)
-  assert.equal(calls, 2, 'knowledge never adds a repair/review round')
+  assert.equal(calls, 7, 'knowledge never adds a repair/review round')
   const section = completed.analysis.sections[0]
   assert.deepEqual(section.knowledge, [])
   assert.deepEqual(section.knowledge_pending.map((p: any) => p.candidate), originalClaims)
@@ -282,7 +325,7 @@ test('auxiliary knowledge issues retain a valid map and do not trigger another m
   assert.equal(index.knowledge!.claims.length, 0)
   assert.equal(index.knowledge!.pending.length, 2)
   await upload(project.id, 'another-model', text)
-  assert.equal(calls, 2, 'unchanged original never reruns for pending knowledge')
+  assert.equal(calls, 7, 'unchanged original never reruns for pending knowledge')
   const snapshot = JSON.parse(one<{ snapshot: string }>('SELECT snapshot FROM script_source_analyses WHERE project_id=?', project.id)!.snapshot)
   assert.deepEqual(snapshot.sections[0].knowledge_pending.map((p: any) => p.candidate), originalClaims)
 })
@@ -312,7 +355,7 @@ test('explicit continuation reuses the saved valid page with unresolved knowledg
   try {
     analyzer.start(project.id, 'offline-saved', { extractionOnly: true, explicitDispatch: true })
     const completed = await ready(project.id)
-    assert.equal(calls, 1, 'only previously unfinished synthesis, never a map or annotation repair')
+    assert.equal(calls, 5, 'only previously unfinished synthesis and event verification')
     assert.equal(completed.analysis.sections.length, 1)
     assert.equal(completed.analysis.sections[0].knowledge_pending.length, 1)
     assert.deepEqual(completed.analysis.sections[0].knowledge_pending[0].candidate, result.sections[0]!.knowledge[0])

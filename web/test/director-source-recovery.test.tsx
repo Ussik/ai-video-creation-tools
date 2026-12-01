@@ -32,10 +32,6 @@ const analysis: ScriptSourceAnalysis = { id: 'analysis-1', source_version: 'sour
   total_chunks: 1, sections: [], updated_at: 'now', error: null,
   resume: { available: true, blocked: true, action: 'reconcile_request', message: '上次请求的最终结果待确认。' } }
 const source: ScriptSourceDocument = { project_id: detail.id, filename: '夜巡剧本.txt', content: '用于父路径恢复验收的已保存剧本。', updated_at: 'source-1', analysis }
-const conflictFacts = { version: 1, status: 'inconsistent', next: 'inspect_conflict', message: '检查点仍有未知请求，尚未获得完整回答。',
-  saved_response: false, checkpoint_unknown: true, ledger_unknown: 0, can_reconcile: true }
-const details = { analysis_id: analysis.id, source_updated_at: source.updated_at, model_id: model.id, cas_token: 'cas-1', local_active: false,
-  budget: { can_resume: false, grants: 0, max_grants: 3 }, blockers: [], reconciliation: conflictFacts }
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === label)
 const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) }) }
 
@@ -48,7 +44,7 @@ async function mount(t: TestContext, recovery: (path: string, init?: RequestInit
     requests.push({ path, method, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
     if (path.endsWith('/skills/defaults')) return Response.json({ policies: skillStageOptions.map(({ value: stage, label }) => ({ stage, label, primary_id: null, auxiliary_ids: [], source: 'global', warning: '', skills: [] })) })
     if (path.endsWith('/script/source')) return Response.json(typeof sourceValue === 'function' ? sourceValue() : sourceValue)
-    if (path.endsWith('/script/source/analysis') && method === 'POST') return recovery(path, init)
+    if ((path.endsWith('/script/source/analysis') || path.endsWith('/script/source/analysis/retry')) && method === 'POST') return recovery(path, init)
     if (path.endsWith('/script/source/analysis') && method === 'GET') return Response.json((typeof sourceValue === 'function' ? sourceValue() : sourceValue).analysis)
     if (path.endsWith('/request-recovery') || path.endsWith('/request-recovery/reconcile') || path.endsWith('/request-recovery/prepare')) return recovery(path, init)
     if (path.endsWith('/tools-state')) return Response.json({ draft: null, decisions: [] })
@@ -74,9 +70,9 @@ test('saved manuscript states show analysis progress without automatic dispatch 
         assert.ok(button('暂停分析'))
         assert.ok(view.container.querySelector('[aria-label="剧本分析状态"]'))
       } else if (status !== 'ready') {
-        assert.match(view.container.textContent!, /请求的最终结果尚未确认/)
+        assert.match(view.container.textContent!, /请求结果未知/)
         assert.equal(button('继续原稿分析'), undefined)
-        assert.ok(button('处理未完成请求'))
+        assert.ok(button('核对请求'))
       } else {
         assert.match(view.container.textContent!, /地图已就绪/)
       }
@@ -90,71 +86,45 @@ test('saved manuscript states show analysis progress without automatic dispatch 
 })
 
 
-test('unknown request details are actionable read-only and never restart a historical request', async t => {
-  const blocker = { id: 'unknown-1', scope: '原文读取', request_key: 'key', run_id: analysis.id,
-    updated_at: '2026-11-15T09:00:00Z', state: 'dispatched', delivery: 'unknown', local_request_id: 'local-id', upstream_request_id: 'provider-id', identity_binding: 'native' }
-  const view = await mount(t, () => Response.json({ ...details, blockers: [blocker] }))
+test('unknown requests use the same endpoint to reconcile without displaying a fresh run', async t => {
+  const view = await mount(t, path => {
+    assert.ok(path.endsWith('/analysis/retry'))
+    return Response.json(analysis)
+  })
   try {
-    assert.equal(view.requests.filter(r => r.path.includes('request-recovery')).length, 0)
-    await act(() => button('请求详情')!.click()); await settle()
-    assert.match(document.querySelector('[aria-label="原稿分析请求详情"]')!.textContent!, /provider-id/)
-    assert.match(document.querySelector('[aria-label="原稿分析请求详情"]')!.textContent!, /不会重新发送/)
-    await act(() => button('刷新请求详情')!.click()); await settle()
-    assert.equal(view.requests.filter(r => r.path.endsWith('/request-recovery')).length, 2)
     assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
-    assert.ok(button('故事大纲'))
-    assert.equal(view.container.querySelector('.sd-source-context-toggle')!.getAttribute('aria-expanded'), 'true')
-    assert.doesNotMatch(view.container.querySelector('.script-director-messages')!.textContent!, /审核|修补|复核|门槛/)
+    assert.equal(button('请求详情'), undefined)
+    await act(() => button('核对请求')!.click()); await settle()
+    assert.equal(document.querySelector('[role="dialog"]'), null)
+    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
+    assert.ok(button('核对请求'))
   } finally { await view.destroy() }
 })
 
-
-test('unknown extraction opens local reconciliation and an exact duplicate-usage choice, without resending', async t => {
-  const archived = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const, status: 'paused' as const,
-    story_progress: { completed: 4, total: 13, pending: [
-      { key: 'timeline:1', label: '事件与因果', scope_label: '批次 2', status: 'unknown_response' as const },
-      { key: 'timeline:2', label: '事件与因果', scope_label: '批次 3', status: 'unknown_response' as const },
-      { key: 'threads:0', label: '伏笔与回收', status: 'pending' as const },
-    ] } } }
-  const legacy = { analysis_id: analysis.id, cas_token: details.cas_token, client_action_id: 'exact-confirmation', workflow_id: 'local-workflow', max_model_requests: 2, saved_count: 4,
-    warning: '旧请求可能已计费，再次生成可能重复计费。' }
+test('a recoverable unknown request can resume after one explicit confirmation', async t => {
+  const cas = 'a'.repeat(64)
+  const legacy = { analysis_id: analysis.id, cas_token: cas, client_action_id: 'resume-action', workflow_id: 'workflow-1',
+    max_model_requests: 1, saved_count: 1, pending_items: [], warning: '重新请求可能产生重复费用' }
   const view = await mount(t, (path, init) => {
-    if (path.endsWith('/prepare')) {
-      const body = JSON.parse(String(init?.body))
-      assert.equal(body.decision, 'reconcile_local'); assert.equal(body.risk_confirmation, undefined)
-      return Response.json({ action_id: 'local-workflow', analysis: archived.analysis, reconciliation: conflictFacts,
-        recovery: { outcome: 'risk_required', phase: 'awaiting_risk', message: '本地没有完整回答；最终结果仍未知。', model_requests_started: false, legacy_resume: legacy, summary: { saved_count: 4, pending_items: [{label: '事件与因果', scope_label: '批次 2', status: 'unknown_response'}], reason: '部分请求未收到完整结果，继续前需确认可能产生的重复费用。' } } })
+    if (path.endsWith('/retry')) return Response.json({ ...analysis, retry_requires_confirmation: true })
+    if (init?.method === 'POST') {
+      assert.equal(path.endsWith('/request-recovery'), true)
+      assert.deepEqual(JSON.parse(String(init.body)), { analysis_id: analysis.id, cas_token: cas, client_action_id: legacy.client_action_id,
+        workflow_id: legacy.workflow_id, decision: 'abandon_and_resume', acknowledged_duplicate_risk: true })
+      return Response.json({ action_id: 'resumed', analysis: { ...analysis, id: 'resumed', status: 'queued' } })
     }
-    assert.equal(init?.method || 'GET', 'GET', 'no unknown request resend is authorized by inspecting')
-    return Response.json({ ...details, reconciliation: { ...conflictFacts, can_reconcile: true } })
-  }, archived)
+    return Response.json({ analysis_id: analysis.id, source_updated_at: source.updated_at, model_id: model.id, cas_token: cas,
+      local_active: false, budget: { can_resume: true }, blockers: [],
+      recovery_workflow: { action_id: legacy.workflow_id, client_action_id: 'check-action', analysis_id: analysis.id,
+        recovery: { outcome: 'risk_required', phase: 'awaiting_risk', message: legacy.warning, legacy_resume: legacy } } })
+  })
   try {
-    const card = view.container.querySelector('[aria-label="剧本分析状态"]')!
-    assert.equal(view.container.querySelectorAll('[aria-label="剧本分析状态"]').length, 1)
-    const welcome = view.container.querySelector('[data-message-id="welcome"]')!
-    assert.ok(welcome.compareDocumentPosition(card) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, 'source task follows welcome')
-    assert.match(card.textContent!, /请求结果未知/)
-    assert.match(card.textContent!, /已保存 4 项 \/ 当前计划 13 项/)
-    assert.doesNotMatch([...card.querySelectorAll('.sd-source-analysis-status, .sd-analysis-summary, .sd-analysis-note')].map(n => n.textContent).join(''), /当前任务|timeline:1|已暂停/)
-    await act(() => button('技术详情')!.click()); await settle()
-    const detailDialog = card.querySelector('.sd-analysis-details')!
-    assert.equal([...detailDialog.querySelectorAll('strong')].filter(n => n.textContent?.startsWith('事件与因果')).length, 1)
-    assert.match(detailDialog.textContent!, /批次 2、批次 3/)
-    assert.match(detailDialog.textContent!, /尚未执行/)
-    assert.equal(document.querySelector('[role="dialog"]'), null, 'technical details remain inline')
-    await act(() => button('技术详情')!.click())
-    await settle()
-    await act(() => { button('处理未完成请求')!.click(); button('处理未完成请求')!.click() }); await settle(); await settle()
-    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1, 'double click prepares once')
-    assert.ok(view.requests.find(r => r.path.endsWith('/prepare')))
-    assert.equal(button('核对本地保存回答'), undefined)
-    assert.equal(document.querySelector('[role="dialog"]'), null, 'preparation result stays in the card')
-    assert.match(card.textContent!, /部分请求未收到完整结果/)
-    await act(() => button('继续未完成项')!.click()); await settle()
-    assert.match(document.querySelector('[aria-label="确认恢复未完成项"]')!.textContent!, /已完成的4项会保留。部分请求未收到完整结果，重新请求可能产生重复费用。/)
-    assert.equal(document.querySelector('[role="dialog"] code'), null)
-    await act(() => button('暂不继续')!.click()); await settle()
-    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1, 'opening and cancelling a risk choice cannot resend')
+    await act(() => button('核对请求')!.click()); await settle()
+    assert.ok(document.querySelector('[role="dialog"]'))
+    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
+    await act(() => button('确认可能重复计费并恢复')!.click()); await settle()
+    assert.equal(view.requests.filter(r => r.method === 'POST').length, 2)
+    assert.ok(button('暂停分析'))
   } finally { await view.destroy() }
 })
 
@@ -167,11 +137,33 @@ test('safe user pause offers continuation while failure remains visibly distinct
     try {
       const card = view.container.querySelector('[aria-label="剧本分析状态"]')!
       assert.match(card.textContent!, status === 'paused' ? /已暂停/ : /分析失败/)
-      assert.ok(button('继续分析'))
+      assert.ok(button('重试'))
       assert.equal(button('处理未完成请求'), undefined)
       assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
     } finally { await view.destroy() }
   })
+})
+
+test('partial extraction retries the current analysis without a confirmation', async t => {
+  const archived: ScriptSourceDocument = { ...source, analysis: { ...analysis, analysis_mode: 'extract', phase: 'synthesis', completion: 'partial',
+    resume: { available: true, action: 'revalidate', message: '已保存回答' },
+    story_progress: { completed: 19, total: 21, can_retry: true, retryable_keys: ['threads:0'], pending: [
+      { key: 'threads:0', label: '伏笔与回收', status: 'saved_response', execution: 'failed', failure_code: 'source_evidence_selection_invalid', message: '补读编号无效' },
+      { key: 'overview', label: '全剧概览', status: 'pending' },
+    ] },
+  } }
+  const view = await mount(t, () => Response.json({ ...archived.analysis, id: 'retry-1', status: 'queued' }), archived)
+  try {
+    assert.match(view.container.textContent!, /部分完成/)
+    assert.match(view.container.textContent!, /补读编号无效/)
+    assert.equal(button('重新校验保存回答'), undefined)
+    await act(async () => button('重试')!.click())
+    assert.equal(document.querySelector('[role="dialog"]'), null)
+    const posts = view.requests.filter(r => r.method === 'POST')
+    assert.equal(posts.length, 1)
+    assert.equal(posts[0]?.path.endsWith('/analysis/retry'), true)
+    assert.deepEqual(posts[0]?.body, { analysis_id: analysis.id, source_updated_at: source.updated_at })
+  } finally { await view.destroy() }
 })
 
 
@@ -179,51 +171,15 @@ test('safe paused extraction continues through the normal analysis API with sour
   const archived = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const, status: 'paused' as const,
     pause_reason: 'user' as const, resume: { available: true, action: 'continue' as const, message: '复用完成项' } } }
   const view = await mount(t, (path, init) => {
-    assert.ok(path.endsWith('/script/source/analysis'))
-    assert.deepEqual(JSON.parse(String(init?.body)), { model_id: model.id, source_updated_at: source.updated_at })
+    assert.ok(path.endsWith('/script/source/analysis/retry'))
+    assert.deepEqual(JSON.parse(String(init?.body)), { analysis_id: analysis.id, source_updated_at: source.updated_at })
     return Response.json({ ...archived.analysis, status: 'queued' })
   }, archived)
   try {
-    await act(() => button('继续分析')!.click()); await settle()
+    await act(() => button('重试')!.click()); await settle()
     assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
     assert.ok(button('暂停分析'))
     assert.equal(view.requests.filter(r => r.path.includes('request-recovery')).length, 0)
-  } finally { await view.destroy() }
-})
-
-
-test('automatic local preparation adopts a newly arrived result without a fee dialog or generation', async t => {
-  const archived = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const } }
-  const view = await mount(t, (path, init) => {
-    if (path.endsWith('/prepare')) return Response.json({ action_id: 'local-only', analysis: { ...archived.analysis, status: 'ready', resume: undefined },
-      reconciliation: conflictFacts, recovery: { outcome: 'completed', phase: 'completed', message: '已完成本地校验', model_requests_started: false,
-        summary: { saved_count: 5, pending_items: [], reason: '已复用本地结果，原稿分析完成。' } } })
-    assert.equal(init?.method || 'GET', 'GET')
-    return Response.json(details)
-  }, archived)
-  try {
-    await act(() => button('处理未完成请求')!.click()); await settle(); await settle()
-    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
-    assert.match(view.container.textContent!, /原稿分析完成/)
-    assert.equal(document.querySelector('[role="dialog"]'), null)
-    assert.equal(button('继续未完成项'), undefined)
-  } finally { await view.destroy() }
-})
-
-test('a preparation with no recoverable range explains why and cannot offer a resend confirmation', async t => {
-  const archived = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const } }
-  const view = await mount(t, path => path.endsWith('/prepare') ? Response.json({ action_id: 'stopped', analysis: archived.analysis,
-    reconciliation: conflictFacts, recovery: { outcome: 'stopped', phase: 'stopped', message: 'private checkpoint diagnostic', model_requests_started: false,
-      summary: { saved_count: 4, pending_items: [{ label: '事件与因果', status: 'unknown_response' }], reason: '当前有多条未知请求，暂不能一次重新生成。' } } }) : Response.json(details), archived)
-  try {
-    await act(() => button('处理未完成请求')!.click()); await settle(); await settle()
-    const card = view.container.querySelector('[aria-label="剧本分析状态"]')!
-    assert.match(card.textContent!, /当前有多条未知请求/)
-    assert.doesNotMatch(card.querySelector('[aria-label="分析状态说明"]')!.textContent!, /checkpoint/)
-    assert.equal(button('继续未完成项'), undefined)
-    assert.equal(document.querySelector('[role="dialog"]'), null)
-    assert.ok(button('重新检查未完成项'))
-    assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
   } finally { await view.destroy() }
 })
 
@@ -234,14 +190,14 @@ test('local validation requiring a model offers one normal generation action wit
     story_progress: { completed: 10, total: 11, protected_keys: [], pending: [{ key: 'characters:1', label: '人物与身份', status: 'pending' as const }] },
     resume: { available: true, action: 'continue' as const, message: '继续只生成未派发内容。' } } }
   const view = await mount(t, (path, init) => {
-    assert.ok(path.endsWith('/script/source/analysis'))
-    assert.deepEqual(JSON.parse(String(init?.body)), { model_id: model.id, source_updated_at: source.updated_at })
+    assert.ok(path.endsWith('/script/source/analysis/retry'))
+    assert.deepEqual(JSON.parse(String(init?.body)), { analysis_id: analysis.id, source_updated_at: source.updated_at })
     return Response.json({ ...archived.analysis, status: 'queued' })
   }, archived)
   try {
     assert.equal(button('重新校验保存回答'), undefined)
     assert.match(view.container.querySelector('[aria-label="分析状态说明"]')!.textContent!, /会产生用量/)
-    await act(() => { button('继续生成未完成项')!.click(); button('继续生成未完成项')!.click() }); await settle()
+    await act(() => { button('重试')!.click(); button('重试')!.click() }); await settle()
     assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
     assert.equal(view.requests.some(r => /revalidate|request-recovery/.test(r.path)), false)
     assert.ok(button('暂停分析'))

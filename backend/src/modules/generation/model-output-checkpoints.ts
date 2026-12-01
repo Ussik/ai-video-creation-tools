@@ -39,6 +39,7 @@ export type StructuredOutputCheckpoint = {
   local_repair?: z.infer<typeof localRepairProgressSchema>
 }
 export type StructuredOutputPersistence = { checkpoint?: StructuredOutputCheckpoint; persistCheckpoint?: () => void; guardInitialDispatch?: boolean;
+  resumeTerminatedCorrection?: boolean;
   /** Code-owned historical initial contracts; completed bytes only, never dispatch. */
   completedInputs?: Array<{ schema: Record<string, unknown>; prompt: string }>;
   preserveInputIdentity?: boolean; freezeCorrection?: boolean; normalize?: (value: unknown) => unknown }

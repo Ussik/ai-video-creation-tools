@@ -1,3 +1,4 @@
+import { documentParagraphs } from './script-revision.js'
 import type { z } from 'zod'
 import type { Project } from '../../infrastructure/database/db.js'
 import { assertStyleVersion, projectVisualStyle } from '../visuals/project-visual-style.js'
@@ -26,11 +27,14 @@ export async function syncIntentVisualStyle(options: Options): Promise<{ generat
   const { intent, messages, script, signal, activity } = options
   const name = intent.settings_patch.visual_style?.trim()
   const source = intent.visual_style_source
-  if (!name || !source || !Number.isInteger(source.message_index) || source.message_index < 0 || source.message_index > 31 || !source.quote.trim()) return
+  if (!name || !source || !Number.isInteger(source.message_index) || source.message_index < 0 || source.message_index > 31) return
   let latestUserIndex = messages.length - 1
   while (latestUserIndex >= 0 && messages[latestUserIndex]!.role !== 'user') latestUserIndex--
   const message = messages[source.message_index]
-  if (source.message_index !== latestUserIndex || message?.role !== 'user' || !message.text.includes(source.quote)) return
+  if (source.message_index !== latestUserIndex || message?.role !== 'user') return
+  const quote = source.paragraph_index === undefined ? source.quote
+    : documentParagraphs(message.text, String(source.message_index))[source.paragraph_index]?.text
+  if (!quote?.trim() || !message.text.includes(quote)) return
 
   signal?.throwIfAborted()
   const args = {

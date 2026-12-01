@@ -4,8 +4,10 @@ import type { TextGenerationOptions } from '@video-studio/shared/models/task-rea
 import { visualProfileContent } from './visual-profile-content-cache.js'
 import { prepareVisualCoverage, isCoverageUnit } from './visual-coverage-workflow.js'
 import { visualProfilePreparationState } from './visual-profile-preparation-state.js'
+import { effectiveManuscriptContext } from '../script/script-source-versions.js'
 import type { CanvasUnitFailure } from '@video-studio/shared/api/contracts'
-import { assertVisualProfileLock, generateVisualProfileUnit } from './visual-profile-unit.js'
+import { assertVisualProfileLock, canvasProfileRequestOptions, generateVisualProfileUnit, isVisualProfileTransportFailure } from './visual-profile-unit.js'
+import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { createHash } from 'node:crypto'
 import { visualAnalysisFacts, visualScopeBlock } from './visual-profile-analysis-context.js'
 import { visualCatalogIssues, visualCatalogLocalRepair, validateVisualCatalogIdentity } from './visual-profile-catalog.js'
@@ -44,7 +46,7 @@ import { enrichExplicitReferenceBindings } from '@video-studio/shared/visuals/ex
 import { explicitReferenceProfiles } from './explicit-reference-context.js'
 import { persistResolvedVisualBindings, resolveShotVisualBindings, resolveVisualBinding, synchronizeProjectVisualBindings, synchronizeVisualProfileBindings,
   type VisualBindingReferenceSelection, type VisualBindingSyncMode } from './visual-binding-sync.js'
-import { canonicalizeCoverageObjects, referenceCoverageTargets, scopeVisualReferenceCoverage, validateVisualReferenceCoverage, visualReferenceCoverageInstructions, visualReferenceCoverageSchema } from './visual-reference-coverage.js'
+import { canonicalizeCoverageObjects, referenceCoverageTargets, scopeVisualReferenceCoverage, validateVisualReferenceCoverage, visualReferenceCoverageInstructions, visualReferenceCoverageSchema, visualCoverageReferenceSchema, visualCoverageReferences } from './visual-reference-coverage.js'
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { runCreativeWorkflowBudget } from '../generation/creative-workflow-budget.js'
@@ -775,7 +777,7 @@ export function autoConfirmGeneratedProfileBoard(job: Job): void {
   updateVisualProfile(profile.id, { board_asset_id: first.asset.id, expected_revision: profile.revision, expected_style_version: first.style.version }, { styleReview: 'automatic' })
 }
 
-export async function analyzeVisualProfiles(id: string, data: { reuse_validated_profiles?: boolean; retain_checkpoint?: boolean; restart?: boolean; require_visual_coverage?: boolean; model_id: string; text_generation_options?: TextGenerationOptions; scene_ids: string[]; skill_ids?: string[]; inherit_scene_references?: boolean; refresh_scene_ids?: string[]; design_id?: string | null; unit_keys?: string[]; skip_unit_keys?: string[]; retry_unit?: { unit_key: string; token: string }; retry_units?: Array<{ unit_key: string; token: string }>; run_id?: string; trusted_terminal_transport?: boolean }, context: {
+export async function analyzeVisualProfiles(id: string, data: { reuse_validated_profiles?: boolean; retain_checkpoint?: boolean; restart?: boolean; require_visual_coverage?: boolean; model_id: string; text_generation_options?: TextGenerationOptions; scene_ids: string[]; skill_ids?: string[]; inherit_scene_references?: boolean; refresh_scene_ids?: string[]; design_id?: string | null; unit_keys?: string[]; skip_unit_keys?: string[]; retry_unit?: { unit_key: string; token: string }; retry_units?: Array<{ unit_key: string; token: string }>; run_id?: string; checkpoint_run_id?: string; confirmed_coverage_corrections?: readonly string[] }, context: {
   script: (projectId: string) => { outline: string; characters: string; artifacts?: ScriptArtifact[]; scenes: ScriptScene[] };
   generateText: (projectId: string, modelId: string, prompt: string, contract?: OutputContract, signal?: AbortSignal) => Promise<string>;
   selectSkills?: CreationSkillSelector;
@@ -792,6 +794,10 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
   const script = context.script(id)
   const scenes = script.scenes.filter(scene => data.scene_ids.includes(scene.id))
   if (new Set(data.scene_ids).size !== data.scene_ids.length || scenes.length !== data.scene_ids.length) invalid('所选场次不属于当前项目或重复')
+  const manuscript = effectiveManuscriptContext(id)
+  const manuscriptEvidence = (sceneIds: readonly string[]) => manuscript?.forScenes(sceneIds) || ''
+  const generateWithManuscript = (text: string, contract?: OutputContract, sceneIds: readonly string[] = data.scene_ids) =>
+    context.generateText(id, data.model_id, text + manuscriptEvidence(sceneIds), contract, signal)
   const sceneDesigns = sceneVisualDesignIds(id, data.scene_ids, data.design_id)
   const domains = new Set(sceneDesigns.values())
   if (domains.size > 1) invalid('请分别整理不同设计方案的视觉设定')
@@ -809,6 +815,7 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
   const sourceIdentity = () => {
     const current = required<Project>('projects', id)
     return creativeInputHash({ project: { name: current.name, brief: current.brief, ratio: current.ratio }, script: context.script(id),
+    manuscript_version: effectiveManuscriptContext(id)?.version,
     style: projectVisualStyle(id), profiles: all('SELECT * FROM visual_profiles WHERE project_id=? AND design_id IS ? ORDER BY id', id, designId),
     shots: all<Shot>('SELECT * FROM shots WHERE project_id=? AND deleted_at IS NULL AND superseded_by IS NULL ORDER BY position, id', id).filter(shot => data.scene_ids.includes(shot.source_scene_id || '')) })
   }
@@ -850,11 +857,7 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
     (data.require_visual_coverage ? visualReferenceCoverageInstructions + '\n' : '') +
     storyboardReferenceBudgetInstructions() +
     `kind 只能取 character、location 或 prop。只输出合法 JSON：{"profiles":[{"draft_key":"本批唯一键","kind":"character","name":"对象名称","variant":"服装或状态版本","definition":"详细中文设定","view_requirements":"信息图视图与细节要求","scene_ids":["所用场次ID"],"shot_usage":[{"shot_id":"已规划镜头ID","usage":"both","reference_view":null}]}]${data.require_visual_coverage ? ',"visual_coverage":[{"scene_id":"所用场次ID","shot_id":"已规划镜头ID或null","source_excerpt":"该镜原文摘录","objects":[{"kind":"character","name":"对象名称","variant":"服装或状态版本","usage":"both","requires_profile":true,"reason":"该对象在画面中出现且需要保持外貌一致"}],"no_reference_reason":""}]' : ''}}。派生版本另外填写base_profile_id或base_draft_key以及state_delta；独立版本省略这三项。无已规划镜头时shot_usage为空数组。\n` +
-    `${projectStyleInstructions(projectVisualStyle(id))}\n固定视觉特征必须符合项目画风；旧档案若缺少画风说明，需要在草稿中补齐，不把材质描述变成写实渲染要求。\n` +
-    `项目：${project.name}；故事：${script.outline}\n已有档案：${JSON.stringify(all<VisualProfile>('SELECT * FROM visual_profiles WHERE project_id=? AND design_id IS ? ORDER BY kind, name, variant', id, designId).map(publicProfile))}\n` +
-    `剧本资料：${JSON.stringify(artifacts)}\n人物资料：${script.characters}\n选定场次：${JSON.stringify(scenes)}\n` +
-    `选定场次已规划镜头：${JSON.stringify(plannedShots)}`
-  const useCatalog = scenes.length >= 10 || prompt.length >= 60_000
+    `${projectStyleInstructions(projectVisualStyle(id))}\n固定视觉特征必须符合项目画风；旧档案若缺少画风说明，需要在草稿中补齐，不把材质描述变成写实渲染要求。\n`
   const savedProfiles = all<VisualProfile>('SELECT * FROM visual_profiles WHERE project_id=? AND design_id IS ? ORDER BY kind, name, variant', id, designId)
   const scopeEvidence = visualScopeBlock(scenes, scopedShots)
   const sceneHeadings = Object.fromEntries(scenes.map(scene => [scene.id, scene.heading || scene.id]))
@@ -879,26 +882,40 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
       : '已有档案的固定特征与视图说明原样沿用，不重复设计。\n') +
     projectStyleInstructions(projectVisualStyle(id)) + '\n' + visualProfileTextInstructions
   const existingIndex = savedProfiles.map(({ id, kind, name, variant, base_profile_id, state_delta }) => ({ id, kind, name, variant, base_profile_id, state_delta }))
+  const sceneAndShotContext = `\n选定场次：${JSON.stringify(scenes)}\n选定场次已规划镜头：${JSON.stringify(plannedShots)}`
+  // Preserve the existing input hash for saved inline drafts and pending runs.
+  const legacyPrompt = prompt + `项目：${project.name}；故事：${script.outline}\n已有档案：${JSON.stringify(savedProfiles.map(publicProfile))}\n` +
+    `剧本资料：${JSON.stringify(artifacts)}\n人物资料：${script.characters}` + sceneAndShotContext
+  const useCatalog = scenes.length >= 10 || legacyPrompt.length >= 60_000
+  const inlinePrompt = data.require_visual_coverage ? prompt + `项目：${project.name}\n相关故事事实：${facts}\n` +
+    `当前方案已有身份索引（不是出镜名单）：${JSON.stringify(existingIndex)}\n` +
+    `相关已确认档案（含基础关系）：${JSON.stringify(profileContext([...relevantProfiles.values()]))}` + sceneAndShotContext : legacyPrompt
   const catalogPrompt = `你是影视视觉设定总监。本步仅确定当前场次所需的共享对象、版本、场次关联与基础关系目录，只返回Schema中的profiles目录。\n` +
     `场次与镜头在以下范围数据中已提供，必须原样使用合法ID；每项scene_ids非空。由你根据镜头判断出现关系，无法确定不得编造；不输出完整视觉档案、逐镜用途或覆盖表，不输出解释和额外字段。\n` +
     scopeEvidence + '\n' + identityRules + '\n项目：' + project.name + '\n相关故事事实：' + facts +
     '\n当前方案已有身份索引（不是出镜名单）：' + JSON.stringify(existingIndex) + '\n相关已确认档案（只读）：' + JSON.stringify(profileContext([...relevantProfiles.values()]))
-  const generated = (stage: 'catalog' | 'profile' | 'coverage', evidence: string, rulesText: string, factsText: string, profilesText: string) =>
+  const generated = (stage: 'catalog' | 'profile' | 'coverage', evidence: string, rulesText: string, factsText: string, profilesText: string, sceneIds = data.scene_ids) =>
     (text: string, contract?: OutputContract) => withTextInputScope({ evidence, diagnostics: {
       input_scope_stage: stage, input_scene_count: JSON.parse(evidence.split('\n')[1]!).scenes.length,
       input_shot_count: JSON.parse(evidence.split('\n')[1]!).planned_shots.length,
-      input_rules_chars: rulesText.length, input_facts_chars: factsText.length, input_profiles_chars: profilesText.length, input_original_chars: prompt.length,
-    } }, text, () => context.generateText(id, data.model_id, text, contract, signal))
-  const namespace = `visual-profiles:${creativeInputHash([designId, data.scene_ids])}` + (data.run_id ? ':run:' + data.run_id : '')
+      input_rules_chars: rulesText.length, input_facts_chars: factsText.length, input_profiles_chars: profilesText.length, input_original_chars: legacyPrompt.length,
+    } }, text, () => stage === 'profile' && data.require_visual_coverage
+      ? context.generateText(id, data.model_id, text, contract, signal)
+      : generateWithManuscript(text, contract, sceneIds))
+  const baseNamespace = `visual-profiles:${creativeInputHash([designId, data.scene_ids])}`
+  const namespace = baseNamespace + (data.run_id ? ':run:' + data.run_id : '')
+  const previousNamespace = data.checkpoint_run_id
+    ? baseNamespace + (data.checkpoint_run_id === 'legacy' ? '' : ':run:' + data.checkpoint_run_id)
+    : undefined
   return withModelAdmission(`creative:visual-profiles:${id}:${creativeInputHash([designId, data.scene_ids])}`, signal, async () => {
-  const preparation = visualProfilePreparationState({ projectId: id, namespace, source, task: useCatalog ? catalogPrompt : prompt,
+  const preparation = visualProfilePreparationState({ projectId: id, namespace, source, task: useCatalog ? catalogPrompt : legacyPrompt,
     model: data.text_generation_options?.reasoning ? creativeInputHash([modelIdentity, data.text_generation_options.reasoning]) : modelIdentity, selectedIds: data.skill_ids })
   checkCurrent()
   if (!data.restart) preparation.assertUnblocked()
-  const rules = await preparation.rules(() => resolveCreationSkillContext({ stage: 'visual_assets', task: useCatalog ? catalogPrompt : prompt, selectedIds: data.skill_ids,
+  const rules = await preparation.rules(() => resolveCreationSkillContext({ stage: 'visual_assets', task: useCatalog ? catalogPrompt : legacyPrompt, selectedIds: data.skill_ids,
     projectId: id, modelId: data.model_id, select: context.selectSkills, signal, reuseKey: creativeModelIdentity(data.model_id),
     generate: (text, contract) => context.generateText(id, data.model_id, text, contract, signal),
-    assignmentTask: { purpose: 'create' } }), scoped)
+    assignmentTask: { purpose: 'create' } }), scoped, previousNamespace)
   checkCurrent()
   try {
   const analysisSchema = data.require_visual_coverage ? profileAnalysisDraft.extend({ visual_coverage: visualReferenceCoverageSchema }) : profileAnalysisDraft
@@ -919,10 +936,11 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
           shots: scopedShots,
         })
   }
-    const identity = { version: useCatalog ? 2 : 1, prompt: useCatalog ? creativeInputHash({ source, catalogPrompt }) : prompt, rules: rules.text, model: modelIdentity,
+    const identity = { version: useCatalog ? 2 : 1, prompt: useCatalog ? creativeInputHash({ source, catalogPrompt }) : legacyPrompt, rules: rules.text, model: modelIdentity,
+      ...(manuscript ? { manuscript_version: manuscript.version } : {}),
       ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}) }
-    if (useCatalog && !data.restart && !data.text_generation_options?.reasoning && one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_unit_checkpoints'")) {
-      const legacy = { version: 1, prompt, rules: rules.text, model: creativeModelIdentity(data.model_id) }
+    if (useCatalog && !manuscript && !data.restart && !data.text_generation_options?.reasoning && one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_unit_checkpoints'")) {
+      const legacy = { version: 1, prompt: legacyPrompt, rules: rules.text, model: creativeModelIdentity(data.model_id) }
       const legacyHash = creativeInputHash({ version: 1, identity: legacy })
       const previous = one<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=? AND namespace=? AND identity_hash=?', id, namespace, legacyHash)
       if (previous) {
@@ -935,6 +953,16 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
         }
       }
     }
+    if (previousNamespace && useCatalog) {
+      const target = generationUnitStore(id, namespace, identity)
+      if (!Object.keys(target.read().steps).length) {
+        const previous = generationUnitStore(id, previousNamespace, identity).read()
+        // Keep the exact catalog and validated objects. In-flight responses
+        // retain their original run and cannot write into the replacement.
+        const validated = Object.entries(previous.steps).filter(([key]) => key === 'object-catalog' || key.startsWith('unit:'))
+        if (validated.length) target.save({ steps: Object.fromEntries(validated) })
+      }
+    }
     const steps = creativeGenerationSteps(id, namespace, identity, signal, data.restart)
     type FailedUnit = CanvasUnitFailure
     if (scoped && (!useCatalog || steps.checkpoint.steps['object-catalog']?.input_hash !== creativeInputHash(identity))) {
@@ -945,16 +973,19 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
     let draft!: z.infer<typeof profileAnalysisDraft> & { failed_units?: FailedUnit[] }
     const requestSignal = signal || new AbortController().signal
     await withModelOperationStage('visual_organization', () => runCreativeWorkflowBudget(steps, { kind: 'visual_organization',
-      units: Math.max(scenes.length, plannedShots.length), inputChars: useCatalog ? catalogPrompt.length : prompt.length, signal: requestSignal }, async budgetSignal => {
+      units: Math.max(scenes.length, plannedShots.length), inputChars: useCatalog ? catalogPrompt.length : inlinePrompt.length, signal: requestSignal }, async budgetSignal => {
     signal = budgetSignal
     if (!useCatalog) {
+      const coverageRefs = data.require_visual_coverage ? visualCoverageReferences(scenes, scopedShots) : undefined
+      const wireSchema = coverageRefs ? analysisSchema.extend({ visual_coverage: visualCoverageReferenceSchema }) : undefined
+      const evidencePrompt = coverageRefs ? '\n视觉覆盖请用source_ref选择当前镜头的ref_id，省略source_excerpt。\n' + JSON.stringify(coverageRefs.entries) : ''
       const validateInline = (value: z.infer<typeof profileAnalysisDraft>) => {
         if (value.visual_coverage) value.visual_coverage = canonicalizeCoverageObjects(value.visual_coverage, value.profiles)
         validate(value)
       }
       draft = await steps.run('profiles', '整理视觉设定', identity,
         () => generateStructuredOutput('visual_profiles', analysisSchema,
-          (text, contract) => context.generateText(id, data.model_id, text, contract, signal), rules.text + '\n【本次任务】\n' + prompt, { signal, validate: validateInline, correctionInstructions: '逐项检查 profiles：填写 base_profile_id 或 base_draft_key 的派生设定，必须在同一对象的 state_delta 中写出相对基础设定的具体变化，不能为 null、空字符串或空白，也不能只写在 definition 或 variant 中。依据原任务、场次和已有设定补全；已有派生设定保留原基础关系与变化说明，不得为通过校验删除真实派生关系或编造变化。独立设定的两个基础字段省略或为 null，state_delta 省略或为空。保留全部设定与每个镜头的 shot_usage，返回完整 profiles。' + (data.require_visual_coverage ? visualReferenceCoverageInstructions : '') }),
+          (text, contract) => generateWithManuscript(text, contract), rules.text + '\n【本次任务】\n' + inlinePrompt + evidencePrompt, { signal, requestSchema: wireSchema, normalize: coverageRefs?.normalize, validate: validateInline, correctionInstructions: '逐项检查 profiles：填写 base_profile_id 或 base_draft_key 的派生设定，必须在同一对象的 state_delta 中写出相对基础设定的具体变化，不能为 null、空字符串或空白，也不能只写在 definition 或 variant 中。依据原任务、场次和已有设定补全；已有派生设定保留原基础关系与变化说明，不得为通过校验删除真实派生关系或编造变化。独立设定的两个基础字段省略或为 null，state_delta 省略或为空。保留全部设定与每个镜头的 shot_usage，返回完整 profiles。' + (data.require_visual_coverage ? visualReferenceCoverageInstructions : '') }),
         value => { const result = analysisSchema.parse(value); validateInline(result); return result })
     } else {
       // First lock shared object identities and base relationships. Definitions
@@ -1081,13 +1112,15 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
               const usagePrompt = rules.text + '\n仅判断以下已确认档案的逐镜用途，不重写视觉特征和身份，只输出shot_usage。\n' + evidence +
                 '\n只读对象：' + JSON.stringify(reused) + '\nboth=图片与视频，image=仅开镜，video=仅视频过程，none=本镜不使用。reference_view按实际视角选择，无法确定或不使用则null。'
               return visualProfileContent<ReturnType<typeof validateUnit>>({ projectId: id, unitKey: key, reuse: !!data.reuse_validated_profiles && !retryByKey.has(key),
-                identity: { policy: 'confirmed_usage', item: reused, model: modelIdentity, prompt: creativeInputHash(usagePrompt),
+                identity: { policy: 'confirmed_usage', item: reused, model: modelIdentity, prompt: creativeInputHash(usagePrompt + manuscriptEvidence(item.scene_ids)),
+                  ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}),
                   schema: outputContract('visual_profile_usage', usageOnly).schema },
                 validate: value => validateUnit(value, key),
                 generate: async () => {
                   const value = await generateStructuredOutput('visual_profile_usage', usageOnly,
-                    generated('profile', evidence, rules.text, '', references), usagePrompt,
-                    { signal, validate: value => { validateUnit({ ...reused, shot_usage: value.shot_usage }, key) } })
+                    generated('profile', evidence, rules.text, '', references, item.scene_ids), usagePrompt,
+                    { signal, ...(data.require_visual_coverage ? canvasProfileRequestOptions : {}),
+                      validate: value => { validateUnit({ ...reused, shot_usage: value.shot_usage }, key) } })
                   return { ...reused, shot_usage: value.shot_usage }
                 } })
             }
@@ -1126,12 +1159,13 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
             const freshPrompt = visualProfileContentContract(contentSchema, unitShots[0]?.id) + '\n' + constraints
             return visualProfileContent<ReturnType<typeof validateUnit>>({ projectId: id, unitKey: key,
               reuse: !!data.reuse_validated_profiles && !retryByKey.has(key),
-              identity: { item, model: modelIdentity, prompt: creativeInputHash(freshPrompt),
+              identity: { item, model: modelIdentity, prompt: creativeInputHash(freshPrompt + manuscriptEvidence(item.scene_ids)),
+                ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}),
                 schema: outputContract('visual_profile_content', contentSchema).schema },
               validate: value => validateUnit(value, key),
               generate: () => generateVisualProfileUnit({ item, schema: contentSchema, prompt: contentPrompt, freshPrompt, legacySchema: unitSchema, legacyPrompt,
-              retryToken: retryByKey.get(key),
-              generate: generated('profile', evidence, fixedRules, compactFacts, references), steps,
+              retryToken: retryByKey.get(key), canvas: data.require_visual_coverage,
+              generate: generated('profile', evidence, fixedRules, compactFacts, references, item.scene_ids), steps,
               stepId: `unit:${unitPhase}:${key}`, stepInput: { identity: unitIdentity, id: key }, signal, evidence,
               constraints,
               validate: value => {
@@ -1159,19 +1193,29 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
           validateAll: values => {
             if (!failedUnits.length && !data.require_visual_coverage) validate({ profiles: [...values.values()] })
           },
+          isolateUnitFailure: data.require_visual_coverage ? isVisualProfileTransportFailure : undefined,
           onUnitFailure: (unit_key, error) => {
             const failure = error as Error & {
               code?: string; retryable?: boolean; checkpoint_source?: FailedUnit['checkpoint_source'];
               is_new_model_call?: boolean; attempt?: number; recovery_type?: FailedUnit['recovery_type']; recovery?: FailedUnit['recovery'];
             }
-            const code = failure.code || 'visual_profile_unit_failed'
+            const transport = isVisualProfileTransportFailure(error)
+            const settled = error instanceof TextProviderError && (error.responseTerminated || ['not_sent', 'rejected', 'completed'].includes(error.delivery))
+            const retryToken = retryByKey.get(unit_key)
+            const recovery: FailedUnit['recovery'] = transport ? settled
+              ? !error.retryable ? { action: 'inspect', model_call: 'none' }
+                : retryToken ? { action: 'retry', model_call: 'required', token: retryToken } : { action: 'continue', model_call: 'possible' }
+              : { action: 'inspect', model_call: 'unknown' }
+              : failure.recovery || { action: 'inspect', model_call: 'unknown' }
+            const code = failure.code || (error instanceof TextProviderError ? error.upstreamCode || 'visual_profile_transport_failed'
+              : transport ? 'visual_profile_wait_timeout' : 'visual_profile_unit_failed')
             const retryable = failure.retryable !== false
             failedUnits.push({ unit_key, code, message: failure.message || '视觉档案未完成', retryable,
               recovery_type: failure.recovery_type || (code.startsWith('visual_profile_') ? 'blocked' : 'none'),
               checkpoint_source: failure.checkpoint_source || 'none',
               is_new_model_call: failure.is_new_model_call === true,
               attempt: Number.isSafeInteger(failure.attempt) && (failure.attempt as number) >= 0 ? failure.attempt as number : 1,
-              recovery: failure.recovery || { action: 'inspect', model_call: 'unknown' }, ...unitDetails(unit_key) })
+              recovery, ...unitDetails(unit_key) })
             steps.retain(failureId(unit_key), '保留对象失败诊断', { unitIdentity, unit_key }, failedUnits.at(-1)!, value => value)
             if (error instanceof Error && 'diagnostics' in error && typeof error.diagnostics === 'string') {
               steps.retain('visual-unit-diagnostics:' + unitPhase + ':' + unit_key, '保留完整后端诊断', { unitIdentity, unit_key }, {
@@ -1210,9 +1254,11 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
         const historicalPrompt = rules.text + '\n只返回visual_coverage，核对锁定目录的每镜出现对象与用途，不改写档案。\n' + scopeEvidence + '\n' + visualReferenceCoverageInstructions
           + '\n已完成档案身份及用途（只读）：' + JSON.stringify(draft.profiles.map(({ kind, name, variant, scene_ids, shot_usage }) => ({ kind, name, variant, scene_ids, shot_usage })))
         const result = await prepareVisualCoverage({ scenes, shots: scopedShots, profiles: draft.profiles, steps, signal,
+          cache: { projectId: id, model: { identity: modelIdentity, reasoning: data.text_generation_options?.reasoning,
+            ...(manuscript ? { manuscript_version: manuscript.version } : {}) }, reuse: !!data.reuse_validated_profiles },
           hasHistorical: Object.keys(steps.checkpoint.steps).some(key => key.startsWith('response:visual-coverage:')),
           historical: () => steps.readStructuredResponse?.('visual-coverage', coverageInput, 'visual_reference_coverage', historicalPrompt, outputContract('visual_reference_coverage', coverageSchema).schema),
-          retries: retryByKey, selectedKeys: data.unit_keys, trustedTerminalTransport: data.trusted_terminal_transport,
+          retries: retryByKey, selectedKeys: data.unit_keys, confirmedCoverageCorrections: data.confirmed_coverage_corrections,
           generate: (text, contract) => context.generateText(id, data.model_id, text, contract, signal),
         })
         draft = { ...draft, ...result }

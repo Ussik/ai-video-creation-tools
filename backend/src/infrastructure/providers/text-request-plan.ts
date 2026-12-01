@@ -5,6 +5,7 @@ import { safeModelResult } from '../../infrastructure/observability/model-result
 import { currentModelRequestContext } from '../../modules/generation/model-task-policy.js'
 import { resolveTextCapabilities, scopeTextCapabilities, type TextCapabilities } from '@video-studio/shared/models/text-capabilities'
 import { planTextRequest, TextContextCapacityError } from './text-context.js'
+import { localModelContent, modelContentLimit } from './model-request-content.js'
 
 type Settings = Record<string, unknown>
 type Options = NonNullable<Parameters<typeof planTextRequest>[3]> & {
@@ -142,6 +143,11 @@ export function createTextRequestActivity(metrics: {
     try { observer(value) } catch { /* Observability never owns model execution. */ }
   }
   return {
+    settlement() {
+      const elapsed = Math.max(0, Date.now() - startedAt)
+      return { request_elapsed_ms: elapsed, received_events: eventCount,
+        ...(lastEventMs === undefined ? {} : { last_event_ms: lastEventMs, event_silence_ms: Math.max(0, elapsed - lastEventMs) }) }
+    },
     headers() { if (!headers) { headers = true; publish('headers') } },
     event() {
       const at = Date.now()
@@ -156,12 +162,12 @@ export function createTextRequestActivity(metrics: {
 
 export type ProviderRequestIdentity = { encoded_image_bytes?: number; duplicate_image_occurrences?: number; model_id?: string; remote_id?: string }
 
-const observedResponseCompletions = new WeakMap<Response, () => void>()
+const observedResponseCompletions = new WeakMap<Response, (summary?: string) => void>()
 
 /** A protocol adapter may confirm a validated terminal result before transport EOF.
  * This never drains or changes the response; ordinary cancellation remains uncertain. */
-export function completeObservedProviderResponse(response: Response): void {
-  observedResponseCompletions.get(response)?.()
+export function completeObservedProviderResponse(response: Response, summary?: string): void {
+  observedResponseCompletions.get(response)?.(summary)
   observedResponseCompletions.delete(response)
 }
 
@@ -186,6 +192,9 @@ export async function observeProviderFetch(url: string, init: RequestInit, trans
   // The response may be consumed after its creating ALS scope has returned.
   // Keep settlement tied to the request that dispatched this transport.
   const requestContext = currentModelRequestContext()
+  const content = localModelContent(metrics.request_id, [...new Headers(init.headers).values()])
+  const captureLimit = 4 * modelContentLimit
+  let responseChunks: Uint8Array[] | undefined, responseBytes = 0
   let settled = false
   const finish = (kind: 'complete' | 'cancel' | 'error') => {
     if (settled) return
@@ -198,16 +207,21 @@ export async function observeProviderFetch(url: string, init: RequestInit, trans
       metrics.failure_reason = cancelled ? 'cancelled' : kind === 'error' ? 'disconnected' : undefined
       metrics.raw_reason = cancelled ? 'cancelled' : kind === 'error' ? 'stream_disconnected' : 'body_cancelled'
     }
+    if (responseChunks?.length && kind === 'complete') {
+      content?.('response', responseBytes <= captureLimit ? Buffer.concat(responseChunks).toString('utf8') : '', 'json', responseBytes > captureLimit)
+    }
     notifyTextRequest('metrics', metrics, requestContext?.onMetrics, false)
   }
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let responseController: ReadableStreamDefaultController<Uint8Array> | undefined
   const aborted = () => { finish('cancel'); responseController?.error(init.signal?.reason); void reader?.cancel(init.signal?.reason).catch(() => {}) }
   notifyTextRequest('dispatch', { ...metrics })
+  if (typeof init.body === 'string') content?.('request', init.body, 'json')
   let response: Response
   try {
     response = await fetchImpl(url, init)
     metrics.http_status = response.status; metrics.delivery = response.ok ? 'accepted' : 'rejected'
+    if (content && transportKind !== 'media_download' && /(?:\/|\+)json(?:;|$)/i.test(response.headers.get('content-type') || '')) responseChunks = []
     const id = response.headers.get('x-request-id') || response.headers.get('request-id')
     if (id && /^[a-zA-Z0-9_.:-]{1,160}$/.test(id)) metrics.upstream_request_id = id
   } catch (issue) { finish('error'); throw issue }
@@ -222,7 +236,14 @@ export async function observeProviderFetch(url: string, init: RequestInit, trans
         const next = await reader!.read()
         init.signal?.throwIfAborted()
         if (next.done) { finish('complete'); reader!.releaseLock(); controller.close() }
-        else controller.enqueue(next.value)
+        else {
+          if (responseChunks && responseBytes <= captureLimit) {
+            responseBytes += next.value.byteLength
+            if (responseBytes <= captureLimit) responseChunks.push(next.value)
+            else responseChunks.push(new Uint8Array())
+          }
+          controller.enqueue(next.value)
+        }
       } catch (issue) { finish('error'); try { reader!.releaseLock() } catch { /* Already closed. */ }; controller.error(issue) }
     },
     async cancel(reason) {
@@ -234,6 +255,9 @@ export async function observeProviderFetch(url: string, init: RequestInit, trans
   const observed = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
   // Preserve read-only response metadata relied on by provider diagnostics.
   for (const key of ['url', 'redirected', 'type'] as const) Object.defineProperty(observed, key, { value: response[key] })
-  observedResponseCompletions.set(observed, () => finish('complete'))
+  observedResponseCompletions.set(observed, summary => {
+    finish('complete')
+    if (summary !== undefined) content?.('response', summary, 'json')
+  })
   return observed
 }

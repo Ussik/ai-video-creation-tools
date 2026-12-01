@@ -1,5 +1,5 @@
 import { generationScopeVersion } from '../generation/generation-scope-lifecycle.js'
-import { storyboardOutlineExecution } from './storyboard-outline-execution.js'
+import { pendingOutlineDelivery, storyboardOutlineExecution } from './storyboard-outline-execution.js'
 import { z } from 'zod'
 import { now, one, run } from '../../infrastructure/database/db.js'
 import { withDetachedTextRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
@@ -39,6 +39,8 @@ const stoppedStructuralCorrection = (issue: unknown) => legacyStructuralBoundary
 function failureType(issue: unknown): StoryboardFailureType {
   const value = issue as { code?: string; upstreamCode?: string; statusCode?: number; retryable?: boolean }
   const code = String(value?.code || value?.upstreamCode || '')
+  if (code === 'structured_initial_delivery_pending') return 'delivery_pending'
+  if (code === 'storyboard_outline_review_timeout' || code === 'storyboard_expansion_timeout') return 'transport'
   if (['dialogue_source_mismatch', 'dialogue_ref_wrong_scene', 'dialogue_ref_ambiguous', 'dialogue_source_correction_contract', 'timing_mismatch', 'timing_repair_contract'].includes(code)) return code as StoryboardFailureType
   if (code === 'storyboard_review_invalid' || legacyStructuralBoundaryFailure(issue)) return 'invalid_business'
   if (/json|syntax/i.test(code)) return 'invalid_json'
@@ -101,6 +103,12 @@ function read(projectId: string, id: string): RecordState {
   }
   return state
 }
+function pendingExpansionDelivery(steps: Record<string, unknown>) {
+  const suffix = ':structured_output:v1'
+  return Object.entries(steps).some(([key, output]) =>
+    /^storyboard_batches:v1:(?:initial|repair):[a-f0-9]{64}:[a-f0-9]{64}:[a-f0-9]{64}:\d+(?::single)?:structured_output:v1$/.test(key)
+    && !Object.hasOwn(steps, key.slice(0, -suffix.length)) && pendingOutlineDelivery(output))
+}
 function snapshot(state: RecordState): StoryboardPlanningTask {
   const result = structuredClone(state.snapshot)
   // Historical errors had no stage/code or retained answer. Do not infer a culprit or buy a fresh outline.
@@ -109,6 +117,13 @@ function snapshot(state: RecordState): StoryboardPlanningTask {
     result.error.code ||= 'structural_boundary_unattributed'
   }
   if (stoppedStructuralCorrection(result.error)) result.can_resume = false
+  if (result.status !== 'running' && pendingExpansionDelivery(state.steps)) {
+    result.can_resume = false
+    if (result.error && result.error.code !== 'structured_initial_delivery_pending') result.error = {
+      ...result.error, code: 'structured_initial_delivery_pending', failure_type: 'delivery_pending',
+      message: '镜头扩写请求的结果尚未确认，已保存大纲和已完成的镜头。',
+    }
+  }
   // Derive from durable steps on every read, including legacy failed tasks
   // whose progress was recorded as 0/0. Never promote an outline to candidate.
   const outlineExecution = state.snapshot.progress?.phase === 'shots' ? undefined : storyboardOutlineExecution(state.steps)
@@ -210,7 +225,7 @@ export function createStoryboardPlanningTasks(options: Options) {
           const reviewCode = result.directing_review?.error?.code || ''
           const keepUnsettledReview = ['structured_initial_delivery_pending', 'storyboard_review_timeout'].includes(reviewCode)
           state.steps = { [storyboardPlanningBudgetKey]: state.steps[storyboardPlanningBudgetKey],
-            ...Object.fromEntries(Object.entries(state.steps).filter(([key]) => /:quality:v1:.*:(?:report|recheck|repair)(?::(?:relation_rejected|relation_correction|structured_output:v1))?$/.test(key) ||
+            ...Object.fromEntries(Object.entries(state.steps).filter(([key]) => /:quality:v1:.*:(?:report|recheck|repair)(?::(?:relation_rejected|relation_correction|structured_output:v[12]))?$/.test(key) ||
               keepUnsettledReview && /^(?:director_review|recheck):structured_output:v1:/.test(key))) }
         }
       } catch (issue) {
@@ -218,7 +233,7 @@ export function createStoryboardPlanningTasks(options: Options) {
         if (state.snapshot.status !== 'interrupted') state.snapshot.status = live.controller.signal.aborted ? 'cancelled' : 'failed'
         const error = issue as { message?: string; code?: string; upstreamCode?: string; retryable?: boolean; diagnostics?: string; raw_output?: string; statusCode?: number; scene_id?: string; field_path?: string; ref_id?: string; shot_id?: string; related_scene_id?: string | null; related_shot_index?: number | null; correction_error_code?: string; scene_duration?: number; shot_duration_sum?: number; delta?: number }
         const type = failureType(issue)
-        if (type !== 'identity_conflict') state.snapshot.recovery_budget = Math.max(0, (state.snapshot.recovery_budget ?? 3) - 1)
+        if (type !== 'identity_conflict' && type !== 'delivery_pending') state.snapshot.recovery_budget = Math.max(0, (state.snapshot.recovery_budget ?? 3) - 1)
         state.snapshot.error = { message: error?.message || String(issue), stage: state.snapshot.stage, failure_type: type,
           attempt: state.snapshot.attempt, recovery_budget: state.snapshot.recovery_budget,
           ...(error?.code || error?.upstreamCode ? { code: error.code || error.upstreamCode } : {}),
@@ -289,6 +304,7 @@ export function createStoryboardPlanningTasks(options: Options) {
       const state = read(projectId, id); assertIdentity(state)
       if (state.snapshot.status === 'running' || state.snapshot.status === 'succeeded') return snapshot(state)
       if (storyboardOutlineExecution(state.steps)?.delivery_pending) problem('大纲请求交付状态尚未确认，检查点已保留；不会自动重发。')
+      if (pendingExpansionDelivery(state.steps)) problem('镜头扩写请求的结果尚未确认，已保存大纲和已完成的镜头。')
       if (stoppedStructuralCorrection(state.snapshot.error)) problem('本次结构纠正已停止；不能继续派发或从头生成。已保存的原回答和补丁仍保留供本地检查。')
       if (!state.snapshot.can_resume || (state.snapshot.recovery_budget ?? 0) <= 0) problem('自动恢复预算已耗尽，请重新规划或进入人工处理')
       if (active(projectId)) problem('当前项目还有分镜规划任务正在运行，请先查看或停止它')

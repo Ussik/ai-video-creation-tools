@@ -16,6 +16,7 @@ import DefaultModelSettings from './DefaultModelSettings'
 import './model-settings.css'
 import './harness-provider-settings.css'
 import './model-workbench.css'
+import ModelTaskProgress from '../jobs/ModelTaskProgress'
 
 type Props = { providers: Provider[]; models: Model[]; refresh: () => Promise<void>; action: (task: () => Promise<unknown>, success?: string) => Promise<void>; busy: boolean; headerControls?: ReactNode }
 type DraftModel = Model & { local_id: string; inherit: boolean }
@@ -184,7 +185,7 @@ function ProviderEditor({ provider, models, onClose, onSaved, action, initialMod
       {error&&!catalogOpen&&<Alert className="hp-inspector-error" color="red" role="alert">{error}</Alert>}
       <footer className="hp-editor-actions"><Button variant="subtle" disabled={saving} onClick={onClose}>取消</Button><Button className="hp-save" loading={saving} disabled={!name.trim()||!baseUrl.trim()} onClick={()=>void save()}>保存</Button></footer>
     </aside>
-    {editingModel&&<ModelAdvancedEditor key={editingModel.local_id} model={editingModel} provider={{...provider,name,base_url:baseUrl}} onClose={()=>setAdvanced(null)} onApply={next=>update(editingModel.local_id,{...next,inherit:editingModel.inherit&&next.protocol===protocol&&!!migrateStandardTextSettings(next.settings,next.protocol as TextApiProtocol)})}/>}
+    {editingModel&&<ModelAdvancedEditor key={editingModel.local_id} model={editingModel} savedConnection={!key && !clearKey && enabled === provider.enabled && baseUrl === provider.base_url && models.some(saved => saved.id === editingModel.id && saved.enabled && saved.remote_id === editingModel.remote_id && saved.protocol === editingModel.protocol && JSON.stringify(saved.settings) === JSON.stringify(editingModel.settings))} provider={{...provider,name,base_url:baseUrl}} onClose={()=>setAdvanced(null)} onApply={next=>update(editingModel.local_id,{...next,inherit:editingModel.inherit&&next.protocol===protocol&&!!migrateStandardTextSettings(next.settings,next.protocol as TextApiProtocol)})}/>}
     <Modal opened={catalogOpen} onClose={()=>setCatalogOpen(false)} title="获取可用模型" size="lg" centered classNames={{ content: 'hp-remote-catalog-modal', body: 'hp-remote-catalog-body' }}>
       <div className="hp-remote-catalog"><div className="hp-remote-catalog-scroll"><TextInput aria-label="搜索可用模型" placeholder="搜索模型" leftSection={<Search size={15}/>} value={catalogSearch} onChange={event=>setCatalogSearch(event.currentTarget.value)}/>
       {error&&<Alert color="red">{error}</Alert>}{catalogLoading&&<p role="status">正在获取模型…</p>}
@@ -205,6 +206,7 @@ export default function ModelSettings(props:Props) {
   const [startWithNewModel, setStartWithNewModel] = useState(false)
   const [adding,setAdding] = useState(false)
   const [defaultsOpen,setDefaultsOpen] = useState(false)
+  const [historyOpen,setHistoryOpen] = useState(false)
   const [deleting,setDeleting] = useState<Provider|null>(null)
   const [query,setQuery] = useState('')
   const selectedProvider=providers.find(provider=>provider.id===selectedProviderId) || providers[0]
@@ -226,7 +228,10 @@ export default function ModelSettings(props:Props) {
   }
   useEffect(()=>{ if(selectedProviderId&&!providers.some(provider=>provider.id===selectedProviderId))setSelectedProviderId(providers[0]?.id||null) },[providers,selectedProviderId])
   return <section className="hp-page hp-workbench" aria-label="模型提供商设置">
-    <header className="hp-heading hp-workbench-heading"><h1>模型设置</h1><div>{props.headerControls}<Button variant="default" leftSection={<Settings2 size={15}/>} disabled={locked} onClick={()=>setDefaultsOpen(true)}>默认模型</Button><Button leftSection={<Plus size={15}/>} disabled={locked} onClick={addModel}>新增模型</Button></div></header>
+    <header className="hp-heading hp-workbench-heading"><h1>模型设置</h1><div>{props.headerControls}<Button variant="default" onClick={()=>setHistoryOpen(true)}>调用记录</Button><Button variant="default" leftSection={<Settings2 size={15}/>} disabled={locked} onClick={()=>setDefaultsOpen(true)}>默认模型</Button><Button leftSection={<Plus size={15}/>} disabled={locked} onClick={addModel}>新增模型</Button></div></header>
+    <Modal opened={historyOpen} onClose={()=>setHistoryOpen(false)} title="模型调用记录" size="xl" centered>
+      {historyOpen && <ModelTaskProgress embedded />}
+    </Modal>
     <div className="hp-workbench-layout">
       <nav className="hp-provider-nav" aria-label="模型服务商">
         <header><h2>服务商</h2><Tooltip label="添加模型提供商"><ActionIcon aria-label="添加模型提供商" variant="subtle" disabled={locked} onClick={() => addProvider(false)}><Plus size={15}/></ActionIcon></Tooltip></header>

@@ -1,9 +1,40 @@
+import { independentOutputFailure } from '../generation/automatic-output-recovery.js'
+import { isStructuredOutputError } from '../generation/model-output.js'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
-export const sourceStoryReplayVersion = 3
+export const sourceStoryReplayVersion = 4
+const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
-  timeline: '事件与因果', threads: '伏笔与回收', uncertainties: '不确定事项' }
+  timeline: '事件与因果', threads: '伏笔与回收', uncertainties: '不确定事项', fact_verify: '原文核对', fact_supplement: '缺失事件补录' }
+
+type StoryTask = NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]
+export function rejectedSourceStoryResponse(task: StoryTask, issue: unknown): { rejected_response?: true } {
+  const response = sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response
+  return response === 'saved_response' && isStructuredOutputError(issue) && independentOutputFailure(issue)
+    ? { rejected_response: true } : {}
+}
+
+export function sourceEvidenceSelectionRetry(state: ScriptSourceAnalysis, task: StoryTask) {
+  if (!/^(threads|uncertainties):/.test(task.key) || task.evidence_expansion || !task.failure ||
+    !(task.failure.code === 'source_evidence_selection_invalid' || task.failure.code === 'model_business_validation' &&
+      task.failure.message.includes('扩读范围无效或一次扩读已用尽'))) return
+  const cp = sourceCheckpointLeaf(task.output_candidate?.checkpoint)
+  if (!cp?.raw || cp.correction || cp.correction_started ||
+    sourceCheckpointResponseFact(cp).response === 'unknown_response') return
+  try {
+    const parsed = JSON.parse(cp.raw)
+    const value = parsed?.result ?? parsed
+    if (!Array.isArray(value?.needs_section_ids) || !value.needs_section_ids.length || value.needs_section_ids.length > 1000 ||
+      !value.needs_section_ids.every(Number.isSafeInteger) || typeof value.reason !== 'string' || !value.reason.trim()) return
+    const ids = [...new Set<number>(value.needs_section_ids)]
+    const invalid_ids = ids.filter(id => !state.sections[id])
+    if (invalid_ids.length || task.failure.code === 'source_evidence_selection_invalid') {
+      const retained = [...new Set([...(task.evidence_selection_retry?.ids || []), ...ids])]
+      return { ids: retained.filter(id => state.sections[id]), invalid_ids, reason: value.reason.slice(0, 600) }
+    }
+  } catch { /* A malformed answer follows ordinary format recovery. */ }
+}
 
 /** Public metadata only: never publish complete answers, prompts or hashes. */
 export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAnalysis['story_progress'] {
@@ -16,22 +47,59 @@ export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAn
       const status = fact.response === 'unknown_response' ? 'unknown_response' : cp?.correction ? 'correction_exhausted'
         : fact.saved ? 'saved_response' : 'pending'
       const batch = /^\w+:(\d+)$/.exec(task.key)
-      const dependencyBlocked = /^characters:[1-9]\d*$/.test(task.key) && !task.failure && !task.output_candidate &&
+      const dependencyBlocked = (state.story_work?.plan_version ?? 1) < 3 && /^characters:[1-9]\d*$/.test(task.key) && !task.failure && !task.output_candidate &&
         tasks.some(parent => ['overview', 'characters:0'].includes(parent.key) && parent.result === undefined)
       const dependencyMessage = task.execution?.status === 'blocked' ? task.execution.message : dependencyBlocked
         ? '前置人物发现尚未完成，本批尚未派发；前置结果可用后继续处理' : undefined
       return { key: task.key, label: labels[task.key.split(':')[0]!] || '全剧整合', status,
         ...(batch ? { scope_label: `批次 ${Number(batch[1]) + 1}` } : {}),
+        ...(task.execution?.status === 'running' ? { execution: 'running' as const }
+          : task.execution?.status === 'failed' || task.failure ? { execution: 'failed' as const }
+            : dependencyMessage ? { execution: 'blocked' as const } : {}),
+        ...(sourceEvidenceSelectionRetry(state, task) ? { failure_code: 'source_evidence_selection_invalid' }
+          : task.failure?.code ? { failure_code: task.failure.code } : {}),
         ...(task.failure ? { message: task.failure.message } : dependencyMessage ? { message: dependencyMessage } : {}) }
     }) }
 }
 
+export function retryableSourceStoryKeys(state: ScriptSourceAnalysis): string[] {
+  if (!state.automatic_recovery || !['failed', 'paused'].includes(state.status) || state.controlled_recovery) return []
+  const pending = sourceStoryProgress(state)?.pending || []
+  if (pending.some(item => item.status === 'unknown_response')) return []
+  const rejected = new Set(state.story_work?.tasks.filter(task => task.failure?.rejected_response).map(task => task.key))
+  return pending.filter(item => item.execution === 'failed' &&
+    (item.status === 'correction_exhausted' || isCharacterCoverageRetry(item) ||
+      item.status === 'saved_response' && rejected.has(item.key) ||
+      ['source_auto_recovery_exhausted', 'structured_correction_exhausted', 'model_json_syntax',
+        'model_field_contract', 'source_evidence_selection_invalid', 'source_evidence_out_of_range'].includes(item.failure_code || '')))
+    .map(item => item.key)
+}
+
+function isCharacterCoverageRetry(item: NonNullable<ScriptSourceAnalysis['story_progress']>['pending'][number]) {
+  return item.failure_code === characterCoverageMissing && item.status === 'saved_response'
+}
+
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {
   const progress = sourceStoryProgress(state)
-  if (!progress?.pending.length) return
+  if (!progress?.pending.length) {
+    const missing = state.story_facts?.filter(fact => fact.required && fact.status !== 'supported')
+    if (progress && missing?.length && state.status === 'failed') return {
+      available: false, action: 'blocked',
+      message: `仍有 ${missing.length} 条关键事件需核实，首条为「${missing[0]!.statement}」。可展开原文核对查看原因。`,
+    }
+    return
+  }
   const pending = state.story_work!.tasks.filter(task => task.result === undefined)
   const statusLabels = { unknown_response: '请求结果未知', correction_exhausted: '完整纠正回答格式或引用未通过', saved_response: '完整回答待本地校验', pending: '尚未完成' }
   const prefix = `目录及 ${progress.completed}/${progress.total} 项全剧整合结果已保存；剩余：${progress.pending.map(item => `${item.label}（${item.key}：${statusLabels[item.status]}）`).join('、')}。`
+  if (state.analysis_mode === 'extract' && retryableSourceStoryKeys(state).length) return {
+    available: true, action: 'continue', message: '重试会重新请求失败批次，已完成结果直接复用。',
+  }
+  if (state.story_fact_policy === 'evidence-first' &&
+    !pending.some(task => sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response') &&
+    pending.some(task => task.key.startsWith('timeline:') && task.event_batches !== undefined)) {
+    return { available: true, action: 'continue', message: '已核对的事件有独立记录，重试会从剩余事件继续。' }
+  }
   // A local pass already scanned all complete siblings. Missing, genuinely
   // unstarted tasks now need explicit normal generation, not another replay.
   if (state.analysis_mode === 'extract' && state.local_validation?.model_required && pending.every(isUnstartedSourceStoryTask)) return {
@@ -41,8 +109,14 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   // responses once. A failed replay records its version, so no-op continuation
   // is not offered indefinitely as if it could replenish a correction.
   if (pending.some(task => hasSourceStoryCorrectionContinuation(state, task)) &&
-    pending.every(task => isUnstartedSourceStoryTask(task) || hasSourceStoryCorrectionContinuation(state, task))) return {
-    available: true, action: 'revalidate', message: prefix + '当前新任务的完整回答已保存；先在本地重新校验和复用现有回答，不发送模型请求，也不消费其尚未派发的首次纠正。',
+    pending.every(task => isUnstartedSourceStoryTask(task) || hasSourceStoryCorrectionContinuation(state, task))) {
+    if (state.local_validation && pending.every(task => isUnstartedSourceStoryTask(task) ||
+      task.output_candidate?.replay_version === sourceStoryReplayVersion)) {
+      return state.local_validation.model_required
+        ? { available: true, action: 'continue', message: prefix + '继续将调用模型纠正已定位的问题，并补齐尚未派发的内容，会产生用量。' }
+        : { available: false, action: 'blocked', message: prefix + state.local_validation.summary }
+    }
+    return { available: true, action: 'revalidate', message: prefix + '当前新任务的完整回答已保存；先在本地重新校验和复用现有回答，不发送模型请求，也不消费其尚未派发的首次纠正。' }
   }
   if (pending.some(task => task.failure?.code === 'source_request_sibling_pending') && pending.every(isUnstartedSourceStoryTask)) return {
     available: true, action: 'continue', message: prefix + '可明确继续尚未派发的新任务；新任务使用独立普通授权，旧请求及其专属恢复许可保持不变。',
@@ -54,6 +128,8 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   if (pending.some(task => task.failure && task.output_candidate?.replay_version !== sourceStoryReplayVersion)) return {
     available: true, action: 'revalidate', message: prefix + '可先重新校验已保存回答并查找精确完成记录；不会刷新纠正额度或转用其他任务的恢复许可。',
   }
+  if (pending.some(task => task.failure?.code === 'source_auto_recovery_exhausted')) return { available: false, action: 'blocked',
+    message: prefix + '当前纠正额度已用尽，请查看具体问题。' }
   if (pending.some(task => task.output_candidate?.checkpoint.correction)) return { available: false, action: 'blocked',
     message: prefix + '完整原回答和纠正回答均已保留，但仍未通过校验；本提案纠正额度已使用，继续不会自动重新购买整批生成。请核对具体格式或证据问题。' }
   if (pending.some(task => sourceCheckpointResponseFact(task.output_candidate?.checkpoint).saved)) return { available: true, action: 'revalidate',

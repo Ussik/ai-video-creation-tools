@@ -8,7 +8,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Tabs, FileButton, UnstyledButton,
   ActionIcon, Button, Checkbox, Drawer, Menu, Modal, Popover, Text, TextInput, Tooltip,
 } from '@mantine/core'
-import { useClickOutside, useMediaQuery } from '@mantine/hooks'
+import { useClickOutside } from '@mantine/hooks'
 import {
   ArrowLeft, ArrowLeftRight, ArrowRight, Check, ChevronDown, CircleAlert, ClipboardPaste, Clock3, Copy, FileText, Film, FolderOpen,
   Image as ImageIcon, ScanEye, Info, LayoutGrid, Layers3, LoaderCircle, LocateFixed, Map as MapIcon, Maximize2, Minimize2, MoreHorizontal, MousePointer2,
@@ -893,8 +893,6 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
   const [viewMode, setViewMode] = useState<CanvasView>(initialLocation?.view || 'canvas')
   // Liblib-style left rail: it keeps the canvas graph discoverable while node
   // content and generation settings stay in the canvas itself.
-  const wideCanvas = useMediaQuery('(min-width: 1101px)', false, { getInitialValueInEffect: false })
-  const dockComposer = Boolean(projectHeader && wideCanvas)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarTab, setSidebarTab] = useState<'canvas' | 'assets' | 'profiles'>('canvas')
   const [profileSearch, setProfileSearch] = useState('')
@@ -2046,7 +2044,6 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
   }, [graph?.edges, automaticReferenceEdges, automaticReferenceEdgeIds, selectedEdgeId, selectedIds, showEdges, visibleNodeIds])
   useLayoutEffect(() => { flowEdgesRef.current = flowEdges }, [flowEdges])
   const selectedNode = graph?.nodes.find((node) => node.id === selectedNodeId)
-  const composerPreviewAsset = dockComposer ? assetMap.get(selectedNode?.asset_id || '') : undefined
   const selectedHandoffState = useMemo(() => {
     if (!graph || !selectedNode) return {}
     try { return { pending: pendingImageVideoHandoff(graph, selectedNode, detail, models) } }
@@ -3450,6 +3447,21 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
     }
     await onRefresh()
     setNotice(`已将 ${selected.length} 个分镜加入${targetCanvasId === canvas.id ? '当前' : '目标'}画布，已有内容已复用`)
+    if (workspace === 'shots' && targetCanvasId === canvas.id && queueRef.current === queue) {
+      const firstShotNode = queue.graph.nodes.find(node => node.type === 'generation' && node.shot_id === selected[0].id)
+      if (firstShotNode) {
+        setSelectedNodeId(firstShotNode.id)
+        setSelectedNodeIds([firstShotNode.id])
+        setSelectedEdgeId(null)
+        setComposerNodeId(null)
+        window.requestAnimationFrame(() => {
+          if (queueRef.current !== queue || !viewportRef.current?.clientWidth) return
+          void setCenter(firstShotNode.x + firstShotNode.width / 2, firstShotNode.y + firstShotNode.height / 2, { zoom: 1 })
+        })
+      }
+      setShotManagerOpen(false)
+      onCloseShotWorkspace?.()
+    }
   }
 
   async function importShots(shotIds?: string[], focus = true) {
@@ -5023,16 +5035,11 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
               </Menu.Dropdown>
             </Menu>
           </div>
-          {!visualTool && !inspectedProfile && selectedNode && composerNodeId === selectedNode.id && selectedNode.type !== 'text' && selectedNode.type !== 'image_analysis' && selectedNode.type !== 'video_analysis' && selectedNode.type !== 'project_script_ref' && selectedNodeIds.length === 1 && selectedNodeIds[0] === selectedNodeId && <CanvasComposerToolbar key={selectedNode.id} nodeId={selectedNode.id} expanded={composerExpanded} docked={dockComposer} bottomInset={selectedProfile ? 26 : 0} onCollapse={() => {
+          {!visualTool && !inspectedProfile && selectedNode && composerNodeId === selectedNode.id && selectedNode.type !== 'text' && selectedNode.type !== 'image_analysis' && selectedNode.type !== 'video_analysis' && selectedNode.type !== 'project_script_ref' && selectedNodeIds.length === 1 && selectedNodeIds[0] === selectedNodeId && <CanvasComposerToolbar key={selectedNode.id} nodeId={selectedNode.id} expanded={composerExpanded} bottomInset={selectedProfile ? 26 : 0} onCollapse={() => {
             if (composerBindingsOpen) closeComposerBindings()
             else setComposerExpanded(false)
           }}>
             <div className={`pc-prompt-composer nowheel ${selectedProfile ? 'pc-profile-composer' : ''} ${composerExpanded ? 'is-expanded' : ''}`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
-              {dockComposer && !composerExpanded && <header className="pc-composer-docked-head">
-                <div><strong>{selectedNode.title || '节点设置'}</strong>
-                  <ActionIcon variant="subtle" aria-label="关闭节点设置" onClick={() => setComposerNodeId(null)}><X size={15} /></ActionIcon></div>
-                {composerPreviewAsset?.kind === 'image' && <img src={composerPreviewAsset.url} alt="" />}
-              </header>}
               <div className="pc-prompt-composer-head">
                 <div className="pc-prompt-composer-chips">
                   {referenceReturnNode && referenceReturnNode.id !== selectedNode.id && <UnstyledButton type="button" className="pc-composer-chip pc-reference-return" aria-label={`返回生成节点：${referenceReturnNode.title}`} onClick={() => {

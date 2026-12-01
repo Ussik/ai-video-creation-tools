@@ -126,24 +126,32 @@ export function planningTaskProgressLabel(task: StoryboardPlanningTask, sceneLab
 export function planningTaskFailure(task: StoryboardPlanningTask, sceneLabel: (id: string) => string = () => '所选场次'): string {
   const outlineStage = task.outline_checkpoint?.stage
   const stage = outlineStage ? ({ reviewing: '大纲复核', repairing: '大纲修订', rechecking: '修订后大纲复核' }[outlineStage])
-    : planningTaskStageLabel[task.error?.stage || task.stage].replace(/^正在/, '')
+    : task.progress?.phase === 'shots' ? '镜头扩写' : planningTaskStageLabel[task.error?.stage || task.stage].replace(/^正在/, '')
   const failureLabels: Record<string, string> = {
     invalid_json: 'JSON 无效', invalid_schema: '结构不符合契约', invalid_business: '业务校验失败', invalid_citation: '引用无效', storyboard_review_invalid: '导演复核关联镜头无效',
     dialogue_source_mismatch: '台词原文引用不匹配', dialogue_ref_wrong_scene: '台词引用跨场次', dialogue_ref_ambiguous: '台词引用存在歧义', dialogue_source_correction_contract: '台词纠正返回结构不符合契约', timing_mismatch: '场次时长与镜头合计不一致', timing_repair_contract: '时长校正返回结构不符合契约',
     transport: '连接或流式响应中断', budget_exhausted: '恢复预算耗尽', identity_conflict: '任务身份冲突', unknown: '未知错误',
   }
-  const kind = task.error?.code === 'storyboard_review_invalid' ? `【${failureLabels.storyboard_review_invalid}】`
+  const deliveryPending = task.error?.code === 'structured_initial_delivery_pending' || task.error?.failure_type === 'delivery_pending'
+  const kind = deliveryPending ? '【模型请求结果待确认】'
+    : task.error?.code === 'storyboard_outline_review_timeout' || task.error?.code === 'storyboard_expansion_timeout' ? '【等待模型超时】'
+    : task.error?.code === 'storyboard_review_invalid' ? `【${failureLabels.storyboard_review_invalid}】`
     : task.error?.failure_type ? `【${failureLabels[task.error.failure_type] || task.error.failure_type}】` : ''
   const timing = task.error?.failure_type === 'timing_mismatch' && typeof task.error.scene_duration === 'number' && typeof task.error.shot_duration_sum === 'number' && typeof task.error.delta === 'number'
     ? `本场 ${task.error.scene_duration} 秒，镜头合计 ${task.error.shot_duration_sum} 秒，${task.error.delta > 0 ? `少 ${task.error.delta} 秒` : `多 ${Math.abs(task.error.delta)} 秒`}` : ''
   const reason = `${kind}${timing || task.error?.message || (task.status === 'cancelled' ? '任务已取消' : '任务已中断')}`
   const shotMatch = task.error?.field_path?.match(/scenes[.\[]\d+[.\]]\.?shots[.\[](\d+)/)
   const issueMatch = task.error?.field_path?.match(/^issues\[(\d+)\]/)
-  const location = [task.error?.scene_id && `场次 ${sceneLabel(task.error.scene_id)}`,
-    shotMatch && `第 ${Number(shotMatch[1]) + 1} 镜`, issueMatch && `第 ${Number(issueMatch[1]) + 1} 条复核问题`,
+  const expansion = task.progress?.phase === 'shots' ? task.progress : undefined
+  const sceneId = task.error?.scene_id || expansion?.current_scene_id
+  const shotIndex = shotMatch ? Number(shotMatch[1]) : expansion?.current_shot_index
+  const location = [sceneId && `场次 ${sceneLabel(sceneId)}`,
+    shotIndex !== undefined && `第 ${shotIndex + 1} 镜`, issueMatch && `第 ${Number(issueMatch[1]) + 1} 条复核问题`,
     task.error?.related_shot_index !== undefined && `模型关联镜头 ${task.error.related_shot_index === null ? '未提供' : task.error.related_shot_index + 1}`].filter(Boolean).join(' · ')
   const recovery = task.outline_checkpoint?.delivery_pending ? '大纲、已完成的报告及修订结果已保留；响应尚未确认，不会自动重发。'
+    : deliveryPending ? '请核对上次模型请求的结果。'
     : task.can_resume ? task.progress && task.progress.completed_shots > 0 ? '已完成的镜头已保存，继续时从未完成部分重试。'
+    : expansion ? '大纲和已通过的复核已保留，继续时从当前镜头开始。'
     : task.candidate ? '分镜草稿已保存，可继续完成剩余步骤。' : task.outline_checkpoint ? '大纲已保留，继续时校验并恢复该大纲，不重新生成。' : '可继续重试当前步骤。'
     : task.recovery_budget === 0 ? '自动恢复预算已耗尽，请人工处理或重新规划。'
     : task.candidate ? '分镜草稿已保存供查看，请重新规划。' : '请更新规划资料后重新规划。'

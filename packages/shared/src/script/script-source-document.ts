@@ -19,9 +19,9 @@ export type ScriptSourceStory = {
   summary: string
   /** Source-backed world rules/settings; absent in older saved analyses. */
   settings?: Array<{ description: string; section_ids: number[] }>
-  characters: Array<{ name: string; aliases: string[]; description: string; section_ids: number[] }>
+  characters: Array<{ name: string; aliases: string[]; roles?: Array<{ text: string; section_ids: number[] }>; description: string; section_ids: number[] }>
   timeline: Array<{ summary: string; section_ids: number[]; primary_section_id?: number }>
-  threads: Array<{ setup: string; payoff: string | null; section_ids: number[] }>
+  threads: Array<{ setup: string; payoff: string | null; section_ids: number[]; primary_section_id?: number }>
   ending: { summary: string; section_ids: number[] }
   uncertainties: Array<{ description: string; section_ids: number[] }>
 }
@@ -29,6 +29,7 @@ export type ScriptSourceCharacterEvidenceIssue = {
   task_key: string; character_name: string; name: string
   section_ids: number[]; evidence_section_ids: number[]
 }
+export type ScriptSourceAnnotation = { first_unit: number; last_unit: number; kind: 'heading' | 'action' | 'dialogue' | 'vo' | 'os' | 'outline' | 'note' | 'other'; speaker: string | null; scene_start: boolean; episode_number: number | null }
 export type ScriptSourcePartOutputCheckpoint = {
   automatic_next?: ScriptSourcePartOutputCheckpoint
   input_hash?: string; raw?: string; original_raw?: string; correction?: { input_hash: string; raw: string }
@@ -97,20 +98,37 @@ export type ScriptSourceAnalysis = {
   /** Private format recovery evidence retained after a synthesis task completes. */
   story_syntax_repairs?: Array<{ task_key: string; input_hash: string; syntax: NonNullable<ScriptSourcePartOutputCheckpoint['syntax_repair']> }>
   map_output_policy?: 'dense-v1'
-  map_input_policy?: 'adjacent-evidence-v1'
+  map_input_policy?: 'adjacent-evidence-v1' | 'adjacent-evidence-v2' | 'normalized-source-v1'
+  normalized_source?: Array<{
+    offset: number; length: number; checkpoint?: ScriptSourcePartOutputCheckpoint
+    spans?: ScriptSourceAnnotation[]
+    annotation_progress?: { spans: ScriptSourceAnnotation[]; initial_response: ScriptSourcePartOutputCheckpoint }
+  }>
   automatic_recovery?: { version: 1; max_requests: number; max_task_requests: number; max_reserved_chars: number;
     requests: Array<{ key: string; task: string; error_type: 'format' | 'reference'; input_chars: number;
       reserved_chars: number; output_chars?: number; status: 'reserved' | 'completed' | 'failed' }> }
+  /** Explicitly authorized fresh correction allowance after a failed extraction repair round. */
+  automatic_recovery_round?: number
+  automatic_retry_attempt?: number
+  retry_series_id?: string
+  checkpoint_retry?: { target: string; round: number; message: string }
+  checkpoint_retry_history?: ScriptSourcePartOutputCheckpoint[]
+  directory_retry_history?: Array<{ page: number; candidate: unknown; message: string }>
+  story_retry_by_task?: true
+  automatic_recovery_history?: Array<NonNullable<ScriptSourceAnalysis['automatic_recovery']>>
   runtime_events?: Array<{ id: string; stage: string; label: string; status: 'running' | 'succeeded' | 'failed' | 'cancelled'; started_at: number; ended_at?: number }>
   runtime_events_omitted?: number
   recovery_progress?: { attempts: number; completed_responses: number; max_requests: number }
   map_page_transfers?: Array<{ page: number; from_offset: number; original_boundary: number; boundary: number; next_end: number; candidate: unknown }>
   analysis_mode?: 'extract'
   position_index?: SourcePositionIndex
+  effective_manuscript_ready?: boolean
   id: string; source_version: string; model_id: string; status: 'queued' | 'running' | 'ready' | 'failed' | 'paused'
-  pause_reason?: 'user' | 'service_restart' | 'local_validation'
+  /** Public progress for a terminal attempt whose validated work is reusable. */
+  completion?: 'partial' | 'request_unconfirmed'
+  pause_reason?: 'user' | 'service_restart' | 'local_validation' | 'source_evidence_pending'
   completed_chunks: number; total_chunks: number; sections: ScriptSourceSection[]; error: string | null; updated_at: string
-  failure?: { stage: 'format' | 'evidence' | 'content' | 'recovery'; message: string; historical_diagnostics?: string }
+  failure?: { stage: 'format' | 'evidence' | 'content' | 'recovery'; message: string; kind?: 'transport' | 'unknown_result' | 'output_limit' | 'invalid_json' | 'invalid_schema' | 'business' | 'quality' | 'version_conflict' | 'cancelled' | 'configuration' | 'unknown'; historical_diagnostics?: string; recovery?: 'retry_request' | 'retry_pending' | 'replace_response' }
   /** Server start of the current execution, absent while queued or reusing a cached result. */
   started_at?: string
   phase?: 'reading' | 'synthesis' | 'ready'
@@ -118,15 +136,23 @@ export type ScriptSourceAnalysis = {
   synthesis?: { level: number; cursor: number; inputs: unknown[]; outputs: unknown[] }
   /** Private durable synthesis tasks; omitted from public responses. */
   story_scope_transfers?: Array<{ id: string; from: string; to: string; field: string; item: unknown }>
-  story_work?: { policy?: 'source-story-v5' | 'source-story-v6' | 'source-story-v7'; input_hash: string; tasks: Array<{ key: string; result?: unknown; execution?: { status: 'running' | 'completed' | 'failed' | 'blocked'; depends_on?: string[]; message?: string; started_at?: number; ended_at?: number };
+  story_work?: { policy?: 'source-story-v5' | 'source-story-v6' | 'source-story-v7' | 'source-story-v8'; plan_version?: 1 | 2 | 3 | 4 | 5; evidence_pack_version?: 1 | 2; input_hash: string; tasks: Array<{ key: string; result?: unknown; execution?: { status: 'running' | 'completed' | 'failed' | 'blocked'; depends_on?: string[]; message?: string; started_at?: number; ended_at?: number };
+    event_batches?: string[][]
+    event_projection?: true
+    legacy_timeline_result?: unknown
+    fact_role_units?: Array<[string, number]>
+    retry_round?: number
+    scoped_retry?: true
+    evidence_selection_retry?: { ids: number[]; invalid_ids: number[]; reason: string }
+    retry_history?: Array<{ candidate?: ScriptSourcePartOutputCheckpoint; message?: string; code?: string; rejected_response?: true }>
     evidence_expansion?: { section_ids: number[]; reason: string; checkpoint: ScriptSourcePartOutputCheckpoint };
-    output_candidate?: { context_hash: string; replay_version?: number;
+    output_candidate?: { context_hash: string; replay_version?: number; role_reference_input?: true; constrained_evidence_selection?: true;
       previous_failure?: { message: string; evidence?: ScriptSourceCharacterEvidenceIssue };
       checkpoint: ScriptSourcePartOutputCheckpoint }
     output_checkpoint?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> }
     recovery?: 'character-coverage-v1'
     context?: { strategy: 'whole-source-v1' | 'character-evidence-v1'; input_hash: string; fallback_from_hash?: string; reason?: string }
-    failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue } }> }
+    failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue; rejected_response?: true } }> }
   /** Private short-source candidate and bounded character repair; never published as story. */
   story_candidate?: { input_hash: string; result?: { covered_section_ids: number[]; story: ScriptSourceStory };
     output_checkpoint?: ScriptSourcePartOutputCheckpoint;
@@ -138,12 +164,32 @@ export type ScriptSourceAnalysis = {
   /** Public description of results that an explicit retry can actually reuse. */
   resume?: { available: boolean; message: string; blocked?: boolean; action?: 'continue' | 'revalidate' | 'reconcile_request' | 'blocked';
     next?: { phase: 'quality_repair' | 'quality_review'; response: 'not_started' | 'saved_response' | 'unknown_response'; model_required: boolean } }
-  story_progress?: { completed: number; total: number; protected_keys?: string[]; pending: Array<{ key: string; label: string;
-    status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending'; scope_label?: string; message?: string }> }
+  story_pending_roles?: ScriptSourceCharacterEvidenceIssue[]
+  source_map_pending_evidence?: Array<{
+    page: number; section_index: number; kind: 'characters' | 'events'; index: number
+    message: string; item: unknown; status: 'pending'
+  }>
+  story_fact_policy?: 'targeted-v1' | 'evidence-first'
+  /** Verified snippets and individual decisions survive synthesis checkpoint cleanup. */
+  story_facts?: Array<{
+    id: string; kind: 'role' | 'event'; statement: string; subject?: string
+    section_id: number; unit_ids: number[]
+    status: 'pending' | 'supported' | 'insufficient' | 'contradicted' | 'unresolved'
+    evidence_section_ids?: number[]
+    verification_attempt?: number
+    reason?: string; required: boolean; quote?: string
+  }>
+  story_role_evidence?: Array<ScriptSourceQuote & { character_name: string; role: string; unit_id: number; section_id: number }>
+  event_progress?: { confirmed: number; pending: number; unresolved: number; contradicted: number }
+  story_progress?: { completed: number; total: number; can_retry?: boolean; retryable_keys?: string[]; protected_keys?: string[]; pending: Array<{ key: string; label: string;
+    status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending'; scope_label?: string; message?: string;
+    execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number
   /** Private execution configuration and revision reuse provenance. */
   configuration_hash?: string
+  /** Private request identity, rotated when the uploaded manuscript is removed. */
+  analysis_generation?: string
   /** Private ordinary continuation decision; never substitutes for a request's
    * dedicated recovery permit and never appears in public source snapshots. */
   ordinary_story_dispatch?: { run_id: string; binding: string; work_hash?: string; protected_task_keys: string[]; authorized_at: string;
@@ -213,6 +259,8 @@ export type ScriptSourceAnalysis = {
       syntax_repair?: ScriptSourcePartOutputCheckpoint['syntax_repair']
       /** A proven adjacent-page prefix is bound to its exact future prompt. */
       seed?: { input_hash: string; sections: unknown[] }
+      /** Last source unit referenced by the original continuation prefix. */
+      continuation_floor?: number
       /** Closed directory items stay private until this entire output window completes. */
       pages?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> } }
     /** Complete original candidate retained until the current page is validated and appended. */
@@ -227,6 +275,7 @@ export type ScriptSourceAnalysis = {
 export type ScriptSourceDocument = {
   project_id: string; filename: string; content: string; updated_at: string; analysis?: ScriptSourceAnalysis | null
   revision?: number
+  manuscript_status?: 'pending' | 'ready' | 'legacy'
 }
 export type ScriptSourceUpdate = {
   id: string; base_version: string; original_content: string; content: string

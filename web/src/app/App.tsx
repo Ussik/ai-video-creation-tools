@@ -1193,6 +1193,10 @@ function App() {
           registerNavigationGuard={registerScriptGuard}
           onOpenModels={() => { void selectedNav('models') }}
           onOpenCanvas={() => { void navigateProjectWorkspace('canvas') }}
+          onOpenShotManager={sceneIds => {
+            setShotManagementRequest({ projectId: detail.id, id: crypto.randomUUID(), sceneIds: sceneIds || [] })
+            void navigateProjectWorkspace('shots')
+          }}
           onOpenSource={() => { void navigateProjectWorkspace('source') }}
           onSupplementStage={async (stage, artifactType) => {
             if (!await canLeaveProjectWorkspace()) return

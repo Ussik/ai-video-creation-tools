@@ -9,10 +9,11 @@ import { withModelAdmission } from '../generation/model-admission.js'
 import type { CandidateEvidenceResolution, CandidateQuality } from '@video-studio/shared/api/ai-candidate-quality'
 import { currentAiOperationId } from '../generation/ai-operations.js'
 import { retainCandidateReview } from '../generation/candidate-review-evidence.js'
-import { generateExactPromptEdits } from './prompt-exact-edit.js'
+import { cameraPromptEditScope, generateExactPromptEdits } from './prompt-exact-edit.js'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { projectVisualStyle } from '../visuals/project-visual-style.js'
+import { effectiveManuscriptContext } from '../script/script-source-versions.js'
 import { projectStyleInstructions, withProjectStyle } from '@video-studio/shared/visuals/visual-style'
 import { all, db, now, required, run } from '../../infrastructure/database/db.js'
 import type { Asset, Model, Project, Shot } from '../../infrastructure/database/db.js'
@@ -178,6 +179,9 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
     if (shot && shot.project_id !== id) fail('镜头不属于当前项目')
     const profile = input.profile_id ? required<VisualProfile>('visual_profiles', input.profile_id) : null
     if (profile && (profile.project_id !== id || input.stage !== 'image_prompt')) fail('视觉设定不属于当前项目或生成环节不匹配')
+    const usesManuscript = Boolean(shot?.source_scene_id)
+    const manuscript = usesManuscript ? effectiveManuscriptContext(id) : undefined
+    const manuscriptEvidence = shot?.source_scene_id ? manuscript?.forScenes([shot.source_scene_id]) || '' : ''
     const targetModel = input.target_model_id ? required<Model>('models', input.target_model_id) : null
     if (targetModel && (targetModel.modality !== (input.stage === 'image_prompt' ? 'image' : 'video') || !targetModel.enabled || targetModel.archived)) fail('目标生成模型不可用')
     const savedBindings = shot ? all<{ profile_id: string; definition: string; view_requirements: string; revision: number; variant: string; required: number; usage?: VisualBindingUsage;
@@ -318,6 +322,7 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
     // A model result is a draft of the current creative content. Freeze the structured context used
     // to assemble its preview, and reject it if that context changes in flight.
     const contextVersion = () => JSON.stringify({ style: projectVisualStyle(id).version,
+      manuscript_version: usesManuscript ? effectiveManuscriptContext(id)?.version : undefined,
       replacements: resolvedReferences.replacements,
       shot: shot ? all('SELECT title, start_state, end_state, cut_note, storyboard_revision, design_id FROM shots WHERE id=?', shot.id) : [],
       bindings: shot ? visualBindingsForModality(all<{ profile_id: string; usage?: VisualBindingUsage }>(
@@ -361,9 +366,12 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
       }
     }
     let operationSignal = controller.signal
-    const generate = (text: string, contract?: OutputContract) => withReasoning(() => images.length
-      ? context.generateWithImages!(id, input.model_id, text, images, contract, operationSignal)
-      : context.generateText(id, input.model_id, text, contract, operationSignal))
+    const generate = (text: string, contract?: OutputContract) => withReasoning(() => {
+      const prompt = text + manuscriptEvidence
+      return images.length
+        ? context.generateWithImages!(id, input.model_id, prompt, images, contract, operationSignal)
+        : context.generateText(id, input.model_id, prompt, contract, operationSignal)
+    })
     const shotContext = shot ? { title: shot.title, start_state: shot.start_state, end_state: shot.end_state, cut_note: shot.cut_note } : null
     const bindingContext = promptBindings.map(({ kind, name, variant, revision, definition, view_requirements }) => ({ kind, name, variant, revision, definition, view_requirements }))
     const profileContext = profile ? { kind: profile.kind, name: profile.name, variant: profile.variant,
@@ -407,7 +415,11 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
       `原提示词：\n${body}\n` +
       `本次调整要求：\n${adjustmentRequest || '未指定，按现有规则整理当前提示词。'}\n` +
       `只输出合法 JSON 对象：{"prompt":"整理后的可编辑${boardDocument ? '完整设定图内容' : '正文'}，不包含系统固定区块"}。`
-    const rules = input.action === 'review' ? { text: '', skills: [], files: [], assignment: undefined } : await resolveCreationSkillContext({ stage: input.stage, task, selectedIds: input.skill_ids,
+    const cameraScope = input.stage === 'video_prompt' && !boardDocument && !profile && input.action !== 'review'
+      ? cameraPromptEditScope(body, adjustmentRequest) : undefined
+    const scopedTask = cameraScope ? '仅修改当前镜头的运镜行。其他正文由程序保留。保持开镜、收镜、人物、动作、对白、时长和参考顺序。仅输出 JSON 对象，prompt 的值为一行替换文字，不含栏目标题。\n' +
+      JSON.stringify({ original: cameraScope.original, adjustment: adjustmentRequest, shot: shotContext, configuration }) : task
+    const rules = input.action === 'review' ? { text: '', skills: [], files: [], assignment: undefined } : await resolveCreationSkillContext({ stage: input.stage, task: scopedTask, selectedIds: input.skill_ids,
       projectId: id, modelId: input.model_id, select: context.selectSkills, signal: controller.signal, generate, reuseKey: creativeModelIdentity(input.model_id),
       assignmentTask: { text: adjustmentRequest, purpose: 'refine', profile_kind: profile?.kind,
         target_model: target ? `${target.name} ${target.remote_id}` : undefined, target_dialect: configuredVideoPromptDialect(target) },
@@ -431,7 +443,7 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
       let result: { prompt: string } | undefined, semanticReview: PromptRefinementSemanticReview | undefined, semanticCorrection = ''
       let evidence: CandidateEvidenceResolution[] = [], qualityStatus: CandidateQuality['status'] = 'passed', reviewError: unknown
       let semanticAttempt = 0
-      await runCreativeWorkflowBudget(steps, { kind: 'prompt_optimization', units: 1, inputChars: task.length + rules.text.length,
+      await runCreativeWorkflowBudget(steps, { kind: 'prompt_optimization', units: 1, inputChars: scopedTask.length + rules.text.length,
         signal: controller.signal }, async budgetSignal => {
       operationSignal = budgetSignal
       let previousIssues: Set<string> | undefined
@@ -448,11 +460,16 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
       const graph = new StateGraph(GraphState).addNode('prepare_candidate', async () => withModelOperationStage(
         semanticAttempt ? 'content_repair' : 'prompt_optimization', async () => {
         budgetSignal.throwIfAborted()
-        const candidateTask = rules.text + '\n【本次任务与输出格式】\n' + task + semanticCorrection
+        const candidateTask = rules.text + '\n【本次任务与输出格式】\n' + scopedTask + semanticCorrection
         const attemptIdentity = { ...candidateIdentity, semanticCorrection }
         try {
           result = input.action === 'review' ? candidateSchema.parse({ prompt: input.candidate_prompt })
-            : await steps.run(`candidate:${semanticAttempt}`, '整理提示词候选', attemptIdentity, () => body.length > 12_000
+            : await steps.run(`candidate:${semanticAttempt}`, '整理提示词候选', attemptIdentity, async () => cameraScope
+              ? { prompt: cameraScope.apply((await generateStructuredOutput('refined_prompt', candidateSchema,
+                (text, contract) => context.generateText(id, input.model_id, text + manuscriptEvidence, contract, budgetSignal), candidateTask, {
+                  signal: budgetSignal, validate: value => validateCandidate({ prompt: cameraScope.apply(value.prompt) }),
+                })).prompt) }
+              : body.length > 12_000
               ? generateExactPromptEdits({ source: body, prompt: candidateTask, generate, steps, signal: budgetSignal,
                 validate: prompt => validateCandidate({ prompt }) })
               : generateStructuredOutput('refined_prompt', candidateSchema, generate, candidateTask, {
@@ -508,8 +525,9 @@ export function registerSkillRoutes(app: FastifyInstance, context: {
         if (!issues.length) return { correct: false }
         qualityStatus = 'needs_work'
         if (semanticAttempt === 1 || input.action === 'review') return { correct: false }
-        semanticCorrection = '\n【独立语义核对修正】\n保留当前基稿和本次要求，仅修正以下已核实的问题，返回完整正文：\n'
-          + JSON.stringify({ issues, previous_candidate: candidate })
+        semanticCorrection = '\n【独立语义核对修正】\n保留当前基稿和本次要求，仅修正以下已核实的问题，' +
+          (cameraScope ? '仅返回运镜行替换文字：\n' : '返回完整正文：\n') +
+          JSON.stringify({ issues, previous_candidate: cameraScope ? cameraScope.select(result!.prompt) ?? cameraScope.original : candidate })
         qualityStatus = 'passed'
         return { correct: true }
       })).addNode('authorize_one_correction', () => { semanticAttempt++; return {} })

@@ -24,6 +24,7 @@ export function layoutSnapshot(state: ReferenceLayoutState): CanvasPreparationSn
   const plan = state === 'complete' || state === 'partial' || state === 'limited' ? { signature: layoutSignature, scene_ids: ['scene'], profiles: [profile], preparation: caps,
     ...(state === 'partial' ? { status: 'partial' as const, failed_units: [{ unit_key: 'prop', name: '铜钥匙', variant: '默认', code: 'visual_profile_locked_field_changed', message: '一次受限纠正未完成', retryable: false, recovery_type: 'blocked' as const, checkpoint_source: 'original_raw' as const, is_new_model_call: false, attempt: 1, recovery: { action: 'retry' as const, model_call: 'required' as const, token: 'c'.repeat(64) } }] } : {}) } : undefined
   if (state === 'limited' && plan) {
+    caps.can_restart_all = false
     plan.profiles = Array.from({ length: 3 }, (_, i) => ({ ...profile, draft_key: 'current-' + i, name: ['林晚', '钟表铺', '铜钥匙'][i]! }))
     Object.assign(plan, { status: 'partial', failed_units: [{ unit_key: '@appearance:shot', stage: 'coverage', name: '镜头「锁链无声」用途仲裁', code: 'visual_coverage_evidence_noncontiguous', message: 'image_prompt证据拼接了不连续原文，省略了中间内容；请选择一个连续逐字证据ID，不能拼接。', retryable: false, recovery_type: 'blocked', checkpoint_source: 'original_raw', is_new_model_call: false, attempt: 4, model_request_count: 4, local_validation_count: 5, recovery: { action: 'none', model_call: 'none', reason: '本镜头已发生 4/4 次实际模型请求，达到上限；保留全部档案及原答。' } }] })
     caps.continue_reason = '本镜头已发生 4/4 次实际模型请求，达到上限；保留全部档案及原答。'

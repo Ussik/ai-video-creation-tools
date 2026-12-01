@@ -24,7 +24,7 @@ export const automaticOutputRecoveryActive = () => scopes.getStore() !== undefin
 export function automaticOutputRecoveryCompleted(task: string): boolean {
   return scopes.getStore()?.state.requests.some(r => r.task === task && r.status === 'completed') === true
 }
-export type AutomaticOutputRecoveryContext = { evidenceFingerprint?: unknown; upstreamVersions?: unknown }
+export type AutomaticOutputRecoveryContext = { evidenceFingerprint?: unknown; upstreamVersions?: unknown; reuseUndispatchedReservation?: boolean }
 
 /** Called only at a fresh dispatch, after exact completed-response replay and
  * before persisting its delivery intent. A reservation survives unknown delivery
@@ -38,18 +38,27 @@ export function reserveAutomaticOutputRecovery(task: string, text: string, contr
   const originalKey = createHash('sha256').update(JSON.stringify(request)).digest('hex')
   const key = context ? createHash('sha256').update(JSON.stringify([...request, context.evidenceFingerprint, context.upstreamVersions])).digest('hex') : originalKey
   const reserved = text.length + 64_000
-  if (state.requests.some(r => r.key === key || r.key === originalKey) || state.requests.length >= state.max_requests ||
+  const existing = state.requests.find(r => r.key === key || r.key === originalKey)
+  // A proven local admission denial may resume the same reservation. Its
+  // allowance and request identity stay in the journal across continuation.
+  const reusable = context?.reuseUndispatchedReservation && existing?.status === 'failed' && existing.task === task
+  if (!reusable && (existing || state.requests.length >= state.max_requests ||
     state.requests.filter(r => r.task === task).length >= state.max_task_requests ||
-    state.requests.reduce((n, r) => n + r.reserved_chars, 0) + reserved > state.max_reserved_chars) {
+    state.requests.reduce((n, r) => n + r.reserved_chars, 0) + reserved > state.max_reserved_chars)) {
     throw Object.assign(new Error('自动局部纠正已达预算或检测到相同纠正请求；成功结果和原回答已保留，未继续循环。'), {
       code: 'source_auto_recovery_exhausted', statusCode: 422, failure_stage: 'recovery', delivery: 'not_sent', retryable: false,
     })
   }
-  const entry: AutomaticOutputRecovery['requests'][number] = { key, task,
+  const entry: AutomaticOutputRecovery['requests'][number] = reusable ? existing : { key, task,
     error_type: reference ? 'reference' : 'format', input_chars: text.length, reserved_chars: reserved, status: 'reserved' }
-  state.requests.push(entry)
+  entry.status = 'reserved'
+  if (!reusable) state.requests.push(entry)
   scope.onAction?.('started', reference)
-  try { persist() } catch (error) { state.requests.pop(); throw error }
+  try { persist() } catch (error) {
+    if (reusable) entry.status = 'failed'
+    else state.requests.pop()
+    throw error
+  }
   const observe = () => reportModelResult({ phase: 'structure', status: 'invalid_contract',
     recovery_action: entry.status === 'reserved' ? 'started' : entry.status === 'completed' ? 'response_saved' : 'stopped',
     recovery_attempts: state.requests.length, recovery_input_chars: text.length, recovery_output_chars: entry.output_chars || 0,
@@ -67,6 +76,12 @@ export function reserveAutomaticOutputRecovery(task: string, text: string, contr
 export function independentOutputFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   const e = error as Error & { statusCode?: number; code?: string; delivery?: string; structuredOutputContract?: string }
-  if (e.delivery === 'unknown' || /budget|exhausted|delivery|pending|admission|recovery|abort/i.test(e.code || e.name)) return false
-  return e.delivery === undefined && (e.statusCode === 422 || !!e.structuredOutputContract)
+  // A completed model response whose bounded local correction was exhausted
+  // is a terminal failure for this task, but it does not make sibling tasks
+  // unsafe. Unknown delivery and dispatch/admission failures still stop the
+  // whole sibling group.
+  const localCorrectionExhausted = e.code === 'structured_correction_exhausted'
+  if (e.delivery === 'unknown' || (!localCorrectionExhausted && /budget|delivery|pending|admission|recovery|abort/i.test(e.code || e.name))) return false
+  const settled = e.delivery === undefined || e.delivery === 'completed' || e.delivery === 'not_sent'
+  return settled && (e.statusCode === 422 || !!e.structuredOutputContract)
 }

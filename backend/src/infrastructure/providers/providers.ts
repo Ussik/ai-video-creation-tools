@@ -21,7 +21,7 @@ import type { TextTool, ToolCall, ToolOutput, ToolTurn } from './text-tools.js'
 import { createStreamScope, textRequestTimeoutMs, textStreamIdleTimeoutMs, textReasoningIdleTimeoutMs, generationStepBudgets } from '@video-studio/shared/script/script-stream-policy'
 import { backgroundTextResponse, hasTextResponseRecovery } from './text-background.js'
 import { isUnrestrictedScriptExecution, modelStepSignal } from '../../modules/generation/model-execution.js'
-import { applyOutputContract, strictJsonSchema, type OutputContract } from '../../modules/generation/model-output.js'
+import { applyOutputContract, nativeOutputContractPrompt, strictJsonSchema, type OutputContract } from '../../modules/generation/model-output.js'
 import { videoReferenceConfigError, videoReferenceMediaError } from '@video-studio/shared/media/video-reference-config'
 import { normalizeSeedance25Request, seedance25RequestError, seedance25RequestVariables } from '@video-studio/shared/media/seedance25-request'
 import { defaultImageRequestTimeoutSeconds } from '@video-studio/shared/models/images-api-settings'
@@ -31,6 +31,7 @@ import { generateCompatibleStructuredText, withCompatibleStructuredSettings } fr
 import { TextOutputLimitError, TextToolOutputLimitError, TextProviderError, transientTextStatus, transientTextNetworkError, textRetryAfter,
   annotateTextFailure, confirmedContextOverflow, textFailureReason, type TextFailureReason, type TextDeliveryState, type TextOutputLimitReason, type TextOutputLimitUsage, type TextOutputLimitKind } from './text-errors.js'
 import { prepareTextRequest, textRequestTrace, notifyTextRequest, createTextRequestActivity, observeProviderFetch, type ProviderRequestIdentity } from './text-request-plan.js'
+import { localModelContent } from './model-request-content.js'
 import type { TextContextEstimate } from './text-context.js'
 import { textCapabilitiesConfigError, resolveTextCapabilities } from '@video-studio/shared/models/text-capabilities'
 import { currentTaskReasoning, reasoningMetrics } from './task-reasoning.js'
@@ -97,6 +98,7 @@ export type TextStreamEvent =
   | { type: 'reasoning_summary'; text: string }
 
 export interface TextStreamRequest {
+  exact_output_mode?: boolean
   prompt: string
   images?: TextImageInput[]
   video?: TextVideoInput
@@ -115,17 +117,27 @@ export type TextRequestMetrics = Omit<TextStructuredObservation, 'structured_enf
   request_tool_names?: string[]; request_tool_choice?: string;
   model_id?: string; remote_id?: string; endpoint?: string; output_parameter?: 'max_output_tokens' | 'max_completion_tokens' | 'max_tokens';
   request_bytes: number; response_chars?: number; first_event_ms?: number; first_text_ms?: number;
+  request_elapsed_ms?: number; received_events?: number; last_event_ms?: number; event_silence_ms?: number;
   input_tokens?: number; output_tokens?: number; reasoning_tokens?: number; output_limit?: number;
   output_limit_reason?: TextOutputLimitReason; output_limit_kind?: TextOutputLimitKind;
   cache_read_tokens?: number; cache_write_tokens?: number; cache_miss_tokens?: number; request_purpose?: string; upstream_request_id?: string; http_status?: number;
   estimated_input_tokens?: number; context_window_tokens?: number; reserved_output_tokens?: number } & TextContextEstimate
 
-function structuredEnforcement(settings: Record<string, unknown>, contract?: OutputContract): string | undefined {
-  if (!contract) return undefined
-  const mode = settings.structured_output_mode
-  if (mode === 'json_schema') return 'native_json_schema_unverified'
-  if (mode === 'json_object') return 'json_object_unverified'
-  return 'prompt_only'
+function structuredRequestMode(body: Settings, protocol: string | undefined, contract?: OutputContract): TextRequestMetrics['request_structured_mode'] {
+  const format = protocol === 'responses' ? (body.text as { format?: unknown } | undefined)?.format : body.response_format
+  const type = (format as { type?: string } | undefined)?.type
+  return type === 'json_schema' || type === 'json_object' ? type : contract ? 'prompt' : 'none'
+}
+
+function recordStructuredTextResult(metrics: TextRequestMetrics, text: string) {
+  if (metrics.request_structured_mode === 'none' || !metrics.request_structured_mode) return
+  try { JSON.parse(text); metrics.response_json_valid = true }
+  catch { metrics.response_json_valid = false }
+}
+
+function mediaTaskId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value)
+  if (typeof value === 'string' && value.trim() && !['undefined', 'null'].includes(value.trim())) return value
 }
 
 function requestId(response: Response) {
@@ -661,6 +673,7 @@ export async function createTextToolTransport(model: GenerationModel, provider: 
   const metrics: TextRequestMetrics = { ...textRequestTrace(), ...(settings.structured_output_mode ? { request_structured_mode: settings.structured_output_mode as TextRequestMetrics['request_structured_mode'] } : {}), ...(settings.structured_output_mode ? { structured_strategy_source: (['configured', 'declared', 'default'].includes(String(settings._structured_strategy_source)) ? settings._structured_strategy_source : 'configured') as 'configured' | 'declared' | 'default', structured_enforcement: 'unverified' as const } : {}), model_id: model.id, remote_id: typeof body.model === 'string' ? body.model : model.remote_id, endpoint: new URL(requestUrl).origin + new URL(requestUrl).pathname, delivery: 'not_sent', request_bytes: Buffer.byteLength(requestBody), request_purpose: currentModelRequestContext()?.policy.purpose ?? 'tool_decision', ...outputLimitMetrics(body, protocol), ...capacity }
   const startedAt = Date.now()
   const activity = createTextRequestActivity(metrics, startedAt)
+  const content = localModelContent(metrics.request_id, [key])
   const scope = createStreamScope(modelStepSignal(signal), { totalMs: isUnrestrictedScriptExecution() ? null : generationStepBudgets.discussion,
     idleMessage: '模型接口长时间没有返回事件，当前步骤已停止，已完成结果保留。',
     totalMessage: '当前工具决策请求超时（5 分钟），已保留完成步骤，请检查后继续。' })
@@ -681,6 +694,7 @@ export async function createTextToolTransport(model: GenerationModel, provider: 
     // Record what is being sent before waiting on the network, so a cancelled or
     // interrupted request still carries its purpose and size.
     notifyTextRequest('dispatch', { ...metrics }, options.onDispatch)
+    content?.('request', requestBody, 'json')
     metrics.delivery = 'unknown'
     const response = await transport.wait(fetch(requestUrl, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json',
@@ -695,6 +709,7 @@ export async function createTextToolTransport(model: GenerationModel, provider: 
     activity.headers()
     if (!response.ok) {
       const raw = await readTextErrorBody(response, { wait: transport.wait, onChunk: transport.event })
+      content?.('response', raw, 'json')
       Object.assign(metrics, rawUsageMetrics(raw))
       throw textHttpError(response, raw, requestUrl, startedAt, model.remote_id,
         key ? [`${provider.auth_prefix ?? 'Bearer '}${key}`] : [])
@@ -824,10 +839,13 @@ export async function createTextToolTransport(model: GenerationModel, provider: 
       calls = (Array.isArray(chatMessage.tool_calls) ? chatMessage.tool_calls as Array<{ id: string; function: { name: string; arguments: string } }> : []).map(item => ({ id: item.id, name: item.function?.name, arguments: item.function?.arguments }))
       history.push(chatMessage)
     }
-    if (calls.some(call => { try { const args: unknown = JSON.parse(call.arguments); return !args || typeof args !== 'object' || Array.isArray(args) } catch { return true } })) throw new TextProviderError('模型返回的工具参数不完整，未执行调用', false, 'invalid_tool_call')
+    const invalidArguments = calls.some(call => { try { const args: unknown = JSON.parse(call.arguments); return !args || typeof args !== 'object' || Array.isArray(args) } catch { return true } })
+    if (options.resultTool) metrics.response_json_valid = calls.length === 1 && !invalidArguments
+    if (invalidArguments) throw new TextProviderError('模型返回的工具参数不完整，未执行调用', false, 'invalid_tool_call')
     if (calls.length > 10 || calls.some(call => !call.id || !call.name || typeof call.arguments !== 'string' || call.arguments.length > 650_000) || new Set(calls.map(call => call.id)).size !== calls.length) throw new TextProviderError('模型返回了无效的工具调用', false, 'invalid_tool_call')
     metrics.response_chars = text.length + calls.reduce((total, call) => total + call.arguments.length, 0)
     metrics.delivery = 'completed'
+    if (content) content('response', JSON.stringify({ text: publicToolText(text), calls }), 'json')
     return { text: publicToolText(text), calls, history, initial_history_length: initial.length, metrics }
   } catch (issue) {
     channel?.failure(issue)
@@ -838,6 +856,7 @@ export async function createTextToolTransport(model: GenerationModel, provider: 
     if (failure instanceof TextProviderError) Object.assign(metrics, { failure_reason: failure.failureReason, raw_reason: failure.rawReason, delivery: failure.delivery })
     throw failure
   } finally {
+    Object.assign(metrics, activity.settlement())
     try { usageRequest?.complete(metrics); notifyTextRequest('metrics', metrics, onMetrics) }
     finally { channel?.release(); transport.close(); scope.close() }
   }
@@ -863,7 +882,8 @@ export async function streamText(
   if (provider.adapter === 'demo') throw new Error('演示模型已停用')
   if (model.modality !== 'text') throw new Error('流式调用只支持文本模型')
   const settings = asSettings(model, provider)
-  if (request.structured_output && !settings.structured_output_mode && currentModelRequestContext()?.policy.readOnly !== false) {
+  if (request.structured_output && !settings.structured_output_mode &&
+      ['responses', 'chat_completions', 'anthropic_messages'].includes(model.protocol ?? '') && currentModelRequestContext()?.policy.readOnly !== false) {
     return generateCompatibleStructuredText(model, provider, request.prompt, request.structured_output, signal,
       (configured, target, prompt, contract, requestSignal) => streamText(configured, target, { ...request, prompt, structured_output: contract }, resolveApiKey, onEvent, requestSignal, onMetrics, onDispatch, wireBody))
   }
@@ -889,7 +909,8 @@ export async function streamText(
     Accept: 'text/event-stream, application/x-ndjson, application/json',
     ...(key ? { [authHeader]: `${authPrefix}${key}` } : {}),
   }
-  const variables = streamBodyVariables(settings, request, model)
+  const prompt = settings.structured_output_mode === 'json_schema' ? nativeOutputContractPrompt(request.prompt, request.structured_output) : request.prompt
+  const variables = streamBodyVariables(settings, { ...request, prompt }, model)
   const template = streamRequestTemplate(settings)
   const renderedBody = wireBody ?? compactTemplate(renderTemplate(
     template ?? { model: '{{model}}', prompt: '{{prompt}}', stream: true }, variables,
@@ -929,7 +950,7 @@ export async function streamText(
     .filter(name => /^[a-zA-Z0-9_.-]{1,120}$/.test(name))
   const toolChoice = typeof (finalBody as Record<string, unknown>).tool_choice === 'string' ? String((finalBody as Record<string, unknown>).tool_choice)
     : (finalBody as Record<string, unknown>).tool_choice && typeof (finalBody as Record<string, unknown>).tool_choice === 'object' ? 'object' : undefined
-  const metrics: TextRequestMetrics = { ...textRequestTrace(), ...(settings.structured_output_mode ? { request_structured_mode: settings.structured_output_mode as TextRequestMetrics['request_structured_mode'] } : {}), ...(settings.structured_output_mode ? { structured_strategy_source: (['configured', 'declared', 'default'].includes(String(settings._structured_strategy_source)) ? settings._structured_strategy_source : 'configured') as 'configured' | 'declared' | 'default', structured_enforcement: 'unverified' as const } : {}), model_id: model.id, remote_id: typeof finalBody.model === 'string' ? finalBody.model : model.remote_id, endpoint: new URL(requestUrl).origin + new URL(requestUrl).pathname, delivery: 'not_sent', request_bytes: Buffer.byteLength(requestBody), request_has_tools: Array.isArray((finalBody as Record<string, unknown>).tools), request_tool_count: Array.isArray((finalBody as Record<string, unknown>).tools) ? ((finalBody as Record<string, unknown>).tools as unknown[]).length : 0, request_purpose: currentModelRequestContext()?.policy.purpose ?? requestPurpose(request.structured_output?.name), ...(toolNames.length ? { request_tool_names: [...new Set(toolNames)] } : {}), ...(toolChoice ? { request_tool_choice: toolChoice } : {}), ...outputLimitMetrics(finalBody, model.protocol), ...capacity }
+  const metrics: TextRequestMetrics = { ...textRequestTrace(), request_structured_mode: structuredRequestMode(finalBody, model.protocol, request.structured_output), ...(settings.structured_output_mode ? { structured_strategy_source: (['configured', 'declared', 'default'].includes(String(settings._structured_strategy_source)) ? settings._structured_strategy_source : 'configured') as 'configured' | 'declared' | 'default', structured_enforcement: 'unverified' as const } : {}), model_id: model.id, remote_id: typeof finalBody.model === 'string' ? finalBody.model : model.remote_id, endpoint: new URL(requestUrl).origin + new URL(requestUrl).pathname, delivery: 'not_sent', request_bytes: Buffer.byteLength(requestBody), request_has_tools: Array.isArray((finalBody as Record<string, unknown>).tools), request_tool_count: Array.isArray((finalBody as Record<string, unknown>).tools) ? ((finalBody as Record<string, unknown>).tools as unknown[]).length : 0, request_purpose: currentModelRequestContext()?.policy.purpose ?? requestPurpose(request.structured_output?.name), ...(toolNames.length ? { request_tool_names: [...new Set(toolNames)] } : {}), ...(toolChoice ? { request_tool_choice: toolChoice } : {}), ...outputLimitMetrics(finalBody, model.protocol), ...capacity }
   let response: Response
   const startedAt = Date.now()
   const activity = createTextRequestActivity(metrics, startedAt, !background)
@@ -956,6 +977,7 @@ export async function streamText(
     // Dispatch and recovery hooks own control-flow errors. Preserve their
     // identity; only an actual fetch failure receives the network wrapper.
     notifyTextRequest('dispatch', { ...metrics }, onDispatch, !background)
+    if (!background) localModelContent(metrics.request_id, [key])?.('request', requestBody, 'json')
     if (background) response = await backgroundTextResponse(requestUrl, finalBody as Record<string, unknown>, { ...headers, 'Content-Type': 'application/json' }, transport.signal, transport.wait, transport.event,
       capacity.reserved_output_tokens, capacity.estimated_input_tokens, { model_id: model.id, remote_id: typeof finalBody.model === 'string' ? finalBody.model : model.remote_id })
     else {
@@ -976,6 +998,7 @@ export async function streamText(
     activity.headers()
     if (!response.ok) {
       const raw = await readTextErrorBody(response, { wait: transport.wait, onChunk: transport.event })
+      if (!background) localModelContent(metrics.request_id, [key])?.('response', raw, 'json')
       Object.assign(metrics, rawUsageMetrics(raw))
       throw textHttpError(response, raw, requestUrl, startedAt, model.remote_id, key ? [headers[authHeader]!] : [])
     }
@@ -992,8 +1015,18 @@ export async function streamText(
       metrics.first_event_ms ??= Date.now() - startedAt
       activity.event()
       Object.assign(metrics, usageMetrics(payload))
-      rejectUnexpectedToolCall(payload, metrics.request_has_tools === true)
       if (outputLimitPayload) { if (usageMetrics(payload).output_tokens !== undefined) streamEnded = true; return }
+      const providerFailure = textResponseFailure(payload, fullText, false, metrics, metrics.output_limit)
+      if (providerFailure) {
+        if (textOutputLimitReason(payload)) {
+          outputLimitPayload = payload
+          recordLimitFailure(metrics, providerFailure)
+          streamEnded = usageMetrics(payload).output_tokens !== undefined
+          return
+        }
+        throw providerFailure
+      }
+      rejectUnexpectedToolCall(payload, metrics.request_has_tools === true)
       const status = String(responseEnvelope(payload).status || '')
       const finish = (payload.choices as Array<{ finish_reason?: string }> | undefined)?.[0]?.finish_reason
       const rawReason = (responseEnvelope(payload).incomplete_details as { reason?: string } | undefined)?.reason ?? finish ?? (status || undefined)
@@ -1015,16 +1048,6 @@ export async function streamText(
         metrics.response_chars = fullText.length
         activity.text()
         if (delta) await onEvent({ type: 'delta', text: delta })
-      }
-      const failure = textResponseFailure(payload, fullText, false, metrics, metrics.output_limit)
-      if (failure) {
-        if (textOutputLimitReason(payload)) {
-          outputLimitPayload = payload
-          recordLimitFailure(metrics, failure)
-          streamEnded = usageMetrics(payload).output_tokens !== undefined
-          return
-        }
-        throw failure
       }
       if (finish === 'stop' || payload.type === 'response.completed' || status === 'completed') {
         completed = true
@@ -1059,6 +1082,7 @@ export async function streamText(
       }
       metrics.response_chars = fullText.length
       metrics.delivery = 'completed'; partialVisibleText = fullText
+      recordStructuredTextResult(metrics, fullText)
       return fullText
     }
 
@@ -1110,6 +1134,7 @@ export async function streamText(
     } finally { footerWait?.close(); void reader.cancel().catch(() => {}); reader.releaseLock() }
     metrics.response_chars = fullText.length
     metrics.delivery = 'completed'; partialVisibleText = fullText
+    recordStructuredTextResult(metrics, fullText)
     return fullText
   } catch (issue) {
     channel?.failure(issue)
@@ -1120,6 +1145,8 @@ export async function streamText(
     if (failure instanceof TextProviderError) Object.assign(metrics, { failure_reason: failure.failureReason, raw_reason: failure.rawReason, delivery: failure.delivery, output_started: failure.outputStarted, response_terminated: failure.responseTerminated })
     throw failure
   } finally {
+    if (!background && partialVisibleText) localModelContent(metrics.request_id, [key])?.('response', partialVisibleText, 'visible')
+    Object.assign(metrics, activity.settlement())
     try { usageRequest?.complete(metrics); notifyTextRequest('metrics', metrics, onMetrics, !background) }
     finally { channel?.release(); transport.close(); scope.close() }
   }
@@ -1672,8 +1699,8 @@ async function configuredNetwork(
     const payload = await requestJson('POST', apiUrl(provider.base_url, path), headers, body,
       model.modality, model.remote_id, model.modality === 'image' ? timeoutSeconds * 1000 : textRequestTimeoutMs, undefined, identity)
     if (settings.async_image === true) {
-      const externalId = optionalNested(payload, settingString(settings, 'id_path', 'id'))
-      if (typeof externalId !== 'string' || !externalId.trim()) throw providerFieldFailure('图片模型没有返回有效任务编号', 'create')
+      const externalId = mediaTaskId(optionalNested(payload, settingString(settings, 'id_path', 'id')))
+      if (externalId === undefined) throw providerFieldFailure('图片模型没有返回有效任务编号，厂商可能已接受或计费。请先核对厂商记录。', 'create')
       try { await onExternalId(externalId) }
       catch { throw new ProviderExecutionError(`图片任务 ${externalId} 已提交，但保存任务编号失败，请凭此编号查询厂商结果`, { reason: 'unknown_result', stage: 'store', delivery: 'accepted' }) }
       return pollConfiguredImage(externalId, settings, provider, headers, projectId, onImageUrl, identity)
@@ -1688,12 +1715,8 @@ async function configuredNetwork(
     const manifest = mediaInputManifest(body, images, references, serializedBody)
     recordMediaRequest(manifest)
     const created = await requestJson('POST', apiUrl(provider.base_url, settingString(settings, 'create_path')), headers, body, undefined, '', undefined, undefined, { ...identity, encoded_image_bytes: manifest.encoded_image_bytes, duplicate_image_occurrences: manifest.duplicate_image_occurrences }, manifest, serializedBody)
-    const rawId = optionalNested(created, settingString(settings, 'id_path', 'id'))
-    // Generic gateways may use numeric database IDs. Preserve exact safe
-    // integers, while never turning objects, booleans or imprecise numbers
-    // into a fabricated task identity.
-    const returnedId = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId
-    if (typeof returnedId !== 'string' || !returnedId.trim() || ['undefined', 'null'].includes(returnedId.trim())) {
+    const returnedId = mediaTaskId(optionalNested(created, settingString(settings, 'id_path', 'id')))
+    if (returnedId === undefined) {
       throw providerFieldFailure('视频模型没有返回有效任务 ID，厂商可能已接受或计费。请先核对厂商记录，不要重复提交。', 'create')
     }
     externalId = returnedId

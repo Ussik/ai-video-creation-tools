@@ -14,6 +14,7 @@ import { creativeGenerationSteps, creativeInputHash, creativeModelIdentity, with
 import { registerModelRequestObservation, observeModelTask } from './modules/generation/model-request-observation.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext } from './modules/generation/model-task-policy.js'
 import { reportModelResult, withModelOperationStage } from './modules/generation/model-result-observation.js'
+import { classifyAiFailure } from './modules/generation/ai-execution-state.js'
 import { observeModelQualityReview } from './modules/generation/model-quality-review.js'
 import { isModelWorkflowBudgetError } from './modules/generation/model-workflow-budget.js'
 import { runDirectorExecutionBudget } from './modules/script/director-execution-budget.js'
@@ -46,7 +47,7 @@ import { modelStepSignal, modelAttemptNumber, withUnrestrictedScriptExecution } 
 import { TextProviderError } from './infrastructure/providers/text-errors.js'
 import { isTextRequestBudgetError, type ScriptRequestUsage } from './infrastructure/providers/text-request-usage.js'
 import { supportsScriptReviewPolicy } from './infrastructure/providers/text-script-review-policy.js'
-import { bindTaskReasoning, bindTaskReasoningById, textGenerationOptionsInput } from './infrastructure/providers/task-reasoning.js'
+import { bindTaskReasoning, bindTaskReasoningById, currentTaskReasoning, textGenerationOptionsInput } from './infrastructure/providers/task-reasoning.js'
 import { assetPromptResult, assetPromptInstructions } from './modules/assets/asset-prompt.js'
 import { imageReferenceConfigError } from '@video-studio/shared/media/image-reference-config'
 import { videoRatioOptions, videoResolutionOptions } from '@video-studio/shared/media/video-parameters'
@@ -93,7 +94,8 @@ import { runScriptDraftRepairTools } from './modules/script/script-draft-repair-
 import { generateScriptDraftRepairWorksets } from './modules/script/script-draft-repair-worksets.js'
 import { generateScriptDraftSourceSubmit, scriptDraftSourceSubmitIdentity, generateScriptDraftCandidateSubmit, scriptDraftCandidateSubmitIdentity } from './modules/script/script-draft-source-submit.js'
 import { createScriptExecutionUsage, scriptExecutionUsageLabel } from './modules/script/script-execution-usage.js'
-import { commitScriptSourceUpdate, scriptDocumentVersion, scriptSourceUpdateSchema } from './modules/script/script-source-versions.js'
+import { commitScriptSourceUpdate, effectiveManuscriptContext, effectiveScriptSource, requireEffectiveManuscript, scriptDocumentVersion, scriptSourceBeforeNormalization, scriptSourceUpdateSchema } from './modules/script/script-source-versions.js'
+import { migrateEffectiveManuscripts, readEffectiveManuscript } from './modules/script/script-effective-manuscript.js'
 import type { ScriptSourceDocument, ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
 import { ScriptToolProblem } from './modules/script/script-revision.js'
 import { scriptSettingsSchema, scriptIntentSchema, scriptIntentPrompt, parseScriptIntent, mergeConfirmedScriptSettings } from './modules/script/script-intent.js'
@@ -115,7 +117,7 @@ import { scriptGenerationCheckpointAttempt } from './modules/script/script-gener
 import { bindScriptGenerationProgressSource, discardScriptGenerationProgress, scriptGenerationProgress, scriptGenerationProgressCheckpoint } from './modules/script/script-generation-progress.js'
 import { completeSourceEvidence } from './modules/script/script-source-material.js'
 import { scriptSourceVersion, sourceAnalysisConfiguration } from './modules/script/script-source-analysis.js'
-import { registerSourceProductionRoutes, sourceEpisodeProductionContext } from './modules/script/script-source-production.js'
+import { assertImportedSceneSources, registerSourceProductionRoutes, sourceEpisodeProductionContext } from './modules/script/script-source-production.js'
 import { sourceProposalBudget, scriptProposalBudgetScope } from './modules/script/script-proposal-budget.js'
 import { startScriptDraftRepairRounds, completeScriptDraftRepairRound } from './modules/script/script-draft-repair-rounds.js'
 import { prepareConfirmedScriptContext, type PreparedScriptContext } from './modules/script/script-confirmed-context.js'
@@ -1013,7 +1015,7 @@ function baseScriptGenerationPrompt(project: Project, data: z.infer<typeof scrip
     `每场写清楚可拍摄的视觉内容，人物与场景在各场保持一致。`
 }
 
-type DirectorPromptTask = { brief?: string; sourceText?: string; savedContext?: PreparedScriptContext; redesignEpisode?: number; legacyArtifactContext?: boolean }
+type DirectorPromptTask = { brief?: string; sourceText?: string; savedContext?: PreparedScriptContext; redesignEpisode?: number; legacyArtifactContext?: boolean; locationUnit?: boolean; locationBody?: boolean; propUnit?: boolean; propBody?: boolean }
 function directorSkillTask(data: Pick<z.infer<typeof scriptDirectorChatInput>, 'messages' | 'workflow' | 'document_action' | 'focus_artifact'>, stage: SkillStage): SkillTaskContext {
   return {
     text: data.messages.filter(message => message.role === 'user').at(-1)?.text || '',
@@ -1027,9 +1029,12 @@ function directorSkillTask(data: Pick<z.infer<typeof scriptDirectorChatInput>, '
           : data.workflow ? { task_kind: data.workflow.stage === 'episode' ? 'script_write' as const : 'story_develop' as const } : {}),
   }
 }
-async function resolveDirectorSkills(project: Project, data: DirectorInput, task: string, model: Model, provider: Provider,
-  signal: AbortSignal | undefined, activity: ReturnType<typeof activityRecorder>, onSelected?: (request: DirectorInput) => void) {
+async function resolveDirectorSkills(project: Project, data: DirectorInput, model: Model, provider: Provider,
+  signal: AbortSignal | undefined, activity: ReturnType<typeof activityRecorder>, onSelected?: (request: DirectorInput) => void, resumeCheckpoint = false) {
   const stage = data.focus_artifact === 'all' ? 'script' : 'visual_assets'
+  // Resumable stage tasks already bind their exact skill rules in the recovery
+  // key. The prompt builder uses these same locked skill IDs.
+  if (resumeCheckpoint && data.workflow && data.skill_selections?.[stage] !== undefined) return
   const rules = await resolveCreationSkillContext({ stage, task: JSON.stringify({ request: directorSkillTask(data, stage), workflow: data.workflow, project: { name: project.name, brief: project.brief }, generation_options: data.generation_options }), selectedIds: data.skill_selections?.[stage], projectId: project.id,
     modelId: model.id, assignmentTask: directorSkillTask(data, stage), signal,
     reuseKey: createHash('sha256').update(JSON.stringify([model.remote_id, model.protocol, model.settings, provider.id, provider.base_url, provider.adapter])).digest('hex'),
@@ -1052,7 +1057,7 @@ async function resolveDirectorSkills(project: Project, data: DirectorInput, task
 function buildScriptDirectorChatPrompt(project: Project, data: z.infer<typeof scriptDirectorChatInput>, task?: DirectorPromptTask, activity?: ReturnType<typeof activityRecorder>): string {
   const stage = data.focus_artifact === 'all' ? 'script' : 'visual_assets'
   return withSkillRules(stage, baseScriptDirectorChatPrompt(project, data, task), context => activity?.skills(stage, context), { projectId: project.id, selections: data.skill_selections,
-    task: directorSkillTask(data, stage) })
+    task: directorSkillTask(data, stage), locationBody: task?.locationBody, propBody: task?.propBody })
 }
 function baseScriptDirectorChatPrompt(project: Project, data: z.infer<typeof scriptDirectorChatInput>, task?: DirectorPromptTask): string {
   const script = projectScript(project.id)
@@ -1064,6 +1069,12 @@ function baseScriptDirectorChatPrompt(project: Project, data: z.infer<typeof scr
     .filter(artifact => task?.redesignEpisode === undefined || artifact.artifact_type !== 'episode_script' || artifact.episode_number !== task.redesignEpisode)
   const generationOptions = { ...script.generation_options, ...data.generation_options }
   const modeGuidance = directorModeInstructions(data.mode)
+  if (task?.locationUnit || task?.propUnit) return `你是项目「${project.name}」的影视创作协作者。以下为本次${task.propUnit ? '道具' : '场景'}设计的创作要求。按当前任务作答，上传的有效稿正文和已保存文档由程序按本轮范围提供。模型提供草稿，确认保存由创作者决定。\n` +
+    JSON.stringify({ project: { name: project.name, brief: project.brief, ratio: project.ratio },
+      settings: generationOptions, confirmed_decisions: storyDecisions(project.id), creator_requirements: creatorRequirementsContext(project.id),
+      messages: data.messages.map(({ role, text }) => ({ role, text })) }) +
+    referenceContext(data.messages) + '\n' + earlierCreatorWording(project.id, data, true) + '\n' + modeGuidance +
+    `\n创作者最新明确要求优先，未修改的已确认设定继续有效。技能示例只用于说明方法。按原文区分剧情已发生内容与角色推测、计划。允许在授权范围内补足拍摄所需的${task.propUnit ? '道具' : '地点'}设计，区分原文明示与制作建议。`
   const focusLabels = { all: '全能创作', character: '角色视觉资产', location: '场景视觉资产', prop: '道具视觉资产' } as const
   const focusGuidance = data.focus_artifact === 'character'
     ? '当前聚焦角色视觉资产。优先读取人物小传和人物关系，整理身份、年龄、外貌、服装、动作习惯、情绪状态和画风，后续可用于生成角色图。'
@@ -1101,7 +1112,7 @@ function baseScriptDirectorChatPrompt(project: Project, data: z.infer<typeof scr
     `对话资料使用规则：下方完整对话按时间顺序保留 user（创作者）和 assistant（导演）原文，最后一项是本次创作要求。结合此前所有仍有效的创作者要求编写，即使尚未记录为已确认创作决定也不得遗漏。创作者最新明确修改优先于对应旧要求或旧决定，只调整其明确涉及的范围，未修改的约束继续有效；已被撤回或替代的旧要求不能恢复。\n` +
     `assistant 的说明、提议、备选方案和问题仅供理解上下文；未被创作者明确接受、未提交的选项均不构成已确认设定。创作者明确委托 AI 决定的具体事项可沿用该授权下的决定，但不得将助手建议或某项设定的确认升级为生成其他阶段、修改原稿或保存文档的授权。本轮只生成程序指定阶段的待确认草稿，保存仍需独立明确确认。\n` +
     (data.workflow?.intent === 'source_episode' ? '按创作者选择直接制作目标集，不依赖其他阶段或全剧审稿。\n' : workflowGuidance(script)) +
-    `项目与剧本上下文：\n${JSON.stringify(context)}${data.workflow.intent === 'source_episode' ? sourceEpisodeProductionContext(project.id, data.workflow.episode_number) : scriptSourceContext(project.id, true, false, true)}${referenceContext(data.messages)}\n${earlierCreatorWording(project.id, data, true)}本次创作要求与历史对话（完整原始消息，最后一项为本轮创作者要求）：\n${JSON.stringify(data.messages.map(({ role, text }) => ({ role, text })))}\n以上对话资料结束。\n` +
+    `项目与剧本上下文：\n${JSON.stringify(context)}${data.workflow.intent === 'source_episode' ? sourceEpisodeProductionContext(project.id, data.workflow.episode_number) : scriptSourceContext(project.id, false, true, true)}${referenceContext(data.messages)}\n${earlierCreatorWording(project.id, data, true)}本次创作要求与历史对话（完整原始消息，最后一项为本轮创作者要求）：\n${JSON.stringify(data.messages.map(({ role, text }) => ({ role, text })))}\n以上对话资料结束。\n` +
     (task?.brief ? `整理后的创作说明（不能替代或遗漏原始要求）：\n${task.brief}\n` : '') + workflowInstructions(data.workflow) +
     (task?.sourceText ? `\n这是采用已有正文任务：不要重新创作或更改正文。只将以下原文拆成可制作的场次，保留人物、事件、对白和顺序；正文必须逐字保留。不要因制作片段预算缩短完整剧本。如果原文不是完整或部分剧本正文，不得虚构场次，返回空 scenes 表示无法采用。\n待采用正文：\n${task.sourceText}` : '')
   return `你是项目「${project.name}」的剧本导演，正在和创作者进行多轮剧本讨论。\n` +
@@ -1120,7 +1131,7 @@ function baseScriptDirectorChatPrompt(project: Project, data: z.infer<typeof scr
     `项目默认集数、时长是暂定值，不能把创作者尚未确认的默认值称为已确认；需要建议时说明理由并允许修改。\n` +
     (data.question_response?.status === 'skipped' ? `本轮创作者点击了“跳过”，对应问题：${JSON.stringify(data.question_response.question)}。这是明确授权你决定该项，不是暂不确定。有备选方案时选定最合适的一项，需要具体信息时自行补齐完整设定；遵守已确认事实和创作约束。先明确说明你的具体决定及简短理由，再推进下一个必要的不同事项。不要把这项保留待定，不要重复询问这个问题或要求创作者再次确认；不要把未提交的选择或填写内容当成创作者的确认。这次操作只继续讨论，不自动生成或保存文档。\n` : data.question_response?.status === 'answered' ? `本轮创作者统一提交了一组问题的回答。逐项遵守明确选择与填写；仅标明交给模型决定的事项由你作出具体决定并说明理由，不能委托其他事项。不得把跳过解释为待定或要求再次确认。本次只继续讨论，不生成或保存文档。\n` : '') +
     `项目与剧本上下文：\n${JSON.stringify(context)}\n` +
-    `${scriptSourceContext(project.id, true, false, true)}${referenceContext(data.messages)}${earlierCreatorWording(project.id, data, true)}对话记录：\n${conversation}\n` +
+    `${scriptSourceContext(project.id, false, true, true)}${referenceContext(data.messages)}${earlierCreatorWording(project.id, data, true)}对话记录：\n${conversation}\n` +
     `请直接给出导演的下一条回复。先确定故事方向，再推进大纲、人物、场景、道具和指定集正文。只追问尚未明确、未授权模型决定且会改变创作结果的信息；创作者已经给出集数、时长或选择，或模型已在授权下作出具体决定时，不要重复询问。` +
     (data.focus_artifact === 'all' ? directorStageInstructions(stageContext) : '')
 }
@@ -1298,7 +1309,7 @@ async function toolDirectorChat(project: Project, data: DirectorInput, model: Mo
     `${directorModeInstructions(data.mode)}\n` +
     // Version-bound manuscript first: identical across turns of one source
     // version, so the provider can reuse this prefix when state changes below.
-    (sourceContext.mode === 'targeted' ? '' : scriptSourceContext(project.id, true, true, true)) +
+    (sourceContext.mode === 'targeted' ? '' : scriptSourceContext(project.id, false, true, true)) +
     scriptToolGuidance({ workflow: data.workflow, action: data.document_action, revisionTask: pending?.revision_task }) +
     (settingsChanged ? '本轮明确确认的画风已由程序同步保存，已记录真实来源。直接沿用本轮开始时资料中的project_visual_style，不重复保存同一项画风决定，继续处理创作者的其他要求。\n' : '') +
     `程序阶段：${JSON.stringify(stage)}\n当前创作设置：${JSON.stringify(data.generation_options)}\n本轮creation_skills目录：${JSON.stringify(creationSkills)}\n本轮开始时的项目资料目录：${JSON.stringify(initialState)}\n` +
@@ -1386,7 +1397,7 @@ async function directStageDirectorChat(project: Project, data: DirectorInput, mo
   const redesign = signal ? await prepareEpisodeRedesign(project, data, signal) : null
   const savedContext = await preparedDirectorContext(project, data, model, provider, signal, redesign?.episodeNumber)
   const promptTask = { savedContext, redesignEpisode: redesign?.episodeNumber }
-  await resolveDirectorSkills(project, data, baseScriptDirectorChatPrompt(project, data, { brief: creativeBrief, ...promptTask }), model, provider, signal, activity, styleSync?.onSkillsSelected)
+  await resolveDirectorSkills(project, data, model, provider, signal, activity, styleSync?.onSkillsSelected, resumeCheckpoint)
   const prompt = buildScriptDirectorChatPrompt(project, data, { brief: creativeBrief, ...promptTask }, activity) + (redesign?.prompt || '')
   // A retry can carry an explicit workflow instead of rerunning intent
   // recognition. Keep its original creative brief with the saved progress.
@@ -1999,6 +2010,8 @@ async function executeDirectorChat(project: Project, data: DirectorInput, model:
 async function executeDirectorChatRequest(project: Project, data: DirectorInput, model: Model, provider: Provider,
   send: (event: Record<string, unknown>) => void, signal: AbortSignal, activity = activityRecorder(send), styleSync?: StyleSyncHooks,
   generationAttemptId?: string, resumeCheckpoint = false): Promise<Record<string, unknown>> {
+  const manuscriptSource = effectiveScriptSource(project.id)
+  if (manuscriptSource) requireEffectiveManuscript(manuscriptSource)
   send({ type: 'progress', stage: 'preparing', text: '正在整理项目设定和对话内容…' })
   send({ type: 'progress', stage: 'intent', text: '正在理解本次创作意图…' })
   if (data.use_tools && data.focus_artifact === 'all' && !data.adopt_source) return toolDirectorChat(project, data, model, provider, send, signal, activity, styleSync,
@@ -2019,7 +2032,7 @@ async function executeDirectorChatRequest(project: Project, data: DirectorInput,
     ...(resolved.settingsChanged ? { project_changed: true } : {}), activity: activity.entries }
   const redesign = await prepareEpisodeRedesign(project, resolved.data, signal)
   const savedContext = await preparedDirectorContext(project, resolved.data, model, provider, signal, redesign?.episodeNumber)
-  await resolveDirectorSkills(project, resolved.data, baseScriptDirectorChatPrompt(project, resolved.data, { ...resolved, savedContext, redesignEpisode: redesign?.episodeNumber }), model, provider, signal, activity, styleSync?.onSkillsSelected)
+  await resolveDirectorSkills(project, resolved.data, model, provider, signal, activity, styleSync?.onSkillsSelected, resumeCheckpoint)
   const prompt = buildScriptDirectorChatPrompt(project, resolved.data, { ...resolved, savedContext, redesignEpisode: redesign?.episodeNumber }, activity) + (redesign?.prompt || '')
   // A typed resume carries the explicit workflow and no longer has the creative brief produced by intent recognition.
   // Identify retained work by the prompt without it (as the tool path does), so recovery reuses the completed writer
@@ -2287,7 +2300,9 @@ async function tracedDirectorRequest(model: Model, provider: Provider, text: str
   signal?: AbortSignal, activity?: ReturnType<typeof activityRecorder>, parentId?: string,
   onEvent: (event: Record<string, unknown>) => void = () => {}, onMetrics?: (metrics: TextRequestMetrics) => void) {
   const parent = activity && [...activity.entries].reverse().find(entry => entry.scope === 'task' && entry.status === 'running')
-  const phase = activity && [...activity.entries].reverse().find(entry => entry.scope === 'step' && entry.kind === 'context' && entry.status === 'running')
+  const runningSteps = activity?.entries.filter(entry => entry.scope === 'step' && entry.kind === 'context' && entry.status === 'running')
+  const stepId = currentModelRequestContext()?.stepId
+  const phase = (stepId && runningSteps?.find(entry => entry.step_id === stepId || entry.step_id?.endsWith('/' + stepId))) || runningSteps?.at(-1)
   const labels: Record<string, string> = { workflow_draft: '模型编写完整阶段草稿', script_stage_blocks: '模型继续编写未完成内容',
     script_episode_scene_identity_mapping: '模型核对新旧场次对应关系', script_episode_scene_identity_review: '模型复核场次关联',
     script_draft_completeness: '模型整体核对阶段设定', script_draft_evidence_repair: '模型定位候选稿原文证据' }
@@ -2308,6 +2323,7 @@ async function tracedDirectorRequest(model: Model, provider: Provider, text: str
 
 type DirectorUsageState = { tracker: ReturnType<typeof createScriptExecutionUsage>; entry: ScriptActivity; cumulative?: ScriptRequestUsage }
 const directorUsageStates = new WeakMap<ReturnType<typeof activityRecorder>, DirectorUsageState>()
+const directorSettledDesignReads = new WeakSet<ReturnType<typeof activityRecorder>>()
 // A UI continuation may renew an exhausted source-analysis budget once per
 // exact source during this execution. Automatic review/repair loops cannot.
 const directorSourceResumes = new WeakMap<ReturnType<typeof activityRecorder>, Set<string>>()
@@ -2457,6 +2473,22 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
     return JSON.stringify(value)
   }
   const preserved = preservedStageArtifacts(project.id, data.workflow)
+  const manuscript = source ? readEffectiveManuscript(source) : undefined
+  const scopedSourceContext = manuscript && !_preserveSource
+    ? {
+      stage: data.workflow.stage,
+      prompt: scriptSourceContext(project.id, false, true, true),
+    } : undefined
+  const contextSource = source ? {
+    content: source.content, version: scriptDocumentVersion(source),
+    manuscript, readCompleteManuscript: !!manuscript, scopedSourceContext,
+    ...(source.analysis?.status === 'ready' && !data.adopt_source ? {
+      directory: source.analysis.sections.map(section => ({ offset: section.offset, length: section.length,
+        heading: section.title, episode_number: section.episode_number, summary: section.summary.slice(0, 180) })),
+      ...(data.workflow.stage === 'episode' ? { targetEpisode: data.workflow.episode_number } : {}),
+    } : {}),
+  } : undefined
+  const currentSourceContext = scriptSourceContext(project.id, true, false, true)
   const checkpointIdentity = {
     strategy: 'whole-source-v1', prompt: checkpointContext || prompt, messages: data.messages, workflow: data.workflow,
     source: data.workflow.artifact_types ? scriptSourceDocument(project.id, false) : source,
@@ -2464,6 +2496,19 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
     provider: { id: provider.id, adapter: provider.adapter, base_url: provider.base_url, auth_header: provider.auth_header, auth_prefix: provider.auth_prefix },
   }
   const legacyIdentity = legacyCheckpointContext ? [{ ...checkpointIdentity, prompt: legacyCheckpointContext }] : []
+  if (resumeCheckpoint && manuscript && checkpointIdentity.source) {
+    // The previous serializer used identical text with the upload's position
+    // index. Reuse it only if the complete historical identity hash matches.
+    const { manuscript_status: _status, requires_normalization: _required, analysis: oldAnalysis, ...oldSource } =
+      checkpointIdentity.source as ScriptSourceDocument & { requires_normalization?: number }
+    const { effective_manuscript_ready: _ready, ...oldAnalysisFields } = oldAnalysis ?? {}
+    const previousSource = oldAnalysis === undefined ? oldSource : { ...oldSource, analysis: oldAnalysis ? oldAnalysisFields : null }
+    const oldContext = scriptSourceContext(project.id, true, false, true, undefined, false)
+    for (const candidate of [checkpointIdentity, ...legacyIdentity]) {
+      const previousPrompt = candidate.prompt.replace(currentSourceContext, oldContext)
+      if (previousPrompt !== candidate.prompt) legacyIdentity.push({ ...candidate, source: previousSource as typeof checkpointIdentity.source, prompt: previousPrompt })
+    }
+  }
   const attemptIdentity = scriptGenerationCheckpointAttempt(checkpointIdentity, generationAttemptId, resumeCheckpoint, legacyIdentity)
   let store = generationCheckpointStore(project.id, attemptIdentity.identity, 'generation', attemptIdentity.compatibleIdentities)
   if (!hasRetainedGenerationWork(store.checkpoint)) for (const context of legacyWorkflowContexts) {
@@ -2481,6 +2526,8 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
   }
   const generationPrompt = store.reusedCompatibleIdentity && !hasRetainedGenerationWork(store.checkpoint)
     ? prompt : store.checkpoint.prompt || prompt
+  const includeManuscriptStructure = !manuscript || generationPrompt.includes('\n有效稿结构（位置对应上方正文）：\n')
+  const taskSourceContext = includeManuscriptStructure ? currentSourceContext : scriptSourceContext(project.id, true, false, true, undefined, false)
   if (store) store.checkpoint.prompt = generationPrompt
   const steps = store ? directorGenerationSteps(store, signal, activity, parent) : undefined
   const identitySnapshot = projectScript(project.id)
@@ -2499,6 +2546,10 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
   bindScriptGenerationProgressSource(steps!, source ? scriptDocumentVersion(source) : null,
     activity?.entries.find(entry => entry.task_id)?.task_id)
   const legacyEpisodeWork = data.workflow.stage === 'episode' && Boolean(store.checkpoint.steps.draft || store.checkpoint.steps['draft:stream:state'])
+  const designCatalogType = data.workflow.stage === 'locations' ? 'locations' : data.workflow.stage === 'props' ? 'props' : undefined
+  const designReasoning = designCatalogType && manuscript && model.protocol === 'anthropic_messages'
+    ? (currentTaskReasoning(model, provider).settings.text_api as { reasoning?: { mode?: string; enabled?: boolean; default_level?: string; budget_tokens?: number } } | undefined)?.reasoning
+    : undefined
   const taskEntries = new Map<string, ScriptActivity>()
   const taskPlan = scriptWorkPlan(data.workflow)
   const planEntry = activity?.start({ kind: 'context', scope: 'step', parent_id: parent?.id, label: '安排创作任务',
@@ -2508,7 +2559,7 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
   const value = legacyEpisodeWork ?
     await steps!.run('draft', '编写阶段草稿', { prompt: generationPrompt, workflow: data.workflow }, async () => {
     const result = await generateStageDraftWithContinuation(data.workflow!, generationPrompt, request, {
-      signal, steps: steps!, validate: validateAuthoredDraft, contextRetrieval: true, contextSource: source ? { content: source.content, version: scriptDocumentVersion(source) } : undefined, onRetry: directorRetryNotice(activity),
+      signal, steps: steps!, validate: validateAuthoredDraft, contextRetrieval: true, contextSource, onRetry: directorRetryNotice(activity),
       onProgress: message => {
         onEvent({ type: 'progress', stage: 'generating', text: message })
         if (activity) {
@@ -2524,13 +2575,34 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
     })
     return { artifacts: result.artifacts, scenes: result.scenes }
   }, value => { const result = workflowEnvelope.parse(value); validateAuthoredDraft(workflowGenerationDraftSchema.parse({ ...data.workflow!, ...result })); return result }) : await executeScriptWorkPlan({
-    request: data.workflow, steps: steps!, signal, contextRetrieval: true, contextSource: source ? { content: source.content, version: scriptDocumentVersion(source) } : undefined,
+    request: data.workflow, steps: steps!, signal, contextRetrieval: true, contextSource,
+    ...(designCatalogType && manuscript ? { manuscriptDesign: {
+      instructions: buildScriptDirectorChatPrompt(project, data, designCatalogType === 'props' ? { propUnit: true } : { locationUnit: true }),
+      writingInstructions: buildScriptDirectorChatPrompt(project, data, designCatalogType === 'props'
+        ? { propUnit: true, propBody: true } : { locationUnit: true, locationBody: true }),
+      documents: (identitySnapshot.artifacts || []).filter(item => !item.episode_number && item.status !== 'draft')
+        .map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
+      confirmedList: (!scriptTaskArtifactTypes(data.workflow).includes(designCatalogType)
+        ? identitySnapshot.artifacts?.find(item => item.artifact_type === designCatalogType && !item.episode_number && item.status !== 'draft')
+        : preserved.find(item => item.artifact_type === designCatalogType))?.content,
+      settledLegacyRead: !!activity && directorSettledDesignReads.has(activity),
+      ...(designReasoning?.enabled && designReasoning.mode === 'fixed' && designReasoning.default_level !== 'off'
+        ? { fixedThinkingTokens: designReasoning.budget_tokens } : {}),
+      assertCurrent: () => {
+        if (contextSource?.version !== currentScriptSourceVersion(project.id)) {
+          throw Object.assign(new Error('上传剧本已变化，请基于当前有效稿重新生成。'), { statusCode: 409 })
+        }
+      },
+    } } : {}),
     legacyWork: retainedLegacyStageWork(data.workflow, generationPrompt, steps!),
     preserved,
     prompt: task => {
+      if ((source ? scriptDocumentVersion(source) : null) !== currentScriptSourceVersion(project.id)) {
+        throw Object.assign(new Error('上传剧本已变化，请基于当前有效稿重新生成。'), { statusCode: 409 })
+      }
       const request = { ...data.workflow!, artifact_types: task.artifact_types }
       return generationPrompt.replace(workflowInstructions(data.workflow!), workflowInstructions(request))
-        .replace(scriptSourceContext(project.id, true, false, true), scriptSourceContext(project.id, true, true, true, request)) +
+        .replace(taskSourceContext, scriptSourceContext(project.id, true, true, true, request, includeManuscriptStructure)) +
         `\n【当前子任务合同】只执行${task.label}，其他任务由程序负责，不输出其文档。\n` +
         task.acceptance.join('\n')
     },
@@ -2548,6 +2620,7 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
         const entry = taskEntries.get(task.id)
         if (entry) activity.finish(entry, status === 'succeeded' ? 'succeeded' : signal?.aborted ? 'cancelled' : 'failed', {
           ...timing,
+          ...(error ? { failure_kind: classifyAiFailure(error).kind } : {}),
           summary: candidate ? timing?.reused ? '已复用本项成果，可预览并确认保存' : '本项成果已保留，可预览并确认保存' : error instanceof Error ? error.message.slice(0, 3000) : '本项任务未完成，已完成成果仍保留',
           ...(candidate ? { artifact_preview: { stage: candidate.stage, scope: candidate.scope, episode_number: candidate.episode_number,
             artifacts: candidate.artifacts, scenes: candidate.scenes } } : {}),
@@ -2566,8 +2639,10 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
   catch (error) {
     if (!missingSceneIdentity(error, draft)) throw error
     onEvent({ type: 'progress', stage: 'generating', text: '完整正文已保留，正在核对新旧场次对应关系，仅补齐原场次关联。' })
+    const manuscriptContext = effectiveManuscriptContext(project.id)?.forScenes(identitySnapshot.scenes
+      .filter(scene => scene.episode_number === draft.episode_number).map(scene => scene.id)) || ''
     draft = await repairEpisodeSceneIdentity(draft, identitySnapshot.scenes, identityDocuments,
-      (text, contract) => request(text, contract), { signal, steps })
+      (text, contract) => request(text + manuscriptContext, contract), { signal, steps })
     validate?.(draft)
   }
   if ((source ? scriptDocumentVersion(source) : null) !== currentScriptSourceVersion(project.id)) {
@@ -2644,12 +2719,14 @@ function byteRange(header: string, size: number): { start: number; end: number }
 
 async function processJob(job: Job): Promise<void> {
   const model = job.model_id ? one<Model>('SELECT * FROM models WHERE id=?', job.model_id) : undefined
-  const media = job.job_type === 'generation' && (!!JSON.parse(job.request).tts || model?.modality === 'image' || model?.modality === 'video' || hasLocalJobResult(job)
+  const speech = job.job_type === 'generation' && !!JSON.parse(job.request).tts
+  const media = job.job_type === 'generation' && (speech || model?.modality === 'image' || model?.modality === 'video' || hasLocalJobResult(job)
     || !!one('SELECT 1 FROM job_image_recovery WHERE job_id=? UNION ALL SELECT 1 FROM job_video_recovery WHERE job_id=?', job.id, job.id))
   if (media) prepareMediaJob(job.id)
   const token = media ? claimMediaJob(job) : undefined
   try {
-    return await observeModelTask({ taskId: `job:${job.id}`, projectId: job.project_id, modelId: job.model_id || undefined,
+    return await observeModelTask({ taskId: `job:${job.id}`, projectId: job.project_id, modelId: job.model_id || undefined, providerId: model?.provider_id,
+      operationStage: speech ? 'speech_generation' : model?.modality === 'image' ? 'image_generation' : model?.modality === 'video' ? 'video_generation' : undefined,
       label: model?.modality === 'text' ? '后台文本生成' : '素材任务', owner: 'job', policy: model?.modality === 'text' ? modelTaskPolicies.generation : modelTaskPolicies.paid },
       () => media ? withMediaExecution({
         beforeDispatch: requestId => markMediaJobDispatch(job, token!, requestId),
@@ -2787,6 +2864,7 @@ export function startWorker(): () => Promise<void> {
 
 export function buildApp(): FastifyInstance {
   initDb()
+  migrateEffectiveManuscripts(scriptSourceBeforeNormalization)
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 })
   registerModelRequestObservation(app)
   registerAiOperations(app)
@@ -2851,7 +2929,7 @@ export function buildApp(): FastifyInstance {
   const executePreparedDirector = async (project: Project, data: DirectorInput, model: Model, provider: Provider,
     send: (event: Record<string, unknown>) => void, signal: AbortSignal, activity = activityRecorder(send), onStyleSaved?: () => void,
     onRepairRequestAdvanced?: (request: DirectorInput) => void, restoredActivities: ScriptActivity[] = [],
-    executionOptions: { explicitResume?: boolean; durableTask?: boolean; generationAttemptId?: string; resumeCheckpoint?: boolean } = {}) => {
+    executionOptions: { explicitResume?: boolean; durableTask?: boolean; generationAttemptId?: string; resumeCheckpoint?: boolean; settledLegacyDesignRead?: boolean } = {}) => {
     const withReasoning = bindTaskReasoning(model, provider, data.text_generation_options)
     const generationAttemptId = executionOptions.generationAttemptId || newId()
     const resumeCheckpoint = executionOptions.resumeCheckpoint === true || executionOptions.explicitResume === true || data.draft_resolution?.strategy === 'continue'
@@ -2864,6 +2942,7 @@ export function buildApp(): FastifyInstance {
       summary: '记录本轮全部模型请求；实际用量与待结算估算分别展示，恢复任务继续累计。', usage: tracker.snapshot(latest?.usage?.cumulative) })
     directorUsageStates.set(activity, { tracker, entry, cumulative: latest?.usage?.cumulative })
     if (executionOptions.explicitResume || data.draft_resolution?.strategy === 'continue') directorSourceResumes.set(activity, new Set())
+    if (executionOptions.settledLegacyDesignRead) directorSettledDesignReads.add(activity)
     try {
       const observe = <T>(work: () => Promise<T>) => currentModelRequestContext()?.taskId ? work() : observeModelTask({ projectId: project.id, modelId: model.id, label: '剧本创作', owner: 'director', signal, policy: modelTaskPolicies.generation }, work)
       const result = await withReasoning(() => observe(() => runDirectorExecutionBudget({ projectId: project.id,
@@ -2885,6 +2964,7 @@ export function buildApp(): FastifyInstance {
     } finally {
       directorUsageStates.delete(activity)
       directorSourceResumes.delete(activity)
+      directorSettledDesignReads.delete(activity)
     }
   }
   registerPromptOptimizationRoutes(app, { generateText: creativeText })
@@ -3643,6 +3723,7 @@ export function buildApp(): FastifyInstance {
     }).strict().parse(request.body)
     const withReasoning = bindTaskReasoningById(data.model_id, data.text_generation_options)
     const script = projectScript(id)
+    const manuscript = effectiveManuscriptContext(id)
     const base = assetPromptInstructions(data.focus_artifact, {
       project: { name: project.name, brief: project.brief }, script, settings: data.generation_options, messages: data.messages, project_visual_style: projectVisualStyle(id),
     })
@@ -3650,7 +3731,12 @@ export function buildApp(): FastifyInstance {
       { text: data.messages.filter(message => message.role === 'user').at(-1)?.text || '', focus: data.focus_artifact, purpose: 'create' }))
     const prompt = applySkillRules(base, rules)
     const result = await generateStructuredOutput('asset_prompt', assetPromptResult,
-      (text, contract) => withReasoning(() => creativeText(id, data.model_id, text, contract)), prompt + '\n' + projectStyleInstructions(projectVisualStyle(id)))
+      (text, contract) => withReasoning(() => creativeText(id, data.model_id, text, contract)),
+      prompt + '\n' + projectStyleInstructions(projectVisualStyle(id)) +
+        (manuscript ? '\n当前有效稿版本：' + manuscript.version : ''))
+    if (effectiveManuscriptContext(id)?.version !== manuscript?.version) {
+      throw Object.assign(new Error('提示词整理期间有效稿已变化，请重新整理。'), { statusCode: 409 })
+    }
     return { ...result, prompt_zh: withProjectStyle(result.prompt_zh, projectVisualStyle(id)), prompt_en: withProjectStyle(result.prompt_en, projectVisualStyle(id)), skill_assignment: rules.assignment }
   })
   app.post('/api/projects/:id/asset-tasks', async request => {
@@ -3992,6 +4078,8 @@ export function buildApp(): FastifyInstance {
     const project = required<Project>('projects', id)
     const data = parse(shotPlanningInput, request.body)
     const scenes = selectedScenes(id, data.scene_ids)
+    assertImportedSceneSources(id, scenes)
+    const manuscript = effectiveManuscriptContext(id)
     const model = required<Model>('models', data.model_id)
     if (model.modality !== 'text' || !model.enabled || model.archived) invalid('请选择已启用的文本模型')
     checkProtocol(model.modality, model.protocol)
@@ -3999,9 +4087,10 @@ export function buildApp(): FastifyInstance {
     validateSettings(model.modality, JSON.parse(model.settings) as Record<string, unknown>, model.protocol, { base_url: provider.base_url, protocol: model.protocol, remote_id: model.remote_id })
     if (provider.adapter === 'demo' || provider.archived || !provider.enabled) invalid('提供商不可用，请在模型设置中启用')
     const base = data.prompt_override || baseShotPlanningPrompt(project, scenes, data.shots_per_scene)
+    const usesAutomaticPrompt = !data.prompt_override || data.prompt_override === buildShotPlanningPrompt(project, scenes, data.shots_per_scene, data.skill_selections)
     const withReasoning = bindTaskReasoning(model, provider, data.text_generation_options)
     const rules = await withReasoning(() => creativeRules('storyboard', id, data.model_id, base, data.skill_selections, { purpose: 'create' }))
-    const prompt = withProjectStyle(applySkillRules(base, rules), projectVisualStyle(id))
+    const prompt = withProjectStyle(applySkillRules(base, rules), projectVisualStyle(id)) + (manuscript?.forScenes(scenes.map(scene => scene.id)) || '')
     const validatePlan = (value: z.infer<typeof shotPlanDraft>, expected: typeof scenes) => {
       const ids = new Set(value.scenes.map(scene => scene.scene_id))
       if (ids.size !== expected.length || value.scenes.length !== expected.length || expected.some(scene => !ids.has(scene.id))) invalid('文本模型返回的场次与所选场次不一致')
@@ -4013,7 +4102,7 @@ export function buildApp(): FastifyInstance {
       }
     }
     const sourceHash = createHash('sha256').update(JSON.stringify(scenes)).digest('hex')
-    const identity = { version: 1, sourceHash, project: [project.brief, project.ratio], model: creativeModelIdentity(model.id), prompt,
+    const identity = { version: usesAutomaticPrompt && scenes.length > 2 ? 2 : 1, sourceHash, project: [project.brief, project.ratio], model: creativeModelIdentity(model.id), prompt,
       ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}) }
     const store = generationUnitStore(id, 'legacy-shot-plan', identity)
     const draft = await withReasoning(() => withModelAdmission(`legacy-shot-plan:${id}`, modelStepSignal(), async () => {
@@ -4023,8 +4112,12 @@ export function buildApp(): FastifyInstance {
         signal: modelStepSignal(), label: sceneId => `分镜：${scenes.find(scene => scene.id === sceneId)!.heading}`,
         generate: async sceneId => {
           const scene = scenes.find(scene => scene.id === sceneId)!
+          const index = scenes.indexOf(scene)
+          const neighbors = [scenes[index - 1], scenes[index + 1]].map(item => item ? { id: item.id, heading: item.heading } : null)
+          const unitPrompt = usesAutomaticPrompt ? withProjectStyle(applySkillRules(
+            baseShotPlanningPrompt(project, [scene], data.shots_per_scene) + '\n相邻场次定位（前、后）：' + JSON.stringify(neighbors), rules), projectVisualStyle(id)) + (manuscript?.forScenes([scene.id]) || '') : prompt
           return (await structuredTextOutput('shot_plan', shotPlanDraft, model, provider,
-            prompt + '\n【当前完整单元】只返回场次 ' + sceneId + '；其它场次仅作衔接资料，禁止返回。', value => validatePlan(value, [scene]))).scenes[0]
+            unitPrompt + '\n【当前完整单元】只返回场次 ' + sceneId + '；其它场次仅作衔接资料，禁止返回。', value => validatePlan(value, [scene]))).scenes[0]
         },
         validate: (value, sceneId) => {
           const parsed = shotPlanDraft.shape.scenes.element.parse(value)
@@ -4034,7 +4127,8 @@ export function buildApp(): FastifyInstance {
       return { scenes: [...units.values()] }
     }))
     modelStepSignal()?.throwIfAborted()
-    if (createHash('sha256').update(JSON.stringify(selectedScenes(id, data.scene_ids))).digest('hex') !== sourceHash) invalid('场次已变化，已保留生成结果，请基于当前场次重新生成')
+    if (createHash('sha256').update(JSON.stringify(selectedScenes(id, data.scene_ids))).digest('hex') !== sourceHash ||
+      effectiveManuscriptContext(id)?.version !== manuscript?.version) invalid('场次或有效稿已变化，已保留生成结果，请基于当前资料重新生成')
     const raw = JSON.stringify(draft)
     if (!draft) return reply.code(422).send({
       detail: '文本模型未返回符合格式的分镜方案，请检查模型输出或重新生成', raw_output: raw.slice(0, 5000),
@@ -4193,11 +4287,14 @@ export function buildApp(): FastifyInstance {
       JSON.stringify(workflowRequest.parse(storedWorkflow)) === JSON.stringify(workflowRequest.parse(data.workflow))
       ? [directorRecoveryKey(project, model, provider, { ...data, workflow: storedWorkflow }, true)] : []
     const restoredActivities = snapshot.events.find(event => event.type === 'activity')?.activity as ScriptActivity[] | undefined
+    const lastError = snapshot.events.filter(event => event.type === 'error').at(-1)
+    const settledLegacyDesignRead = (data.workflow?.stage === 'locations' || data.workflow?.stage === 'props') &&
+      ['stage_context_invalid_read', 'stage_context_stalled'].includes(String(lastError?.code))
     return directorTasks.continue(id, taskId, newKey, async (signal, send) => {
       const execute=()=>executePreparedDirector(project, data, model, provider, send, signal, undefined,
         () => directorTasks.refreshRecoveryKey(id, taskId, directorRecoveryKey(project, model, provider, data)),
         next => directorTasks.refreshRecoveryRequest(id, taskId, next, directorRecoveryKey(project, model, provider, next)), restoredActivities,
-        { explicitResume: true, durableTask: true, generationAttemptId: taskId, resumeCheckpoint: true })
+        { explicitResume: true, durableTask: true, generationAttemptId: taskId, resumeCheckpoint: true, settledLegacyDesignRead })
       try { return await (migration?withScriptCheckpointModelMigration(migration,execute):execute()) }
       catch(error){
         if(migration) run('UPDATE script_director_tasks SET request_payload=?,resume_key=? WHERE id=? AND project_id=?',JSON.stringify(originalRequest),oldKey,taskId,id)
@@ -4281,6 +4378,7 @@ export function buildApp(): FastifyInstance {
     const project = required<Project>('projects', id), script = projectScript(id)
     return creativeInputHash({
       project: { name: project.name, brief: project.brief, ratio: project.ratio },
+      manuscript_version: effectiveManuscriptContext(id)?.version,
       script: { ...script,
         scenes: script.scenes.map(({ created_at: _created, updated_at: _updated, ...scene }) => scene),
         artifacts: script.artifacts?.map(({ created_at: _created, updated_at: _updated, ...artifact }) => artifact),
@@ -4309,7 +4407,7 @@ export function buildApp(): FastifyInstance {
       const base = baseScriptArtifactPrompt(project, data)
       const rules = await creativeRules('script', id, data.model_id, base, data.skill_selections,
         { workflow_stage: scriptStageForArtifact(data.artifact_type), purpose: 'create' })
-      const prompt = applySkillRules(base, rules)
+      const prompt = applySkillRules(base, rules) + (effectiveManuscriptContext(id)?.boundedPrompt || '')
       return withModelAdmission(`legacy-artifact:${id}:${data.artifact_type}`, modelStepSignal(signal), async () => {
         const steps = creativeGenerationSteps(id, `legacy-artifact:${data.artifact_type}`, { version: 2, prompt, source, model: modelVersion,
           ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}) }, signal, data.restart)
@@ -4355,7 +4453,7 @@ export function buildApp(): FastifyInstance {
         : baseScriptGenerationPrompt(project, data)) + referenceContext([{ role: 'user', text: data.idea || '生成完整剧本草稿', reference_documents: data.reference_documents }])
       const rules = await creativeRules('script', id, data.model_id, base, data.skill_selections,
         { text: data.idea, workflow_stage: 'episode', purpose: 'create' })
-      const prompt = applySkillRules(base, rules)
+      const prompt = applySkillRules(base, rules) + (effectiveManuscriptContext(id)?.boundedPrompt || '')
       return withModelAdmission(`legacy-script:${id}`, modelStepSignal(signal), async () => {
         const steps = creativeGenerationSteps(id, 'legacy-complete-script', { version: 2, prompt, source, model: modelVersion,
           ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}) }, signal, data.restart)

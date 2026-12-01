@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
 import { isStructuredOutputError } from '../generation/model-output.js'
+import { classifyAiFailure } from '../generation/ai-execution-state.js'
 
 type Recovery = { kind: 'quality' | 'format'; attempt: number; message: string }
 type FailureEnvelope = { code?: unknown; failure_stage?: unknown; message?: unknown; cause?: unknown }
@@ -141,8 +142,9 @@ export function sourceAnalysisFailureMessage(issue: unknown): string {
 }
 
 export function sourceAnalysisFailureDetails(issue: unknown): NonNullable<ScriptSourceAnalysis['failure']> {
+  const classification = classifyAiFailure(issue)
   const programFailure = programRecoveryFailure(issue)
-  if (programFailure) return { stage: 'recovery', message: typeof programFailure.message === 'string' ? programFailure.message : sourceAnalysisFailureMessage(issue) }
+  if (programFailure) return { stage: 'recovery', ...(classification.kind === 'unknown_result' ? { kind: 'unknown_result' as const } : {}), message: typeof programFailure.message === 'string' ? programFailure.message : sourceAnalysisFailureMessage(issue) }
   const visited = new Set<unknown>()
   for (let current = issue; current && typeof current === 'object' && !visited.has(current);) {
     visited.add(current)
@@ -150,13 +152,14 @@ export function sourceAnalysisFailureDetails(issue: unknown): NonNullable<Script
       diagnostics?: string; code?: string; failure_stage?: string; structuredOutputContract?: string; cause?: unknown }
     if (value.current_failure?.message) return {
       stage: value.current_failure.layer || (['invalid_json', 'invalid_contract'].includes(value.current_failure.status || '') ? 'format' : 'evidence'),
+      kind: classification.kind,
       message: value.current_failure.message,
       ...(value.diagnostics?.includes('【初始候选问题（历史诊断）】') ? { historical_diagnostics: value.diagnostics.split('【初始候选问题（历史诊断）】')[1]!.trim() } : {}),
     }
-    if (value.failure_stage === 'recovery' || value.code === 'structured_checkpoint_identity_mismatch' || value.code === 'structured_correction_exhausted') return { stage: 'recovery', message: sourceAnalysisFailureMessage(issue) }
-    if (value.code === 'model_json_syntax' || value.code === 'model_field_contract') return { stage: 'format', message: sourceAnalysisFailureMessage(current) }
-    if (value.code === 'model_business_validation' && value.structuredOutputContract === 'script_source_evidence_repair') return { stage: 'evidence', message: sourceAnalysisFailureMessage(current) }
+    if (value.failure_stage === 'recovery' || value.code === 'structured_checkpoint_identity_mismatch' || value.code === 'structured_correction_exhausted') return { stage: 'recovery', kind: classification.kind, message: sourceAnalysisFailureMessage(issue) }
+    if (value.code === 'model_json_syntax' || value.code === 'model_field_contract') return { stage: 'format', kind: classification.kind, message: sourceAnalysisFailureMessage(current) }
+    if (value.code === 'model_business_validation' && value.structuredOutputContract === 'script_source_evidence_repair') return { stage: 'evidence', kind: classification.kind, message: sourceAnalysisFailureMessage(current) }
     current = value.cause
   }
-  return { stage: 'content', message: sourceAnalysisFailureMessage(issue) }
+  return { stage: 'content', kind: classification.kind, message: sourceAnalysisFailureMessage(issue) }
 }

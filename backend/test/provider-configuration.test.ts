@@ -29,6 +29,58 @@ async function fixture(models = [textModel('first'), textModel('second')]) {
 }
 const snapshot = (id: string) => ({ provider: one('SELECT * FROM providers WHERE id=?', id), models: all('SELECT * FROM models WHERE provider_id=? ORDER BY id', id) })
 
+test('output sample checks send the saved wire mode and expire when connection settings change', async t => {
+  const created = await fixture([textModel('sample')])
+  const id = created.models[0].id
+  const url = `/api/models/${id}/structured-output-check`
+  let sample = '{"category":"record","entries":[{"id":"sample-1","count":2}]}'
+  const wire: Record<string, any>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    wire.push(JSON.parse(String(options.body)))
+    await new Promise(resolve => setImmediate(resolve))
+    return Response.json({ status: 'completed', output_text: sample })
+  })
+  const listed = async () => (await call('GET', '/api/models')).find((model: { id: string }) => model.id === id).structured_output_check
+  const checks = await Promise.all([call('POST', url), call('POST', url)])
+  assert.deepEqual(checks[0], checks[1])
+  assert.equal(checks[0].status, 'passed')
+  assert.equal(checks[0].mode, 'json_schema')
+  assert.equal(wire.length, 1)
+  assert.equal(wire[0]!.text.format.type, 'json_schema')
+  assert.equal(wire[0]!.text.format.strict, true)
+  const modelTasks = await call('GET', '/api/model-requests')
+  const sampleTask = modelTasks.find((task: { model_id: string; attempts: unknown[] }) => task.model_id === id && task.attempts.length >= 1)
+  assert.ok(sampleTask)
+  assert.equal(sampleTask.provider_id, created.models[0].provider_id)
+  assert.equal(sampleTask.route, '/api/models/:id/structured-output-check')
+  assert.equal(sampleTask.operation_stage, 'model_configuration')
+  assert.ok(sampleTask.attempts.length >= 1)
+  assert.deepEqual(await listed(), checks[0])
+  sample = '{"category":"record","entries":[]}'
+  assert.equal((await call('POST', url)).status, 'format_mismatch')
+  assert.equal((await listed()).status, 'format_mismatch')
+  await call('PATCH', `/api/models/${id}`, { remote_id: 'changed' })
+  assert.equal(await listed(), undefined)
+})
+
+test('native Messages sample rejects unexpected tool output without issuing a compatibility request', async t => {
+  const created = await call('POST', '/api/providers/configuration', {
+    provider: { name: '样本验证', base_url: 'https://fixture.invalid/v1', protocol: 'anthropic_messages' },
+    models: [textModel('sample', { protocol: 'anthropic_messages', settings: { text_api: { mode: 'standard', output_mode: 'auto' } } })],
+  })
+  let requests = 0
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    requests++
+    const sent = JSON.parse(String(options.body))
+    assert.equal(sent.output_config.format.type, 'json_schema')
+    assert.equal(sent.tools, undefined)
+    return Response.json({ content: [{ type: 'tool_use', id: 'unexpected', name: 'unexpected', input: {} }], stop_reason: 'tool_use' })
+  })
+  const result = await call('POST', `/api/models/${created.models[0].id}/structured-output-check`)
+  assert.equal(result.status, 'request_failed')
+  assert.equal(requests, 1)
+})
+
 test('legacy provider protocols stay unset and individual provider APIs persist explicit defaults', async () => {
   const provider = await call('POST', '/api/providers', { name: '旧配置', base_url: 'https://fixture.invalid/v1' })
   assert.equal(provider.protocol, null)

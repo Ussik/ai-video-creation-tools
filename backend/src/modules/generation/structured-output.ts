@@ -208,6 +208,7 @@ export function completeStructuredRoot(raw: string, options: {
   allowFenceExplanation?: boolean
   fallbackToCandidate?: boolean
   candidateSchema?: z.ZodType
+  strictSyntax?: boolean
 } = {}): { value: unknown; recovered?: boolean } | undefined {
   const text = raw.trim()
   const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text)
@@ -225,6 +226,7 @@ export function completeStructuredRoot(raw: string, options: {
   // Attempt to parse as-is first
   try { return { value: JSON.parse(payload) } }
   catch (firstError) {
+    if (options.strictSyntax) return undefined
     // Attempt automatic JSON repair for common issues
     const repaired = attemptJsonRepair(payload)
     if (repaired !== payload) {

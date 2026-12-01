@@ -123,6 +123,18 @@ test('new run namespaces retain original ledger and receipts and enforce the run
   assert.equal(calls, limits.max_runs)
 })
 
+test('a full restart reuses validated profiles instead of regenerating them', async () => {
+  const f = await fixture()
+  const initial = await f.coordinator.execute({ request_id: randomUUID() }, freshSignal(), async run => {
+    assert.equal(run.reuse_validated_profiles, false)
+    return f.plan
+  })
+  await f.coordinator.execute({ request_id: randomUUID(), restart_from_run_id: initial.preparation!.run_id }, freshSignal(), async run => {
+    assert.equal(run.reuse_validated_profiles, true)
+    return f.plan
+  })
+})
+
 test('per-run requests remain bounded and a fresh run cannot reset the task-wide request budget', async () => {
   const f = await fixture(); let dispatches = 0
   const work = async () => { for (let i = 0; i <= limits.run_requests; i++) { request(); dispatches++ } return f.plan }
@@ -337,6 +349,28 @@ test('a changed current scope has its own bounded explicit entry after three old
   await assert.rejects(next.execute({ request_id: randomUUID(), prepare_current_from_run_id: run.preparation!.run_id }, freshSignal(), async () => assert.fail('unchanged source cannot create new range')), { code: 'canvas_preparation_current_scope_blocked' })
 })
 
+test('continuing a source update keeps validated object reuse enabled after reopening the run', async () => {
+  const f = await fixture()
+  const original = await f.coordinator.execute({ request_id: randomUUID() }, freshSignal(), async run => {
+    assert.equal(run.reuse_validated_profiles, false)
+    return f.plan
+  })
+  const scope = { ...f.scope, signature: 'b'.repeat(64) }
+  const updated = await canvasPreparationRuns(scope).execute({ request_id: randomUUID(),
+    prepare_current_from_run_id: original.preparation!.run_id }, freshSignal(), async run => {
+    assert.equal(run.reuse_validated_profiles, true)
+    return { ...f.plan, signature: scope.signature, status: 'partial' }
+  })
+  let continued = false
+  await canvasPreparationRuns(scope).execute({ request_id: randomUUID(), run_id: updated.preparation!.run_id,
+    unit_keys: ['remaining-profile'] }, freshSignal(), async run => {
+    continued = true
+    assert.equal(run.reuse_validated_profiles, true)
+    return { ...f.plan, signature: scope.signature }
+  })
+  assert.equal(continued, true)
+})
+
 test('discard marks only stale adoption intent, preserves plan and usage and does not buy a new run', async () => {
   const f = await fixture()
   const done = await f.coordinator.execute({ request_id: randomUUID() }, freshSignal(), async () => { request(); return f.plan })
@@ -386,4 +420,38 @@ test('recovery exposes persisted real steps in latest-update order without dispa
       return f.plan
     }))
   } finally { observation.finish('succeeded') }
+})
+
+test('a retired unknown request can be replaced after the full-restart limit, charging the original task', async () => {
+  const f = await fixture()
+  let result = await f.coordinator.execute({ request_id: randomUUID() }, freshSignal(), async () => f.plan)
+  for (let index = 1; index < limits.max_runs; index++) {
+    const previous = result.preparation!.run_id
+    const id = randomUUID()
+    if (index < limits.max_runs - 1) {
+      result = await f.coordinator.execute({ request_id: id, restart_from_run_id: previous }, freshSignal(), async () => f.plan)
+    } else {
+      await assert.rejects(f.coordinator.execute({ request_id: id, restart_from_run_id: previous }, freshSignal(), async () => {
+        const history = generationUnitStore(f.scope.projectId, f.scope.namespaces[0]! + ':run:' + id, { raw: 1 })
+        const checkpoint = history.read()
+        checkpoint.steps['response:unit:unknown'] = { input_hash: 'a'.repeat(64), value: { input_hash: 'a', initial_started: { input_hash: 'a' } } }
+        history.save(checkpoint)
+        request()
+        throw new TextProviderError('connection lost', true, 'connection_error')
+      }))
+    }
+  }
+  const status = f.coordinator.snapshot()!.preparation
+  assert.equal(status.state, 'unknown')
+  assert.equal(status.can_restart_all, false)
+  assert.equal(status.inspection!.can_abandon, true)
+  const id = randomUUID()
+  const resumed = await f.coordinator.execute({ request_id: id, restart_from_run_id: status.run_id, abandon_unknown: true }, freshSignal(), async selected => {
+    assert.equal(selected.id, id)
+    assert.equal(selected.reuse_validated_profiles, true)
+    request()
+    return f.plan
+  })
+  assert.equal(resumed.preparation!.budget.task_requests, 2)
+  assert.equal(resumed.preparation!.can_restart_all, false)
 })

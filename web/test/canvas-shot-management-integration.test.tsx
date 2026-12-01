@@ -21,7 +21,7 @@ for (const key of ['window', 'document', 'navigator', 'Node', 'Document', 'HTMLE
   Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as unknown as Record<string, unknown>)[key] })
 }
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, getComputedStyle: dom.window.getComputedStyle.bind(dom.window) })
-Object.defineProperty(dom.window, 'matchMedia', { value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) })
+Object.defineProperty(dom.window, 'matchMedia', { value: (query: string) => ({ matches: query === '(min-width: 1101px)', addEventListener() {}, removeEventListener() {} }) })
 Object.defineProperty(dom.window.document, 'fonts', { value: { addEventListener() {}, removeEventListener() {} } })
 dom.window.HTMLElement.prototype.scrollIntoView = () => {}
 dom.window.HTMLElement.prototype.scrollTo = () => {}
@@ -110,8 +110,9 @@ async function check(label: string) {
   const node = document.querySelector<HTMLInputElement>(`input[type="checkbox"][aria-label="${label}"]`)
   assert.ok(node, label); await act(async () => node.click()); await settle()
 }
-function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string }) {
+function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string; batch?: boolean }) {
   let detail = fixture(), saved = false
+  if (references?.batch) detail.shots = [oldShot, ...[1, 2].map(position => ({ ...oldShot, position, id: `shot-${position}`, title: `镜头 ${position + 1}` }))]
   if (historicalExisting) detail = { ...detail, shots: [newShot], historical_shots: [{ ...oldShot, superseded_by: 'new-design' }] }
   const requests: Array<{ path: string; method: string; body: any }> = []
   const graph: CanvasGraph = { revision: 'empty', nodes: [{ id: `project-script:${projectId}`, type: 'project_script_ref', x: 60, y: 80, width: 440, height: 320, title: '月台故事', text: '', prompt: '', asset_id: null, shot_id: null, model_id: null, job_id: null, settings: {} }], edges: [] }
@@ -124,7 +125,10 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
   const snapshot = (): ShotManagementSnapshot => ({ revision: saved ? 'saved-plan' : 'initial',
     designs: [{ id: 'old-design', name: '旧方案', canvas_id: projectId }, ...(saved || historicalExisting ? [{ id: 'new-design', name: '分镜方案 2', canvas_id: null, canvas_pending: true }] : [])],
     canvases: [{ id: projectId, name: '原始画布' }, ...(references?.target ? [{ id: references.target, name: '另一画布' }] : [])], scenes: [scene], trashed_assets: [],
-    shots: [...detail.shots, ...(detail.historical_shots || [])].map(shot => ({ shot, design_name: shot.design_id === 'new-design' ? '分镜方案 2' : '旧方案', canvas_refs: [], asset_count: 0, deleted_at: null, delete_blockers: [] })),
+    shots: [...detail.shots, ...(detail.historical_shots || [])].map(shot => {
+      const canvasRefs = graph.nodes.some(node => node.shot_id === shot.id) ? [{ id: projectId, name: '原始画布' }] : []
+      return { shot, design_name: shot.design_id === 'new-design' ? '分镜方案 2' : '旧方案', canvas_refs: canvasRefs, asset_count: 0, deleted_at: null, delete_blockers: [] }
+    }),
   })
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     const path = String(url), method = init?.method || 'GET', body = init?.body ? JSON.parse(String(init.body)) : null
@@ -132,7 +136,10 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
     if (path === `/api/projects/${projectId}/canvases`) return Response.json([{ id: projectId, project_id: projectId, name: '原始画布', is_default: true, node_count: 0, viewport: null, design_id: 'old-design' }])
     if (path === `/api/projects/${projectId}/skills/defaults`) return Response.json({ policies: [] })
     if (path === `/api/projects/${projectId}/canvas`) {
-      if (method === 'PUT' && references) { Object.assign(graph, body, { revision: 'saved-reference-graph' }); return Response.json(graph) }
+      if (method === 'PUT' && references) {
+        assert.equal(body.revision, graph.revision)
+        Object.assign(graph, body, { revision: `saved-${requests.length}` }); return Response.json(graph)
+      }
       assert.equal(method, 'GET', 'independent plans cannot change the original graph'); return Response.json(graph)
     }
     if (references?.target && path === `/api/projects/${projectId}/canvases/${references.target}`) {
@@ -155,12 +162,12 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
     if (references && path.endsWith('/script/canvas/prepare')) return Response.json({ signature, scene_ids: [scene.id], profiles: [], reference_usage_version: 1 })
     if (references && path.endsWith('/script/canvas/commit')) { prepared = true; installReferences(); return Response.json({}) }
     if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design', target_canvas_id: projectId,
-      shots: [oldShot], visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0 }) : Response.json({ detail: '模拟画布准备暂时不可用' }, { status: 503 })
+      shots: detail.shots.filter(shot => body.shot_ids.includes(shot.id)), visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0 }) : Response.json({ detail: '模拟画布准备暂时不可用' }, { status: 503 })
     throw new Error(`Unexpected ${method} ${path}`)
   })
-  return { requests, detail: () => detail }
+  return { requests, graph, detail: () => detail }
 }
-async function mount(server: ReturnType<typeof mockApi>, request = { id: 'request-1', sceneIds: [scene.id] }) {
+async function mount(server: ReturnType<typeof mockApi>, request: { id: string; sceneIds: string[] } | null = { id: 'request-1', sceneIds: [scene.id] }) {
   dom.window.localStorage.clear(); dom.window.sessionStorage.clear(); frames.clear()
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
   const props: ProjectCanvasProps = { detail: server.detail(), models: [textModel],
@@ -168,9 +175,15 @@ async function mount(server: ReturnType<typeof mockApi>, request = { id: 'reques
     initialLocation: { view: 'canvas', storyboardId: null }, shotManagementRequest: request,
     onRefresh: async () => { props.detail = server.detail(); render() }, onOpenModels() {}, onNavigate() {}, onOpenScriptCreator() {} }
   const render = () => root.render(<MantineProvider env="test"><ProjectCanvas {...props} /></MantineProvider>)
+  if (!request) {
+    props.projectHeader = true
+    props.onCloseShotWorkspace = () => { props.workspace = 'canvas'; props.projectHeader = true; render() }
+    props.onOpenShotWorkspace = () => { props.workspace = 'shots'; props.projectHeader = false; render() }
+  }
   try { await act(render); await settle() }
   catch (issue) { await act(() => root.unmount()); container.remove(); throw issue instanceof AggregateError ? issue.errors[0] : issue }
-  return { rerender: async () => { await act(render); await settle() }, destroy: async () => { await act(() => root.unmount()); await settle(); container.remove(); frames.clear() } }
+  return { showShots: async () => { await act(() => props.onOpenShotWorkspace?.()); await settle() },
+    rerender: async () => { await act(render); await settle() }, destroy: async () => { await act(() => root.unmount()); await settle(); container.remove(); frames.clear() } }
 }
 
 test('the actual canvas reads a completed generation column while accepted script data remains empty', async t => {
@@ -271,6 +284,56 @@ test('a valid reference preparation cache imports profile nodes into the existin
     assert.equal(save.body.nodes.filter((node: any) => node.shot_id === 'old-shot').length, 1)
     assert.ok(server.requests.some(request => request.path.endsWith('/script/storyboard/canvas')))
     assert.equal(server.requests.some(request => request.path.endsWith('/canvas/prepare')), false)
+  } finally { await view.destroy() }
+})
+
+test('the project page saves deletion and restores all selected shots with their prepared references', async t => {
+  const server = mockApi(t, false, { batch: true }), view = await mount(server, null)
+  const shotIds = server.detail().shots.map(shot => shot.id).sort()
+  const savedShotNodes = () => server.graph.nodes.filter(node => node.shot_id)
+  async function addAllShots() {
+    await check('选择当前筛选的全部镜头')
+    await click('加入画布')
+    await click('确认加入')
+    assert.deepEqual(savedShotNodes().map(node => node.shot_id).sort(), shotIds)
+    assert.ok(!document.querySelector('.shot-manager-page'), 'the successful import opens the canvas')
+  }
+  try {
+    await view.showShots()
+    await addAllShots()
+    const profile = server.graph.nodes.find(node => node.settings.visual_profile_id)!
+    const initialIds = savedShotNodes().map(node => node.id)
+    for (const id of initialIds) {
+      const node = document.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!
+      assert.ok(node)
+      await act(async () => node.click()); await settle()
+      const canvas = document.querySelector('.pc-flow')!
+      await act(async () => canvas.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true })))
+      await settle(); await click('移除')
+    }
+    await click('管理分镜')
+    assert.equal(savedShotNodes().length, 0)
+    assert.equal([...document.querySelectorAll('.shot-manager-row-references')].filter(label => label.textContent === '未加入画布').length, 3)
+    await addAllShots()
+    assert.ok(savedShotNodes().every(node => !initialIds.includes(node.id)))
+    assert.equal(server.graph.nodes.find(node => node.settings.visual_profile_id)?.id, profile.id)
+    await view.showShots()
+    await addAllShots()
+    assert.equal(server.requests.filter(request => request.method === 'PUT').length, 3, 'a repeat add does not write duplicates')
+    assert.equal(server.requests.some(request => request.path.endsWith('/canvas/prepare')), false)
+  } finally { await view.destroy() }
+})
+
+test('the wide project canvas opens the imported node composer below its card', async t => {
+  const server = mockApi(t, false, {}), view = await mount(server, null)
+  try {
+    await click('导入分镜')
+    const shot = server.graph.nodes.find(node => node.shot_id === oldShot.id)!
+    assert.ok(shot)
+    const node = document.querySelector<HTMLElement>(`.react-flow__node[data-id="${shot.id}"]`)!
+    assert.ok(node)
+    await act(async () => node.click()); await settle()
+    assert.ok(document.querySelector('.pc-node-toolbar [data-placement="bottom"] .pc-prompt-composer'))
   } finally { await view.destroy() }
 })
 

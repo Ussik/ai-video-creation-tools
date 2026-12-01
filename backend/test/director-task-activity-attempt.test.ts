@@ -23,6 +23,8 @@ async function api(method: 'GET' | 'POST', url: string, payload?: unknown) {
 }
 const historical: ScriptActivity = { id: 'old-request', kind: 'model', scope: 'step', parent_id: 'old-step',
   status: 'failed', label: '旧正文请求', summary: '保留这条活动及其结果', attempt: 0,
+  failure_kind: 'business', request_category: 'targeted', input_source_chars: 1723,
+  request_elapsed_ms: 4800, received_events: 6, last_event_ms: 4750, event_silence_ms: 50,
   started_at: 1, ended_at: 6, duration_ms: 5, request_bytes: 24, output_tokens: 9, output: '已收到的完整内容摘要' }
 function taskInput() {
   const id = crypto.randomUUID(), conversationId = crypto.randomUUID()

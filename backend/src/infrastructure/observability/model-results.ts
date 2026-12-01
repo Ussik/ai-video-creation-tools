@@ -2,7 +2,7 @@ import type { TextInputScopeDiagnostics } from '../providers/text-input-scope.js
 export const modelOperationStages = ['dialogue_source_correction', 'timing_repair', 'outline_generation', 'outline_review', 'shot_expansion', 'format_correction', 'director_review',
   'content_repair', 'repair_scope_review', 'recheck', 'script_outline', 'script_characters', 'script_locations', 'script_props', 'script_episode', 'script_review',
   'source_analysis', 'source_directory', 'source_synthesis', 'source_characters', 'source_timeline', 'source_threads', 'source_uncertainties', 'source_review', 'visual_organization', 'prompt_optimization', 'prompt_review', 'image_understanding',
-  'video_understanding', 'continuity_review', 'canvas_adjustment', 'image_generation', 'video_generation', 'speech_generation'] as const
+  'video_understanding', 'continuity_review', 'canvas_adjustment', 'image_generation', 'video_generation', 'speech_generation', 'model_configuration'] as const
 export type ModelOperationStage = typeof modelOperationStages[number]
 export const modelOperationStageLabels: Record<ModelOperationStage, string> = {
   dialogue_source_correction: '台词来源纠正', timing_repair: '时长校正', outline_generation: '大纲生成', outline_review: '大纲校验', shot_expansion: '镜头扩写', format_correction: '格式修正', director_review: '导演复核',
@@ -11,7 +11,7 @@ export const modelOperationStageLabels: Record<ModelOperationStage, string> = {
   source_timeline: '事件整合', source_threads: '伏笔整合', source_uncertainties: '不确定事项整合', source_review: '原稿复核',
   visual_organization: '视觉设定整理', prompt_optimization: '提示词优化', prompt_review: '提示词复核', image_understanding: '图片理解',
   video_understanding: '视频理解', continuity_review: '连续性复核', canvas_adjustment: '画布调整', image_generation: '图片生成',
-  video_generation: '视频生成', speech_generation: '语音生成',
+  video_generation: '视频生成', speech_generation: '语音生成', model_configuration: '模型配置检查',
 }
 export type ModelResultStatus = 'valid' | 'invalid_json' | 'invalid_contract' | 'invalid_business' | 'passed' | 'needs_work' | 'inconclusive'
 export type StructuralChangeEvent = { source: 'patch_merge' | 'schema_normalization' | 'business_validation'; field_path: string; before_hash: string; after_hash: string }
@@ -31,6 +31,7 @@ export type ModelResultEvent = Partial<TextInputScopeDiagnostics> & { cache_hit?
   recovery_type?: 'local_migration' | 'unit_resume' | 'partial_batch' | 'blocked' | 'none'; model_request_count?: number; local_validation_count?: number; attempt?: number;
   input_source_chars?: number; input_index_chars?: number; evidence_expanded?: boolean; repair_type?: 'syntax_insertions' | 'local_fields' | 'local_reuse';
   recovery_action?: 'started' | 'response_saved' | 'stopped' | 'boundary_transfer'; recovery_error_type?: 'format' | 'reference';
+  failure_kind?: 'transport' | 'unknown_result' | 'invalid_json' | 'invalid_schema' | 'business' | 'quality' | 'version_conflict' | 'cancelled' | 'configuration' | 'unknown';
   recovery_attempts?: number; recovery_input_chars?: number; recovery_output_chars?: number;
   request_category?: 'full_source' | 'targeted' | 'local_patch' | 'local_reuse' }
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000
@@ -44,6 +45,11 @@ export function safeModelResult(value: unknown): ModelResultEvent | undefined {
     : item.phase === 'quality' ? ['passed', 'needs_work', 'inconclusive'] : []
   if (!allowed.includes(item.status)) return
   const event: ModelResultEvent = { phase: item.phase, status: item.status }
+  if (item.failure_kind) event.failure_kind = item.failure_kind
+  else if (item.status === 'invalid_json') event.failure_kind = 'invalid_json'
+  else if (item.status === 'invalid_contract') event.failure_kind = 'invalid_schema'
+  else if (item.status === 'invalid_business') event.failure_kind = 'business'
+  else if (item.status === 'needs_work' || item.status === 'inconclusive') event.failure_kind = 'quality'
   for (const key of ['input_scene_count', 'input_shot_count', 'input_scope_chars', 'input_rules_chars', 'input_facts_chars', 'input_profiles_chars', 'input_original_chars', 'input_transport_chars', 'input_transport_estimated_tokens'] as const) if (integer(item[key])) event[key] = item[key]
   if (typeof item.input_schema_hash === 'string' && /^[a-f0-9]{64}$/.test(item.input_schema_hash)) event.input_schema_hash = item.input_schema_hash
   if (typeof item.input_schema_present === 'boolean') event.input_schema_present = item.input_schema_present
@@ -81,6 +87,7 @@ export function safeModelResult(value: unknown): ModelResultEvent | undefined {
   if (integer(item.attempt)) event.attempt = item.attempt
   if (Array.isArray(item.section_ids) && item.section_ids.length <= 1000 && item.section_ids.every(integer)) event.section_ids = item.section_ids
   if (typeof item.failure_code === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(item.failure_code)) event.failure_code = item.failure_code
+  if (['transport', 'unknown_result', 'invalid_json', 'invalid_schema', 'business', 'quality', 'version_conflict', 'cancelled', 'configuration', 'unknown'].includes(item.failure_kind || '')) event.failure_kind = item.failure_kind
   if (Array.isArray(item.schema_issue_codes)) event.schema_issue_codes = [...new Set(item.schema_issue_codes.filter(code => ['invalid_type', 'invalid_value', 'too_big', 'too_small', 'invalid_format', 'not_multiple_of', 'unrecognized_keys', 'invalid_union', 'invalid_key', 'invalid_element', 'custom'].includes(code)))].slice(0, 16)
   if (Array.isArray(item.field_paths)) event.field_paths = item.field_paths.filter(path => typeof path === 'string' && path.length <= 150 && /^(?:\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*|\[\d+\])*|[a-zA-Z_][a-zA-Z_0-9.\[\]]{0,149})$/.test(path)).slice(0, 100)
   if (['full_source', 'targeted', 'local_patch', 'local_reuse'].includes(item.request_category || '')) event.request_category = item.request_category
@@ -113,6 +120,7 @@ export function modelContractStage(name?: string): ModelOperationStage | undefin
   const sourceStages: Record<string, ModelOperationStage> = { script_source_map: 'source_directory', script_source_story: 'source_synthesis',
     script_source_story_overview: 'source_synthesis', script_source_story_characters: 'source_characters', script_source_story_characters_merge: 'source_characters',
     script_source_story_timeline: 'source_timeline', script_source_story_threads: 'source_threads', script_source_story_uncertainties: 'source_uncertainties',
+    script_source_story_fact_verify: 'source_review', script_source_story_fact_supplement: 'content_repair',
     script_source_quality_repair: 'content_repair', script_source_quality_repair_batch: 'content_repair' }
   if (sourceName && Object.hasOwn(sourceStages, sourceName)) return sourceStages[sourceName]
   if (name?.startsWith('script_source_')) return /quality|review/.test(name) ? 'source_review' : 'source_analysis'

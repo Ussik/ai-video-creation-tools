@@ -10,6 +10,8 @@ import type { z } from 'zod'
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { withModelOperationStage, type ModelOperationStage } from '../generation/model-result-observation.js'
+import { createLocationDesign } from './script-location-design.js'
+import { createPropDesign } from './script-prop-design.js'
 
 type Request = z.infer<typeof workflowRequest>
 export type ScriptWorkTask = {
@@ -73,6 +75,7 @@ export function scopedScriptSteps(parent: GenerationSteps, prefix: string): Gene
       .filter(([id]) => id.startsWith(`${prefix}/`)).map(([id, value]) => [id.slice(prefix.length + 1), value])) } },
     retain(id, label, input, value, validate, parentId) { return parent.retain(key(id), label, input, value, validate, parentId) },
     forget(id) { parent.forget(key(id)) },
+    readStructuredResponse(id, input, name, prompt, schema) { return parent.readStructuredResponse?.(key(id), input, name, prompt, schema) },
     run(id, label, input, work, validate, parentId) { return parent.run(key(id), label, input, work, validate, parentId) },
   }
 }
@@ -93,6 +96,8 @@ type ScriptWorkOptions = {
   request: Request; steps: GenerationSteps; signal?: AbortSignal; contextRetrieval?: boolean; contextSource?: StageContextSource;
   preserved?: WorkflowDraft['artifacts'];
   legacyWork?: RetainedScriptWork;
+  manuscriptDesign?: { instructions: string; writingInstructions?: string; documents: readonly WorkflowDraft['artifacts'][number][];
+    assertCurrent: () => void; settledLegacyRead?: boolean; fixedThinkingTokens?: number; confirmedList?: string };
   prompt: (task: ScriptWorkTask, dependencies: WorkflowDraft[]) => string;
   generate: (task: ScriptWorkTask) => StageStreamGenerator;
   onTask?: (task: ScriptWorkTask, status: 'running' | 'succeeded' | 'failed', draft?: WorkflowDraft, error?: unknown, timing?: ScriptWorkTiming) => void;
@@ -196,6 +201,13 @@ function retainedLegacyGroupWork(options: ScriptWorkOptions): RetainedScriptWork
 
 export async function executeScriptWorkPlan(options: ScriptWorkOptions): Promise<WorkflowDraft> {
   const plan = scriptWorkPlan(options.request)
+  const manuscript = options.contextSource?.manuscript
+  const designStage = options.request.stage === 'locations' ? 'location' : options.request.stage === 'props' ? 'prop' : undefined
+  const manuscriptDesign = designStage && options.manuscriptDesign && manuscript
+    ? (designStage === 'location' ? createLocationDesign : createPropDesign)({
+      ...options.manuscriptDesign, source: { version: options.contextSource!.version, manuscript },
+      stageSteps: scopedScriptSteps(options.steps, `${designStage}-source`), signal: options.signal })
+    : undefined
   const grouped = retainedLegacyGroupWork(options)
   const legacyWork: RetainedScriptWork = { artifacts: [...grouped.artifacts, ...(options.legacyWork?.artifacts || [])],
     continuations: { ...grouped.continuations, ...options.legacyWork?.continuations } }
@@ -212,7 +224,8 @@ export async function executeScriptWorkPlan(options: ScriptWorkOptions): Promise
       options.onTask?.(task, 'running')
       const dependencies = task.depends_on.map(id => completed.get(id)!)
       const { request, preserved, missing, generationRequest, prompt } = workInput(options, task, dependencies)
-      const steps = scopedScriptSteps(options.steps, `${request.stage === 'episode' ? 'work' : 'work:document'}:${task.id}`)
+      const prefix = `${request.stage === 'episode' ? 'work' : 'work:document'}:${task.id}`
+      const steps = scopedScriptSteps(options.steps, prefix)
       try {
         if (!missing.length) {
           const draft = restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...request, artifacts: preserved, scenes: [] }), preserved)
@@ -231,10 +244,40 @@ export async function executeScriptWorkPlan(options: ScriptWorkOptions): Promise
           const continuation = legacyWork.continuations[task.artifact_types[0]!]
           if (fresh && continuation) steps.retain('draft:stream:state', '迁移已完成创作单元',
             { strategy: 'stage-semantic-stream-v1', request: generationRequest, prompt }, continuation, value => stageContinuationStateSchema.parse(value))
-          const value = await withModelOperationStage(`script_${options.request.stage}` as ModelOperationStage, () => generateStageDraftWithContinuation(generationRequest, prompt, options.generate({ ...task, artifact_types: missing }), {
-            steps, signal: options.signal, contextRetrieval: options.contextRetrieval, contextSource: options.contextSource, onProgress: message => options.onProgress?.(task, message),
-            onRetry: (attempt, delayMs) => options.onRetry?.(task, attempt, delayMs),
-          }), { unit_index: plan.findIndex(item => item.id === task.id), unit_count: plan.length })
+          const oldStream = steps.checkpoint.steps['draft:stream:state']
+          const oldState = stageContinuationStateSchema.safeParse(oldStream?.value)
+          const retainedStream = oldState.success && (oldState.data.artifacts.length || oldState.data.blocks.length ||
+            oldState.data.pendingArtifacts.length || oldState.data.blockedArtifacts.length || oldState.data.pendingBlockResponse)
+          const design = !retainedStream ? manuscriptDesign : undefined
+          if (design) {
+            const marker = `${designStage}-design:active`
+            const migrated = steps.checkpoint.steps[marker]?.input_hash === signature(input)
+            const pendingLegacy = !migrated && Object.entries(options.steps.checkpoint.steps).some(([id, entry]) => {
+              if (!id.startsWith(`response:${prefix}/draft:`)) return false
+              const value = entry.value as { initial_started?: unknown; correction_started?: unknown; correction?: unknown }
+              return value && (value.initial_started || value.correction_started && !value.correction)
+            })
+            if (pendingLegacy && !options.manuscriptDesign?.settledLegacyRead) throw Object.assign(
+              new Error('旧设计请求的结果尚未确认，已保留请求记录。'), { statusCode: 409, code: 'structured_initial_delivery_pending' })
+            if (!migrated) steps.retain(marker, '按单元继续设计', input, true, value => value === true)
+          }
+          const value = await withModelOperationStage(`script_${options.request.stage}` as ModelOperationStage, async () => {
+            if (design) {
+              const generate = options.generate({ ...task, artifact_types: missing })
+              const artifacts = dependencies.flatMap(draft => draft.artifacts)
+              const propListSteps = scopedScriptSteps(options.steps, 'work:document:props:props')
+              const retainedList = designStage === 'prop' && !propListSteps.checkpoint.steps['prop-design:active']
+                ? artifacts.find(artifact => artifact.artifact_type === 'props')?.content : undefined
+              const document = { type: missing[0]!, steps,
+                generate: (text: string, contract?: Parameters<typeof generate>[1]) => generate(text, contract),
+                dependencies: artifacts, retainedList, onProgress: (message: string) => options.onProgress?.(task, message) }
+              return { artifacts: [await design(document)], scenes: [] }
+            }
+            return generateStageDraftWithContinuation(generationRequest, prompt, options.generate({ ...task, artifact_types: missing }), {
+              steps, signal: options.signal, contextRetrieval: options.contextRetrieval, contextSource: options.contextSource, onProgress: message => options.onProgress?.(task, message),
+              onRetry: (attempt, delayMs) => options.onRetry?.(task, attempt, delayMs),
+            })
+          }, { unit_index: plan.findIndex(item => item.id === task.id), unit_count: plan.length })
           return restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...value, ...request, artifacts: [...preserved, ...value.artifacts] }), preserved)
         }, value => restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...(value as WorkflowDraft), ...request }), preserved))
         options.signal?.throwIfAborted()

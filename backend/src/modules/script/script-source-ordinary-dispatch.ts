@@ -436,6 +436,7 @@ export function sourceStoryCorrectionDispatchAuthorized(context: Context, reques
   const { state } = context, grant = currentGrant(context), work = state.story_work
   if (!grant || !work || work.input_hash !== grant.work_hash) return false
   const task = work.tasks.find(task => task.key === request.task_key), cp = task?.output_candidate?.checkpoint, frozen = cp?.correction_request
+  const contractName = `script_source_story_${request.task_key.split(':')[0]}`
   if (!task || task.result !== undefined || task.output_checkpoint || task.recovery || !cp || !frozen ||
     task.output_candidate?.context_hash !== request.candidate_hash || cp.input_hash !== request.base_input_hash ||
     typeof cp.raw !== 'string' || typeof cp.original_raw !== 'string' || cp.raw !== cp.original_raw ||
@@ -443,8 +444,7 @@ export function sourceStoryCorrectionDispatchAuthorized(context: Context, reques
     frozen.base_input_hash !== request.base_input_hash || frozen.input_hash !== request.correction_input_hash ||
     frozen.input_hash !== fingerprint([frozen.prompt, frozen.contract]) ||
     cp.correction_started && cp.correction_started.input_hash !== frozen.input_hash ||
-    !(frozen.contract.name === `script_source_story_${request.task_key.split(':')[0]}` ||
-      request.task_key.startsWith('timeline:') && frozen.contract.name === 'script_source_story_timeline_local_repair') ||
+    ![contractName, `${contractName}_local_repair`].includes(frozen.contract.name) ||
     request.request_key !== digest([state.model_id, frozen.prompt, frozen.contract]) ||
     !/^[a-f0-9]{64}$/.test(request.initial_request_key)) return false
   if (!grant.protected_task_keys.includes(task.key)) return initialRunId === grant.run_id

@@ -4,7 +4,7 @@ export function withFixtureVisualCoverage(raw: string, prompt: string) {
   const draft = JSON.parse(raw)
   if (draft.visual_coverage) return raw
   const scenes = JSON.parse(prompt.split('选定场次：').at(-1)!.split('\n选定场次已规划镜头：')[0]!)
-  const shots = JSON.parse(prompt.split('选定场次已规划镜头：').at(-1)!)
+  const shots = JSON.parse(prompt.split('选定场次已规划镜头：').at(-1)!.split('\n')[0]!)
   draft.visual_coverage = fixtureVisualCoverage(draft.profiles, scenes, shots)
   return JSON.stringify(draft)
 }

@@ -186,7 +186,10 @@ test('replacing the upload does not reuse a previous revision base or an unconfi
       assert.equal(ready.status, 'ready', ready.error || '')
       assert.equal(prompts.filter(prompt => prompt.includes(mapMarker)).length, sourceWorkPlan(scriptSourcePassages(uploaded)).length)
       assert.equal(snapshot(id).revision_reuse, undefined)
-      assertFullSynthesis(prompts, uploaded)
+      assert.ok(prompts.some(prompt => prompt.includes(storyMarker) &&
+        inputFor<{ source: { content?: string }; part?: { kind: string } }>(prompt, storyMarker).source.content === uploaded))
+      assert.ok(prompts.some(prompt => prompt.includes('逐条核对事件陈述')))
+      assert.ok(!prompts.some(prompt => prompt.includes(reviewMarker)))
       assertEvidence(uploaded, ready.sections)
     } finally { await next.close() }
   } finally { await analyzer.close() }

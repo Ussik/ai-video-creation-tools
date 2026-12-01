@@ -76,8 +76,8 @@ import { scriptArtifactLabels, scriptStageArtifacts } from '@video-studio/shared
 import { scriptTaskDeliverables } from '@video-studio/shared/script/script-task-contract'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { scriptSourceExtensions, scriptSourceFileLimit, type ScriptSourceDocument, type ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
-import ScriptSourceRequestRecovery, { type SourceRecoveryPresentation } from './ScriptSourceRequestRecovery'
-import { ScriptSourcePreview, ScriptSourceAnalysisStatus, SourceRequestDetails } from './ScriptSourceAnalysisView'
+import { ScriptSourcePreview, ScriptSourceAnalysisStatus } from './ScriptSourceAnalysisView'
+import ScriptSourceRequestRecovery from './ScriptSourceRequestRecovery'
 import { type SourceQualityCreationScope } from '@video-studio/shared/script/script-source-quality-access'
 import type { CreationNextStep, ScriptCreationState } from '@video-studio/shared/script/script-creation-state-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
@@ -653,13 +653,15 @@ const maxDockWidth = (viewportWidth: number) => Math.min(760, Math.round(viewpor
 function readWindowLayout() {
   const viewport = { width: window.innerWidth, height: window.innerHeight }
   try {
-    const value = JSON.parse(window.localStorage.getItem('script-director-window') || '') as { rect?: DirectorWindowRect; docked?: boolean; dockWidth?: number }
+    const value = JSON.parse(window.localStorage.getItem('script-director-window') || '') as { rect?: DirectorWindowRect; docked?: boolean; dockWidth?: number; layoutVersion?: number }
     if (value.rect && [value.rect.x, value.rect.y, value.rect.width, value.rect.height].every(Number.isFinite)) {
       const dockWidth = typeof value.dockWidth === 'number' && Number.isFinite(value.dockWidth) ? value.dockWidth : defaultDockWidth
-      return { rect: clampDirectorWindow(value.rect, viewport), docked: value.docked === true, dockWidth }
+      // The original layout defaulted to a floating window. Upgrade that
+      // legacy preference once so existing users receive the new docked default.
+      return { rect: clampDirectorWindow(value.rect, viewport), docked: value.layoutVersion === 1 ? value.docked === true : true, dockWidth, layoutVersion: 1 }
     }
   } catch { /* Use the default window when preferences are unavailable. */ }
-  return { rect: defaultDirectorWindow(viewport), docked: true, dockWidth: defaultDockWidth }
+  return { rect: defaultDirectorWindow(viewport), docked: true, dockWidth: defaultDockWidth, layoutVersion: 1 }
 }
 
 function readQuestionState(projectId: string): { answers: Record<string, ChoiceAnswer>; dismissed: Record<string, boolean>; retryId: string | null } {
@@ -729,15 +731,10 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   const [sourceLoading, setSourceLoading] = useState(true)
   const [sourceUploading, setSourceUploading] = useState(false)
   const [sourceAnalysisActing, setSourceAnalysisActing] = useState(false)
+  const [sourceRecoveryAnalysisId, setSourceRecoveryAnalysisId] = useState<string | null>(null)
   const [sourcePollError, setSourcePollError] = useState('')
   const sourceAnalysisLock = useRef(false)
   const [sourcePreviewOpen, setSourcePreviewOpen] = useState(false)
-  const [sourceRecoveryConfirming, setSourceRecoveryConfirming] = useState(false)
-  const [sourceRecoveryOpen, setSourceRecoveryOpen] = useState(false)
-  const [sourceRecoveryState, setSourceRecoveryState] = useState<SourceRecoveryPresentation | null>(null)
-  useEffect(() => { setSourceRecoveryOpen(false); setSourceRecoveryConfirming(false); setSourceRecoveryState(null) }, [scriptSource?.updated_at, scriptSource?.analysis?.id])
-  const [sourceRequestDetailsOpen, setSourceRequestDetailsOpen] = useState(false)
-  useEffect(() => setSourceRequestDetailsOpen(false), [scriptSource?.updated_at, scriptSource?.analysis?.id])
   const [pendingSourceFile, setPendingSourceFile] = useState<File | null>(null)
   const [sourceRemovalOpen, setSourceRemovalOpen] = useState(false)
   const sourceReadVersion = useRef(0)
@@ -894,12 +891,14 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   const optionsSyncKey = `${detail.id}:${detail.brief}:${persistedOptionsKey}`
   const syncedOptionsKey = useRef(optionsSyncKey)
   const busy = working !== null
-  // Loading only binds the current file version. Historical analysis never gates a task.
+  const effectiveManuscriptReady = scriptSource?.manuscript_status === 'ready' || scriptSource?.analysis?.effective_manuscript_ready
+  const manuscriptPending = scriptSource?.manuscript_status === 'pending' && !effectiveManuscriptReady
+  const sourcePreviewLabel = effectiveManuscriptReady || scriptSource?.revision ? '当前有效稿' : '原剧本'
   const sourceLoadingReason = sourceLoading ? '正在读取剧本来源，可先填写要求' : ''
-  const sourceReasonForScope = (_scope?: SourceQualityCreationScope) => ''
+  const sourceReasonForScope = (_scope?: SourceQualityCreationScope) => manuscriptPending ? '统一稿尚未就绪，请先完成剧本格式整理' : ''
   const sourceAnalysisReason = sourceAnalysisBusy ? '原稿分析中，请稍候' : sourceReasonForScope(stageTask || undefined)
   const sourceSendBlockReason = sourceLoadingReason || sourceAnalysisReason
-  const sourceOutlineBlocked = activeFocus === 'all' && Boolean(sourceLoadingReason)
+  const sourceOutlineBlocked = activeFocus === 'all' && Boolean(sourceLoadingReason || sourceReasonForScope())
   const sourceChatBlocked = activeFocus === 'all' && Boolean(sourceSendBlockReason)
   const generatedStructure = generated?.scenes.map((scene, index) => `第${index + 1}场｜${scene.heading || scene.location || '未命名场景'}\n${scene.action || scene.dialogue || scene.narration || ''}`).join('\n\n') || ''
   const artifactCards = useMemo(() => {
@@ -935,7 +934,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     hasSource: Boolean(scriptSource), script: detail.script, ...workflowContract,
     ...(workflowStage === 'outline' && workflowOperation === 'generate' && !workflowContract.artifact_types ? { intent: 'stage_design', artifact_types: [...scriptStageArtifacts.outline] } : {}),
   })
-  const workflowSourceBlockReason = activeFocus === 'all' ? sourceLoadingReason || sourceAnalysisReason || (workflowTarget.intent === 'source_outline' ? '' : sourceReasonForScope(workflowTarget)) : ''
+  const workflowSourceBlockReason = activeFocus === 'all' ? sourceLoadingReason || sourceAnalysisReason || sourceReasonForScope(workflowTarget) : ''
   const nextStageSourceBlockReason = activeFocus === 'all' && progress.next_stage ? sourceLoadingReason || sourceReasonForScope({ stage: progress.next_stage, episode_number: progress.next_episode || 0 }) : ''
   const currentSkillStage = activeFocus === 'all' ? 'script' : 'visual_assets'
   const skillTask: SkillTaskContext | undefined = activeFocus !== 'all' ? { selection_mode: 'model' }
@@ -990,12 +989,13 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     let active = true
     const controller = new AbortController()
     const version = sourceReadVersion.current, sourceUpdatedAt = scriptSource.updated_at, analysisId = scriptSource.analysis.id
+    const retrySeries = scriptSource.analysis.retry_series_id || analysisId
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       let nextDelay = 1000
       try {
         const analysis = await api<NonNullable<ScriptSourceDocument['analysis']>>(`/projects/${detail.id}/script/source/analysis`, { signal: controller.signal })
-        if (!active || version !== sourceReadVersion.current || !analysis || analysis.id !== analysisId) return
+        if (!active || version !== sourceReadVersion.current || !analysis || (analysis.id !== analysisId && analysis.retry_series_id !== retrySeries)) return
         setSourcePollError('')
         setScriptSource(current => current?.updated_at === sourceUpdatedAt && current.analysis?.id === analysisId ? { ...current, analysis } : current)
         if (!['queued', 'running'].includes(analysis.status)) return
@@ -2036,7 +2036,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         targets = event.draft.artifacts.map(doc => doc.title).slice(0, 50).map(title => title.slice(0, 200))
         title = `生成${event.draft.stage === 'episode' ? `第 ${event.draft.episode_number} 集正文` : workflowLabels[event.draft.stage]}`
         outcome = { kind: 'draft', summary: '创作草稿已准备，尚未写入项目。请预览、编辑后确认保存。', draft_id: `workflow:${pendingId}` }
-      } else if (event.review) outcome = { kind: 'review', summary: `评审已完成，整理了 ${event.review.findings.length} 项发现与建议。报告见下方，文档正文未修改。` }
+      } else if (event.review) outcome = { kind: 'review', summary: `已整理 ${event.review.findings.length} 项有依据的发现与建议${event.review.pending_evidence?.length ? `，另有 ${event.review.pending_evidence.length} 项依据待核实` : ''}。报告见下方。` }
       else if (event.classification && 'status' in event.classification && event.classification.status === 'pending') outcome = { kind: 'question', summary: '需要你确认当前设定，请在下方回答。回答后继续讨论。' }
       else if (event.completion_kind === 'next_step') outcome = { kind: 'next_step', summary: '下一步建议已准备，请查看对话下方的当前创作操作。' }
       if (event.execution_outcome) outcome = { ...outcome, ...event.execution_outcome }
@@ -2139,18 +2139,20 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     finally { sourceUploadLock.current = false; if (mountedRef.current) { setSourceUploading(false); setSourceLoading(false) } }
   }
 
-  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'revalidate') {
-    if (!scriptSource || sourceAnalysisLock.current || sourceUploading || (action === 'start' && !selectedModel)) return
+  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'retry') {
+    if (!scriptSource || sourceAnalysisLock.current || sourceUploading ||
+      (action === 'start' ? !selectedModel : !scriptSource.analysis)) return
     sourceAnalysisLock.current = true; setSourceAnalysisActing(true); setError(null)
     const currentSource = scriptSource, version = sourceReadVersion.current
-    const suffix = action === 'start' ? '' : action === 'pause' ? '/pause' : '/revalidate'
+    const suffix = action === 'start' ? '' : '/' + action
     try {
-      const analysis = await api<NonNullable<ScriptSourceDocument['analysis']>>(`/projects/${detail.id}/script/source/analysis${suffix}`,
+      const { retry_requires_confirmation, ...analysis } = await api<NonNullable<ScriptSourceDocument['analysis']> & { retry_requires_confirmation?: boolean }>(`/projects/${detail.id}/script/source/analysis${suffix}`,
         json('POST', action === 'start' ? { model_id: selectedModel!.id, source_updated_at: currentSource.updated_at, ...reasoning.request }
           : action === 'pause' ? { analysis_id: currentSource.analysis!.id }
             : { analysis_id: currentSource.analysis!.id, source_updated_at: currentSource.updated_at }))
       if (!mountedRef.current || version !== sourceReadVersion.current) return
       setScriptSource(current => current?.updated_at === currentSource.updated_at ? { ...current, analysis } : current)
+      setSourceRecoveryAnalysisId(retry_requires_confirmation ? analysis.id : null)
       setSourcePollError('')
     } catch (issue) { if (mountedRef.current && version === sourceReadVersion.current) setError(`原稿分析操作失败：${readableError(issue)}`) }
     finally { sourceAnalysisLock.current = false; if (mountedRef.current) setSourceAnalysisActing(false) }
@@ -2171,7 +2173,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   function handleStageAction(target: StageTarget & Pick<WorkflowRequest, 'intent' | 'artifact_types'>) {
     if (sourceUploading) return
     if (draftResolution) { setResolutionOpen(true); return }
-    const sourceIssue = activeFocus === 'all' ? sourceLoadingReason || (target.intent === 'source_outline' ? '' : sourceReasonForScope(target)) : ''
+    const sourceIssue = activeFocus === 'all' ? sourceLoadingReason || sourceReasonForScope(target) : ''
     if (sourceIssue) { setError(sourceIssue); return }
     const issue = stageOperationError(detail.script, target, Boolean(scriptSource || detail.brief.trim()))
     if (issue) { setError(issue); return }
@@ -2262,9 +2264,8 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     const requestFocus = revisionTaskId ? 'all' : previousExecution?.focus_artifact || activeFocus
     if (draftResolution && requestFocus === 'all' && !resolutionInput) { setResolutionOpen(true); return null }
     // Candidate completion uses its saved source context and must remain recoverable.
-    const directSourceOutline = workflowOverride?.intent === 'source_outline'
     const workflow = requestFocus === 'all' && !questionResponse ? workflowOverride || usesComposer && stageTask || undefined : undefined
-    const sourceRequestIssue = sourceLoadingReason || (directSourceOutline ? '' : sourceReasonForScope(workflow || (adoptSource ? { stage: 'episode', episode_number: adoptSource.episode_number } : undefined)))
+    const sourceRequestIssue = sourceLoadingReason || sourceReasonForScope(workflow || (adoptSource ? { stage: 'episode', episode_number: adoptSource.episode_number } : undefined))
     if (requestFocus === 'all' && sourceRequestIssue && !(resolutionInput && draftResolution)) { setError(sourceRequestIssue); return null }
     const requestMode = previousExecution?.mode || mode
     if ((workflow || adoptSource) && generated && !scriptSaved) { setPreviewOpen(true); setError('请先确认保存或放弃当前草稿'); return null }
@@ -2778,18 +2779,14 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   const sourceTaskMessage = (activeFocus === 'all' && scriptSource && <div className={workspace === 'source' ? 'source-workspace-analysis' : 'script-director-message assistant'} data-source-analysis={scriptSource.analysis?.id}>
         <ScriptSourceAnalysisStatus source={scriptSource} extractionOnly showPhasePrefix={workspace !== 'source'} starting={sourceAnalysisActing} unavailable={!selectedModel || sourceUploading || busy} pollError={Boolean(sourcePollError)}
         onStart={() => void actOnSourceAnalysis('start')} onPause={() => void actOnSourceAnalysis('pause')}
-        recovery={sourceRecoveryState} onRevalidate={() => void actOnSourceAnalysis('revalidate')} onResolveRequest={() => { setSourceRecoveryConfirming(sourceRecoveryState?.state === 'risk_required'); setSourceRecoveryOpen(true) }}
-        onRequestDetails={() => setSourceRequestDetailsOpen(true)} />
+        onRetry={() => void actOnSourceAnalysis('retry')} />
+        {sourceRecoveryAnalysisId && sourceRecoveryAnalysisId === scriptSource.analysis?.id &&
+          <ScriptSourceRequestRecovery source={scriptSource} selectedModelId={scriptSource.analysis.model_id} opened
+            preparedOnly onClose={() => setSourceRecoveryAnalysisId(null)}
+            onRecovered={analysis => setScriptSource(current => current?.analysis?.id === sourceRecoveryAnalysisId ? { ...current, analysis } : current)}
+            onRefreshed={analysis => setScriptSource(current => current?.analysis?.id === sourceRecoveryAnalysisId ? { ...current, analysis } : current)}
+            onStateChange={state => { if (state.state === 'stopped') setError(state.message) }} />}
         {scriptSource.analysis && <SourceRuntimeActivity analysis={scriptSource.analysis} />}
-    {scriptSource && <SourceRequestDetails source={scriptSource} opened={sourceRequestDetailsOpen && !hidden && !minimized} onClose={() => setSourceRequestDetailsOpen(false)}
-      /> }
-    {scriptSource?.analysis && <ScriptSourceRequestRecovery source={scriptSource} selectedModelId={scriptSource.analysis.model_id}
-      inlinePreparation confirmationOpen={sourceRecoveryConfirming} opened={sourceRecoveryOpen && !hidden && !minimized} unavailable={busy || sourceUploading || sourceAnalysisActing}
-      onClose={() => { setSourceRecoveryOpen(false); setSourceRecoveryConfirming(false) }} onStateChange={setSourceRecoveryState}
-      onRecovered={analysis => { setScriptSource(current => current?.updated_at === scriptSource.updated_at ? { ...current, analysis } : current); setSourcePollError('') }}
-      onRefreshed={analysis => setScriptSource(current => current?.updated_at === scriptSource.updated_at ? { ...current, analysis } : current)}
-      onInvalidated={async () => { const latest = await api<ScriptSourceDocument | null>(`/projects/${detail.id}/script/source`);
-        if (mountedRef.current && latest?.updated_at === scriptSource.updated_at) setScriptSource(latest) }} />}
       </div>)
   const renderConversationMessage = (message: Message) => {
         const historicalFailure = isSupersededDirectorFailure(message, detail.script)
@@ -3248,7 +3245,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         modelId={selectedModel?.id || ''} modelName={selectedModel?.name} textGenerationOptions={reasoning.request.text_generation_options} composerInput={input} initialContext={initialContext}
         disabled={busy || closing} hidden={hidden || minimized} onBusyChange={setCanvasNodeProposalBusy} onApply={onApplyCanvasNodeProposal} />}
       {activeFocus === 'all' && scriptSource && <DirectorSourceContext source={scriptSource} starting={sourceAnalysisActing} disabled={sourceAnalysisBusy} pollError={Boolean(sourcePollError)}><div className="sd-script-source-container" aria-label="原剧本来源"><div className="sd-script-source">
-          <UnstyledButton className="sd-script-source-open" onClick={() => onWorkspaceChange ? onWorkspaceChange('source') : setSourcePreviewOpen(true)} aria-label={`查看${scriptSource.revision ? '当前有效稿' : '原剧本'}：${scriptSource.filename}`} title={scriptSource.filename}>
+          <UnstyledButton className="sd-script-source-open" onClick={() => onWorkspaceChange ? onWorkspaceChange('source') : setSourcePreviewOpen(true)} aria-label={`查看${sourcePreviewLabel}：${scriptSource.filename}`} title={scriptSource.filename}>
             <FileText size={15} aria-hidden="true" /><span>{scriptSource.filename}</span>
           </UnstyledButton>
           <FileButton onChange={chooseScriptFile} accept={scriptSourceExtensions.join(',')} disabled={busy || sourceUploading || sourceAnalysisBusy}>{fileProps => <Button {...fileProps} className="sd-script-source-action" type="button" variant="subtle" size="compact-xs" loading={sourceUploading} disabled={busy || sourceUploading || sourceAnalysisBusy}>替换</Button>}</FileButton>
@@ -3337,7 +3334,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
       </header>
       <aside className="source-workspace-files">
         <header><strong>来源文档</strong></header>
-        {scriptSource ? <><div className="source-workspace-file"><FileText size={22} /><strong>{scriptSource.filename}</strong><span>{scriptSource.content.length.toLocaleString('zh-CN')} 字 · {scriptSource.revision ? `有效稿 V${scriptSource.revision}` : '上传原稿'}</span></div>{sourceTaskMessage}
+        {scriptSource ? <><div className="source-workspace-file"><FileText size={22} /><strong>{scriptSource.filename}</strong><span>{scriptSource.content.length.toLocaleString('zh-CN')} 字 · {scriptSource.revision ? `有效稿 V${scriptSource.revision}` : effectiveManuscriptReady ? '有效稿' : '上传原稿'}</span></div>{sourceTaskMessage}
           <Button variant="subtle" color="red" disabled={busy || sourceUploading || sourceAnalysisBusy} onClick={() => setSourceRemovalOpen(true)}>移除来源</Button></>
           : <p className="source-workspace-empty">上传已有剧本后，可在这里阅读原文、查看剧本地图与分析结果。</p>}
         <Button variant="default" onClick={() => onWorkspaceChange?.('settings')}>创作设定</Button>
@@ -3347,7 +3344,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
       </div>
     </section>}
     {navigationDialog}
-    <Modal opened={sourcePreviewOpen && !hidden && !!scriptSource} onClose={() => setSourcePreviewOpen(false)} title={`${scriptSource?.revision ? '当前有效稿' : '原剧本'} · ${scriptSource?.filename || ''}`} size="xl" centered zIndex={300} classNames={{content:'v4-fixed-dialog source-preview-dialog',body:'v4-fixed-dialog-body'}}>
+    <Modal opened={sourcePreviewOpen && !hidden && !!scriptSource} onClose={() => setSourcePreviewOpen(false)} title={`${sourcePreviewLabel} · ${scriptSource?.filename || ''}`} size="xl" centered zIndex={300} classNames={{content:'v4-fixed-dialog source-preview-dialog',body:'v4-fixed-dialog-body'}}>
       <div className="source-preview-dialog-scroll"><p className="sd-source-preview-hint">后续生成与工具读取使用当前有效稿；上传原稿保留供追溯。每个阶段仍需预览并确认保存。</p>
       {scriptSource && <ScriptSourcePreview source={scriptSource} />}</div>
       <footer className="sd-source-dialog-actions"><Button variant="default" onClick={() => setSourcePreviewOpen(false)}>关闭</Button>
@@ -3380,7 +3377,8 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     </section>}
     <Modal opened={!hidden && (workspace === 'settings' ? !!briefAtelierSnapshot : settingsOpen)} centered yOffset={8}
       onClose={() => closeAtelier()} title="剧本设定器" closeOnEscape={!autoFieldOpen && !structurePickerOpen && !fusionRailOpen}
-      withCloseButton size="min(1240px, calc(100vw - 16px))" zIndex={300}
+      withCloseButton closeButtonProps={{ 'aria-label': '关闭剧本设定器' }} size="min(1240px, calc(100vw - 16px))" zIndex={300}
+      styles={{ header: { padding: 0, borderBottom: 0, background: 'transparent' } }}
       classNames={{ content: 'script-director-settings-modal', body: 'script-director-settings-modal-body', header: 'script-director-settings-modal-header' }}>
       {renderSettingsContent(false)}
     </Modal>

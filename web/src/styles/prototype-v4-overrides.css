@@ -216,3 +216,21 @@
   .project-page { padding: 24px 20px 44px; }
   .project-page .project-gallery { grid-template-columns: minmax(0, 1fr); gap: 26px; }
 }
+
+/* Keep project actions attached to the cover's upper-left corner across the
+   editorial desktop card variants. */
+.project-page .project-card-more,
+.project-page .project-gallery:not(.is-selecting) .project-card-more,
+.project-page .project-gallery:not(.is-selecting) .project-card:first-child .project-card-more {
+  top: 14px;
+  right: 14px;
+  bottom: auto;
+  left: auto;
+  transform: none;
+}
+
+.project-page .project-cover-ratio {
+  top: 14px;
+  right: auto;
+  left: 14px;
+}

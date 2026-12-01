@@ -4,6 +4,14 @@ import { streamText, type GenerationModel, type TextRequestMetrics } from '../sr
 import { TextOutputLimitError, TextToolOutputLimitError, TextProviderError } from '../src/infrastructure/providers/text-errors.js'
 import { textToolSession } from '../src/infrastructure/providers/text-tools.js'
 
+test('model context window errors are capacity failures and are never treated as JSON corrections', () => {
+  const issue = new TextProviderError('模型上下文超限', false, 'model_context_window_exceeded', 200)
+  issue.responseTerminated = true
+  assert.equal(issue.failureReason, 'context_overflow')
+  assert.equal(issue.responseTerminated, true)
+  assert.equal(issue.retryable, false)
+})
+
 const model: GenerationModel = { id: 'body-error', remote_id: 'fixture', modality: 'text', protocol: 'responses',
   settings: { request_path: 'responses', request_template: { model: '{{model}}', input: '{{prompt}}' } } }
 const provider = { adapter: 'http' as const, base_url: 'https://fixture.invalid/v1' }

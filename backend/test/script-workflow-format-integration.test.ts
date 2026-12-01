@@ -49,9 +49,8 @@ test('actual workflow retries upgrade empty legacy requests and preserve nonempt
       }) })
       calls++
       if (!succeed) {
-        if (body.text.format.name === 'script_stage_artifact_repair') return Response.json({ output_text: JSON.stringify({ repairs: [] }) })
         const types = body.text.format.schema.properties.artifacts.items.properties.artifact_type.enum as string[]
-        return Response.json({ output_text: JSON.stringify({ artifacts: documents('props').filter(document => types.includes(document.artifact_type)).map(({ artifact_type, ...artifact }) => ({ ...artifact, type: artifact_type, status: 'ready' })), scenes: [] }) })
+        return Response.json({ output_text: JSON.stringify({ artifacts: documents('props').filter(document => types.includes(document.artifact_type)).map(artifact => ({ ...artifact, content: null })), scenes: [] }) })
       }
       if (retained) {
         assert.equal(body.text.format.name, 'script_stage_blocks')
@@ -70,7 +69,7 @@ test('actual workflow retries upgrade empty legacy requests and preserve nonempt
     })
     const failed = await app.inject({ method: 'POST', url, payload })
     assert.equal(failed.statusCode, 422, failed.body)
-    assert.equal(calls, 2)
+    assert.equal(calls, 1)
     const row = one<{ cache_key: string; payload: string }>('SELECT cache_key,payload FROM script_generation_checkpoints WHERE project_id=?', project.id)!
     const checkpoint = JSON.parse(row.payload), currentPrompt = checkpoint.prompt as string
     const currentContextJson = currentPrompt.split('项目与剧本上下文：\n')[1]!.split('\n')[0]!

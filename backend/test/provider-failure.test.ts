@@ -61,6 +61,29 @@ test('restored image task authentication and JSON failures stop after one query 
   }
 })
 
+test('async images persist numeric IDs before querying and retain rejected task identities', async t => {
+  const configured = image({ async_image: true, get_path: 'tasks/{id}' })
+  const sent: string[] = []
+  let saved: string | undefined
+  let returned: unknown = 42
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    sent.push(init.method!)
+    if (init.method === 'POST') return Response.json({ id: returned })
+    assert.equal(saved, '42')
+    assert.match(String(url), /tasks\/42$/)
+    return new Response('{}', { status: 401 })
+  })
+  await assert.rejects(generate(configured, provider, { prompt: 'sample' }, [], 'project', id => { saved = id }), {
+    failure_stage: 'query', reason: 'authentication',
+  })
+  assert.deepEqual(sent, ['POST', 'GET'])
+  returned = { id: 42 }
+  await assert.rejects(generate(configured, provider, { prompt: 'sample' }, [], 'project', () => assert.fail('invalid ID')), {
+    failure_stage: 'create', delivery: 'accepted', retryable: false,
+  })
+  assert.deepEqual(sent, ['POST', 'GET', 'POST'])
+})
+
 test('read-only polling retries transient facts and preserves final cause; terminal failure never queries again', async () => {
   let calls = 0, waits = 0
   const failure = providerHttpFailure(new Response('', { status: 503 }), 'query', 'temporary gateway')

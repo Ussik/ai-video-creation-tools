@@ -6,6 +6,7 @@ import { recoverVideoAudioPlanSourceText, videoAudioPlanSourceIssue, videoAudioS
 import { shotVideoPrompt } from '@video-studio/shared/storyboard/shot-prompts'
 import { storyboardSelectedMedia } from '@video-studio/shared/storyboard/storyboard-media-context'
 import { all, one, required, type Asset, type Shot, type TimelineClip } from '../../infrastructure/database/db.js'
+import { modelEvidenceReferences } from '../generation/model-evidence-references.js'
 import { generateStructuredOutput, isStructuredOutputError, type OutputContract } from '../generation/model-output.js'
 
 export const sceneSoundPlanSchema = z.object({
@@ -34,6 +35,30 @@ export const videoAudioPlanSchema = z.object({
     if (!line.text.trim() || !line.source_text.trim()) context.addIssue({ code: 'custom', path: ['speech', index], message: '台词和来源摘录不能为空白' })
   }
 })
+
+export const videoAudioPlanReferenceSchema = z.object(videoAudioPlanSchema.shape).extend({
+  speech: z.array(z.union([videoAudioSpeechSchema, videoAudioSpeechSchema.omit({ text: true, source_text: true, source_ref: true })
+    .extend({ speech_ref: z.string().min(1).max(120) })])).max(100),
+}).strict()
+
+export function videoSpeechReferences(scope: unknown, sources: readonly string[], confirmed: readonly string[] = []) {
+  const references = modelEvidenceReferences(scope, [
+    ...confirmed,
+    ...sources.flatMap(text => [...text.matchAll(/[“「『]([^”」』\n]{1,5000})[”」』]/gu)].map(match => match[1]!)),
+  ], 5000)
+  return {
+    entries: references.entries,
+    normalize(plan: unknown) {
+      if (!plan || typeof plan !== 'object' || !('speech' in plan) || !Array.isArray(plan.speech)) return plan
+      return { ...plan, speech: plan.speech.map((line: unknown) => {
+        if (!line || typeof line !== 'object' || !('speech_ref' in line) || typeof line.speech_ref !== 'string') return line
+        const { speech_ref, ...fields } = line
+        const text = references.resolve(speech_ref)
+        return text ? { ...fields, text, source_text: text } : line
+      }) }
+    },
+  }
+}
 
 export const videoAudioPlanInstructions =
   '每镜必须返回结构化 audio_plan，version 固定为 1。speech 逐条记录本镜真正需要听见的人声：speaker 为明确说话者（无法确定时留空，不猜测），' +
@@ -197,6 +222,22 @@ export function registerVideoAudioPlanRoutes(app: FastifyInstance, context: Cont
           shot: shot ? { title: shot.title, source_scene_id: shot.source_scene_id, start_state: shot.start_state, end_state: shot.end_state, cut_note: shot.cut_note, duration: shot.duration, audio_plan: shot.audio_plan,
             continuity_plan: shot.continuity_plan || null } : null,
           neighbors, scene_sound_context: sharedSound, modify_audio: input.modify_audio })
+      const speechSources = [input.shot_video_prompt, input.image_body, ...(shot?.audio_plan?.speech.map(line => line.source_text) || [])]
+      const evidenceSources = [...speechSources, shot?.start_state || '', shot?.end_state || '',
+        neighbors.previous?.end_state || '', neighbors.next?.start_state || '', ...(shot?.audio_plan?.sound_effects || [])]
+      const boundaryEvidence = modelEvidenceReferences([id, input.shot_id, input.source_signature, 'handoff'], evidenceSources, 2000)
+      const speechEvidence = videoSpeechReferences([id, input.shot_id, input.source_signature, 'speech'], speechSources,
+        shot?.audio_plan?.speech.map(line => line.text))
+      const wireSchema = videoHandoffPlanSchema.extend({ audio_plan: videoAudioPlanReferenceSchema })
+      const resolveReferences = (raw: unknown) => {
+        if (!raw || typeof raw !== 'object') return raw
+        const value = raw as { audio_plan?: unknown; boundary_conflicts?: Array<{ evidence?: string[] }> }
+        value.audio_plan = speechEvidence.normalize(value.audio_plan)
+        for (const issue of Array.isArray(value.boundary_conflicts) ? value.boundary_conflicts : []) {
+          if (Array.isArray(issue?.evidence)) issue.evidence = issue.evidence.map(quote => boundaryEvidence.resolve(quote) || quote)
+        }
+        return value
+      }
       const reasoningIdentity = input.text_generation_options?.reasoning ? { reasoning: input.text_generation_options.reasoning } : {}
       const legacyIdentity = { version: 1, task, model: creativeModelIdentity(input.model_id), ...reasoningIdentity }
       const legacy = creativeGenerationSteps(id, `video-handoff:${creativeInputHash([input.shot_id, input.source_signature])}`, legacyIdentity, controller.signal)
@@ -210,7 +251,9 @@ export function registerVideoAudioPlanRoutes(app: FastifyInstance, context: Cont
       payload.neighbors = compactNeighbors
       if (payload.shot) payload.shot.continuity_plan = shot?.continuity_plan ? { status: shot.continuity_plan.status } : null
       const compactTask = task.slice(0, payloadStart) + JSON.stringify(payload) +
-        '\n输出只含 motion_prompt、audio_plan、boundary_conflicts；禁止额外 title、duration、video_prompt。动作各段与音效的次数及先后关系须一致；无法确定时逐字引用相反表达和音效，不默选任一版本。'
+        '\n输出只含 motion_prompt、audio_plan、boundary_conflicts；禁止额外 title、duration、video_prompt。动作各段与音效的次数及先后关系须一致；无法确定时从boundary_evidence选择相反表达的ref_id，不默选任一版本。' +
+        '\n台词优先选择speech_evidence中的speech_ref，由程序回填原话。' +
+        JSON.stringify({ boundary_evidence: boundaryEvidence.entries, speech_evidence: speechEvidence.entries })
       const identity = { version: 2, task: compactTask, model: legacyIdentity.model, attempt: input.attempt, ...reasoningIdentity }
       let modelRequests = 0, reused = true
       return await withReasoning(() => withModelAdmission(`creative:video-handoff:${id}:${creativeInputHash([input.shot_id, input.source_signature])}`, controller.signal, async () => {
@@ -218,10 +261,8 @@ export function registerVideoAudioPlanRoutes(app: FastifyInstance, context: Cont
         const validatePlan = (value: z.infer<typeof videoHandoffPlanSchema>) => {
               if (creativeModelIdentity(input.model_id) !== legacyIdentity.model) fail('模型配置已变化，请按当前配置重新分析；原候选已保留', 409)
               value.audio_plan = recoverGeneratedVideoAudioPlanSources(value.audio_plan,
-                [input.shot_video_prompt, input.image_body, ...(shot?.audio_plan?.speech.map(line => line.source_text) || [])])
+                speechSources)
               if (!input.modify_audio) preserveConfirmedSpeech(value.audio_plan, shot?.audio_plan)
-              const evidenceSources = [input.shot_video_prompt, input.image_body, shot?.start_state || '', shot?.end_state || '',
-                neighbors.previous?.end_state || '', neighbors.next?.start_state || '', ...(shot?.audio_plan?.sound_effects || [])]
               if (value.boundary_conflicts?.some(issue => issue.evidence.some(quote => !evidenceSources.some(source => source.includes(quote))))) {
                 fail('边界冲突必须逐字引用当前图片、分镜或相邻交接状态，不能编造证据')
               }
@@ -232,7 +273,7 @@ export function registerVideoAudioPlanRoutes(app: FastifyInstance, context: Cont
         const result = retained ? videoHandoffPlanSchema.parse(retained) : await withModelOperationStage('continuity_review', () => steps.run('candidate', '保留镜头运动与声音候选', identity,
           () => generateStructuredOutput('video_handoff_plan', videoHandoffPlanSchema,
             (prompt, contract) => { reused = false; modelRequests++; return context.generateText(id, input.model_id, prompt, contract, controller.signal) }, compactTask, {
-              signal: controller.signal, validate: validatePlan, businessCorrectionContext: error => {
+              signal: controller.signal, requestSchema: wireSchema, normalize: resolveReferences, validate: validatePlan, businessCorrectionContext: error => {
                 const code = (error as { code?: string }).code
                 return JSON.stringify(code?.startsWith('dialogue_') || code === 'confirmed_speech_changed'
                   ? { saved_speech: shot?.audio_plan?.speech || [], source_texts: shot?.audio_plan?.speech.length ? shot.audio_plan.speech.map(line => line.source_text) : [input.shot_video_prompt, input.image_body], modify_audio: input.modify_audio }

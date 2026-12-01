@@ -116,7 +116,11 @@ function adapter(t: TestContext, f: Fixture, options: { interruptProfile?: strin
           image: { visible: true, evidence: { field: 'image_prompt', quote: shot.image_prompt } },
           video: { visible: true, phase: 'throughout', evidence: { field: 'video_prompt', quote: shot.video_prompt } }, reason: '本夹具明确声明该物件在本镜首帧与运动过程中持续可见。' }]))
         const result = Object.fromEntries(target.map(key => [key, key.split('__').reduce<any>((value, part) => value[part], decisions)]))
-        value = evidenceWireValue(shot, body.text.format.schema.properties.decisions ? { decisions: result } : { repairs: result })
+        const wire = evidenceWireValue(shot, body.text.format.schema.properties.decisions ? { decisions: result } : { repairs: result }) as any
+        value = wire.decisions ? { decisions: Object.fromEntries(Object.entries(wire.decisions).map(([key, row]: [string, any]) => [key, {
+          image_visible: row.image.visible, image_evidence_ref: row.image.evidence.ref_id,
+          video_phase: row.video.phase, video_evidence_ref: row.video.evidence.ref_id,
+        }])) } : wire
       }
     } else throw new Error('unexpected provider contract ' + name)
     return Response.json({ output_text: JSON.stringify(value) })
@@ -150,25 +154,36 @@ function privateResponses(projectId: string) {
 }
 
 for (const legacy of [false, true]) for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'} ${legacy ? 'legacy receipt' : 'terminal upstream interruption'} resumes the same run and imports without regenerating completed work`, async t => {
-  const f = await fixture(), transport = adapter(t, f, { validFirst: true, interruptProfile: 'SUCCESS-1' }), before = business(f.project.id)
+  const interruptedKey = legacy ? 'PROP-WOOD-CLAPPER' : 'SUCCESS-1'
+  const f = await fixture(), transport = adapter(t, f, { validFirst: true, interruptProfile: interruptedKey }), before = business(f.project.id)
   let view = await mount(f, planner)
   try {
     await click('加入画布')
     const failed = transport.requests.find(r => r.path.endsWith('/canvas/prepare'))!
-    assert.equal(failed.status, 502, JSON.stringify(failed.response))
-    assert.doesNotMatch(failed.response.detail, /未通过扩写校验/)
+    assert.equal(failed.status, 200)
+    assert.equal(failed.response.status, 'partial')
+    assert.deepEqual(failed.response.failed_units.map((unit: any) => unit.unit_key), [interruptedKey])
+    assert.doesNotMatch(failed.response.failed_units[0].message, /未通过扩写校验/)
+    assert.equal(failed.response.profiles.length, 7)
     assert.deepEqual(business(f.project.id), before)
     const snapshot = await call(`/api/projects/${f.project.id}/script/canvas/recovery`, { scene_ids: [f.scene.id] })
-    assert.equal(snapshot.preparation.state, 'failed')
+    assert.equal(snapshot.preparation.state, 'partial')
     assert.equal(snapshot.preparation.can_continue, true)
     assert.equal(button('重试').disabled, false, 'a terminal error must refresh recovery immediately')
     if (legacy) {
       const row = all<{ namespace: string; identity_hash: string; payload: string }>('SELECT namespace,identity_hash,payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id).find(row => row.namespace.startsWith('canvas-preparation-runs:'))!
       const checkpoint = JSON.parse(row.payload), manifest = checkpoint.steps.manifest.value
-      delete manifest.receipts[manifest.runs.find((r: any) => r.id === manifest.active).owner].error.resumable
+      const history = manifest.runs.find((r: any) => r.id === manifest.active)
+      history.state = 'failed'
+      delete history.plan
+      const receipt = manifest.receipts[history.owner]
+      delete receipt.plan
+      receipt.error = { code: 'server_error', message: '模型服务中断', statusCode: 502 }
       const payload = JSON.stringify(checkpoint)
       run('UPDATE model_unit_checkpoints SET payload=? WHERE project_id=? AND namespace=? AND identity_hash=?', payload, f.project.id, row.namespace, row.identity_hash)
-      const taskId = manifest.runs.find((r: any) => r.id === manifest.active).execution.task_id
+      const taskId = history.execution.task_id
+      run("UPDATE ai_operations SET state='failed', status_code=502, result=? WHERE model_task_id=?",
+        JSON.stringify({ category: 'transport', retryable: true, upstream_code: 'server_error' }), taskId)
       const attempt = all<{ id: string; metrics: string }>('SELECT id,metrics FROM model_request_attempts WHERE task_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 1', taskId)[0]!
       const metrics = JSON.parse(attempt.metrics)
       run('UPDATE model_request_attempts SET metrics=? WHERE task_id=? AND id=?', JSON.stringify({ ...metrics, response_terminated: false }), taskId, attempt.id)
@@ -192,7 +207,7 @@ for (const legacy of [false, true]) for (const planner of [false, true]) test(`$
     assert.equal(prepares[1]!.response.preparation.budget.runs, runs)
     assert.equal(transport.providerCalls.filter(c => c.name === 'visual_profile_catalog').length, 1)
     assert.equal(transport.counts.get('SUCCESS-0'), 1)
-    assert.equal(transport.counts.get('SUCCESS-1'), 2)
+    assert.equal(transport.counts.get(interruptedKey), 2)
     const latest = new Map(privateResponses(f.project.id))
     for (const [id, entry] of retained) assert.deepEqual(latest.get(id), entry)
     assert.equal(transport.requests.filter(r => r.path.endsWith('/canvas/commit') && r.status === 200).length, 1)
@@ -234,9 +249,10 @@ for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'}
   const f = await fixture(), options = { validFirst: true, coverageConflict: true, failCoverage: true, blockedCoverage: true }, transport = adapter(t, f, options)
   let view = await mount(f, planner)
   try {
-    await click('加入画布'); await click('重试')
+    await click('加入画布')
+    for (let index = 0; index < 3; index++) await click('重试')
     const blocked = transport.requests.filter(r => r.path.endsWith('/canvas/prepare')).at(-1)!.response
-    assert.ok(blocked.failed_units.every((unit: any) => unit.code === 'visual_coverage_local_target_unavailable'))
+    assert.ok(blocked.failed_units.every((unit: any) => unit.model_request_count === 4 && unit.recovery.action === 'none'))
     options.failCoverage = false
     const original = privateResponses(f.project.id), count = transport.providerCalls.length
     await click('重新整理', true)
@@ -247,7 +263,7 @@ for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'}
     assert.equal(fresh.response.preparation.state, 'complete')
     assert.equal(fresh.response.preparation.run_id, fresh.body.request_id)
     assert.equal(fresh.response.preparation.budget.runs, 2)
-    assert.equal(transport.providerCalls.slice(count).filter(call => call.name === 'visual_profile_content').length, 8)
+    assert.equal(transport.providerCalls.slice(count).filter(call => call.name === 'visual_profile_content').length, 0, 'restarting coverage reuses all validated profiles')
     const latest = new Map(privateResponses(f.project.id))
     for (const [id, value] of original) assert.deepEqual(latest.get(id), value)
     assert.equal(transport.requests.filter(r => r.path.endsWith('/canvas/commit') && r.status === 200).length, 1)
@@ -308,9 +324,9 @@ for (const state of ['unknown', 'budget'] as const) test(`${state} recovery disa
     const before = transport.providerCalls.length
     view = await mount(f)
     assert.equal(document.querySelector<HTMLButtonElement>('.storyboard-production-primary')!.disabled, state !== 'unknown')
-    if (state === 'unknown') assert.equal(button('重新整理').disabled, false)
+    if (state === 'unknown') assert.equal(button('继续未完成项').disabled, false)
     assert.equal(document.querySelector('.reference-failure-panel'), null)
-    assert.match(document.body.textContent!, state === 'unknown' ? /正在确认结果/ : /未能加入画布/)
+    assert.match(document.body.textContent!, state === 'unknown' ? /模型请求结果待确认/ : /未能加入画布/)
     await click('刷新状态')
     assert.equal(transport.providerCalls.length, before)
   } finally { await view.destroy() }
@@ -416,12 +432,12 @@ test('status API → UI cancellation retains an unknown response; explicit aband
     await act(async () => { dom.window.dispatchEvent(new dom.window.Event('focus')); await settle() })
     const status = transport.requests.filter(request => request.path.endsWith('/canvas/recovery')).at(-1)!.response
     assert.equal(status.preparation.state, 'unknown'); assert.equal(status.preparation.inspection.can_abandon, true)
-    assert.equal(button('重新整理').disabled, false)
+    assert.equal(button('继续未完成项').disabled, false)
     const count = transport.providerCalls.length, privateBefore = privateResponses(f.project.id)
     const before = business(f.project.id)
     await view.destroy(); view = await mount(f)
     assert.equal(transport.providerCalls.length, count, 'reopen inspects without replaying the unknown request')
-    await click('重新整理', true)
+    await click('继续未完成项', true)
     assert.equal(document.querySelectorAll('[role=dialog]').length, 1)
     const restarted = transport.requests.filter(request => request.path.endsWith('/canvas/prepare')).at(-1)!
     assert.equal(restarted.status, 200, JSON.stringify(restarted.response))
@@ -453,7 +469,7 @@ for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'}
     const count = transport.providerCalls.length
     await view.destroy(); view = await mount(f, planner)
     assert.equal(transport.providerCalls.length, count)
-    assert.match(document.body.textContent!, /已有结果已保留/)
+    assert.match(document.body.textContent!, /已保留 8 份视觉档案。1 个镜头待核对：镜头1/)
     options.failCoverage = false
     await click('重试', true)
     assert.equal(transport.providerCalls.filter(call => call.name === 'visual_profile_content').length, 8)
@@ -515,7 +531,7 @@ for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'}
     options.failCoverage = false
     await click('重试', true)
     assert.equal(transport.providerCalls.length - before, 2)
-    assert.ok(transport.providerCalls.slice(before).every(call => call.name === 'visual_reference_coverage_local_repair'))
+    assert.ok(transport.providerCalls.slice(before).every(call => call.name === 'visual_reference_coverage'))
     assert.equal(transport.providerCalls.filter(call => call.name === 'visual_profile_content').length, 9)
     assert.ok(transport.requests.some(request => request.path.endsWith('/canvas/commit') && request.status === 200))
     const retained = JSON.parse(all<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=? AND namespace=?', f.project.id, responseRow.namespace)[0]!.payload).steps
@@ -576,7 +592,7 @@ for (const planner of [false, true]) test(`${planner ? 'planner' : 'production'}
   let view = await mount(f, planner)
   try {
     await click('加入画布')
-    for (let index = 0; index < 2; index++) await click('重试')
+    for (let index = 0; index < 3; index++) await click('重试')
     const latest = transport.requests.filter(request => request.path.endsWith('/canvas/prepare')).at(-1)!.response
     assert.equal(latest.failed_units[0].model_request_count, 4)
     assert.equal(latest.failed_units[0].recovery.action, 'none')

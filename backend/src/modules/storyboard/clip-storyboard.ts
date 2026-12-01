@@ -12,7 +12,7 @@ import { resolveCreationSkillContext, type CreationSkillSelector } from '../skil
 import { installedSkills, skillIdsInput, skillTaskPolicies } from '../skills/skills.js'
 import { projectVisualStyle } from '../visuals/project-visual-style.js'
 import { projectStyleInstructions } from '@video-studio/shared/visuals/visual-style'
-import { videoAudioPlanInstructions, videoAudioPlanSchema, validateVideoAudioPlanSources, recoverGeneratedVideoAudioPlanSources } from '../canvas/video-audio-plan.js'
+import { videoAudioPlanInstructions, videoAudioPlanSchema, videoAudioPlanReferenceSchema, videoSpeechReferences, validateVideoAudioPlanSources, recoverGeneratedVideoAudioPlanSources } from '../canvas/video-audio-plan.js'
 import { buildStoryboardDirectingReviewContext, composeDirectedShot, directingSceneSchema, directingShotSchema,
   storyboardContinuityPlanSchema, storyboardDirectingInstructions, storyboardDirectingReviewPrompt, storyboardDirectingReviewSchema,
   validateStoryboardDirectingReview } from './storyboard-directing.js'
@@ -40,6 +40,9 @@ const directedDraft = z.object({ groups: z.array(z.object({ group_id: id, scene_
     image_prompt: shotDraft.shape.image_prompt.overwrite(escapeManagedPromptMarkers),
     video_prompt: shotDraft.shape.video_prompt.overwrite(escapeManagedPromptMarkers),
     start_state: z.string().trim().min(1).max(2000), end_state: z.string().trim().min(1).max(2000), cut_note: z.string().trim().min(1).max(2000) })).min(1).max(30) }).strict()
+const directedClipReferenceSchema = directedDraft.extend({
+  shots: z.array(directedDraft.shape.shots.element.extend({ audio_plan: videoAudioPlanReferenceSchema })).min(1).max(30),
+})
 const targetInput = { target_video_model_id: id.optional() }
 const planInput = source.extend({ signature, model_id: id, text_generation_options: textGenerationOptionsInput, shots_count: z.number().int().min(1).max(30).optional(), skill_ids: skillIdsInput.optional(), ...targetInput })
 const commitInput = source.extend({ request_id: z.uuid(), signature, shots: draft.shape.shots, ...targetInput, review_id: id.optional() })
@@ -173,10 +176,16 @@ export function registerClipStoryboardRoutes(app: FastifyInstance, context: Cont
       signal: controller.signal, generate, assignmentTask: { purpose: 'create', ...(target ? { target_model: target.target_model, target_dialect: target.target_dialect } : {}) } })
     if (rules.text.length + motionRules.text.length > 100000) fail('分镜与运动规则合计超过100000字符，请减少辅助技能')
     const fullTask = '分镜规则负责整段调度、动作归属和镜头边界；视频运动规则只展开本镜过程，不修改已确认边界。\n' + rules.text + '\n' + motionRules.text + '\n【本次任务】\n' + task
+    const sources = [input.source_text, input.instructions]
+    const speechEvidence = videoSpeechReferences([projectId, input.signature, 'clip'], sources)
     const makePlan = async (prompt: string) => {
-      const planned = await generateStructuredOutput('clip_storyboard', directedDraft, generate, prompt,
-        { signal: controller.signal, validate: candidate => {
-          const sources = [input.source_text, input.instructions]
+      const planned = await generateStructuredOutput('clip_storyboard', directedDraft, generate,
+        prompt + '\n台词优先选择speech_evidence中的speech_ref，程序回填原话。\n' + JSON.stringify({ speech_evidence: speechEvidence.entries }),
+        { signal: controller.signal, requestSchema: directedClipReferenceSchema, normalize: raw => {
+          if (!raw || typeof raw !== 'object' || !('shots' in raw) || !Array.isArray(raw.shots)) return raw
+          return { ...raw, shots: raw.shots.map(shot => shot && typeof shot === 'object'
+            ? { ...shot, audio_plan: speechEvidence.normalize(shot.audio_plan) } : shot) }
+        }, validate: candidate => {
           for (const shot of candidate.shots) shot.audio_plan = recoverGeneratedVideoAudioPlanSources(shot.audio_plan, sources)
           validateDraft(compileDirectedClip(candidate), input.total_duration, sources)
         } })

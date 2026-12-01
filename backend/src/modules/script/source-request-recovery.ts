@@ -65,6 +65,23 @@ export function pendingSourceRecoveryEpochs(projectId: string, runs: string[]): 
 export function pendingSourceRecoveryEpoch(projectId: string, runs: string[]): SourceRecoveryEpoch | undefined {
   return pendingSourceRecoveryEpochs(projectId, runs)[0]
 }
+/**
+ * A new checkpoint retry supersedes unused permits from older runs in the
+ * same analysis lineage. These rows prove that no model request was sent, so
+ * they must not keep the sibling-request gate closed. An exact permit on the
+ * current run can be retained for its dedicated recovery path.
+ */
+export function supersedePreparedSourceEpochs(projectId: string, runIds: string[], keepRunId?: string): number {
+  if (!exists('source_request_recovery_epochs')) return 0
+  const runs = [...new Set(runIds)].filter(runId => runId && runId !== keepRunId)
+  if (!runs.length) return 0
+  const placeholders = runs.map(() => '?').join(',')
+  return db.prepare(`UPDATE source_request_recovery_epochs
+    SET state='superseded',updated_at=?
+    WHERE project_id=? AND state='prepared' AND delivery='not_sent'
+      AND consumed_at IS NULL AND local_request_id IS NULL AND response_key IS NULL
+      AND run_id IN (${placeholders})`).run(now(), projectId, ...runs).changes
+}
 export function frozenSourceRequest(projectId: string, scope: string, key: string): boolean {
   return exists('source_request_recovery_epochs') && !!db.prepare('SELECT 1 FROM source_request_recovery_epochs WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key)
 }

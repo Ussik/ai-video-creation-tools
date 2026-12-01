@@ -29,6 +29,11 @@ test('response adapters preserve unrelated template fields and require explicit 
   assert.equal(response.text.verbosity, 'low'); assert.equal(response.text.format.strict, true); assert.equal(response.temperature, 0.4)
   const chat = applyOutputContract(base, 'chat_completions', { structured_output_mode: 'json_object' }, contract) as any
   assert.deepEqual(chat.response_format, { type: 'json_object' })
+  const responsePrompt = applyOutputContract(response, 'responses', { structured_output_mode: 'prompt' }, contract) as any
+  assert.deepEqual(responsePrompt.text, { verbosity: 'low' })
+  const chatPrompt = applyOutputContract(chat, 'chat_completions', { structured_output_mode: 'prompt' }, contract) as any
+  assert.equal(chatPrompt.response_format, undefined)
+  assert.equal(chatPrompt.temperature, 0.4)
 })
 
 test('discriminated outputs use a root envelope and normalize optional null parameters', async () => {
@@ -90,6 +95,31 @@ test('invalid results receive exactly one correction with diagnostics; valid tex
   attempts = 0
   await assert.rejects(generateStructuredOutput('bad', z.object({ count: z.number() }), async () => { attempts++; return '缺少结果' }, '分析'), /已修正一次/)
   assert.equal(attempts, 2)
+})
+
+test('creative output projects nested annotations locally and still runs business checks', async () => {
+  const schema = z.object({ shots: z.array(z.object({ scene_id: z.string(), prompt: z.string() }).strict()) }).strict()
+  const shots = [{ scene_id: 'scene-1', prompt: '保留整句。\n下一行。' }]
+  const value = { shots: [{ ...shots[0], unusualVendorLabel: 'draft' }], addedExplanation: '合成样本' }
+  let validations = 0
+  const result = await generateStructuredOutput('storyboard_scene_plan', schema, async () => JSON.stringify(value), '', {
+    maxAttempts: 1, validate: draft => { validations++; assert.deepEqual(draft.shots, shots) },
+  })
+  assert.deepEqual(result, { shots })
+  assert.equal(validations, 1)
+  await assert.rejects(generateStructuredOutput('storyboard_scene_plan', schema,
+    async () => JSON.stringify({ ...value, sourceVersion: 'older' }), '', { maxAttempts: 1 }), isStructuredOutputError)
+  await assert.rejects(generateStructuredOutput('storyboard_scene_plan', schema,
+    async () => JSON.stringify(value), '', { maxAttempts: 1, validate: () => { throw new Error('场次不属于本轮') } }), /场次不属于本轮/)
+})
+
+test('an authorization verdict must be the full contracted result', async () => {
+  const schema = z.object({ authorized: z.boolean() }).strict()
+  for (const value of [{ authorized: true, unexpectedNote: 'extra' }, { examples: [{ authorized: true }] }]) {
+    await assert.rejects(generateStructuredOutput('resource_authorization', schema, async () => JSON.stringify(value), '',
+      { maxAttempts: 1 }), isStructuredOutputError)
+  }
+  assert.deepEqual(await generateStructuredOutput('resource_authorization', schema, async () => '{"authorized":false}', ''), { authorized: false })
 })
 
 test('workflow correction identifies missing and extra fields at exact artifact paths without expanding the full enum', async () => {

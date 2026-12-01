@@ -1,4 +1,4 @@
-import { storyboardOutlineExecutionKey } from './storyboard-outline-execution.js'
+import { pendingOutlineDelivery, storyboardOutlineExecutionKey } from './storyboard-outline-execution.js'
 import { createHash } from 'node:crypto'
 import { storyboardOutlineContractGuide, storyboardOutlineStructuralContext } from './storyboard-outline-contract.js'
 import { z } from 'zod'
@@ -6,6 +6,8 @@ import { generateStructuredOutput, outputShapeExample, type StructuredOutputChec
 import type { StoryboardPlanningControl } from './storyboard-planning-tasks.js'
 import type { StoryboardPlanningProgress } from '@video-studio/shared/storyboard/storyboard-planning-types'
 import { withModelOperationStage } from '../generation/model-result-observation.js'
+import { modelTaskPolicies } from '../generation/model-task-policy.js'
+import { StreamWaitTimeoutError } from '@video-studio/shared/script/script-stream-policy'
 
 export type StoryboardOutlineShot = {
   shot_id?: string | null; title: string; prompt: string; duration: number
@@ -39,6 +41,7 @@ export async function generateStoryboardPlanningBatches<Shot extends StoryboardO
   outlineSchema: z.ZodType<StoryboardPlanningOutline<Shot, Direction>>
   expansionSchema: z.ZodType<Expansion>
   generate: StructuredGenerator; control: BatchControl
+  generateExpansion?(scene: StoryboardPlanningOutline<Shot, Direction>['scenes'][number], prompt: string, contract?: import('../generation/model-output.js').OutputContract): Promise<string>
   validateOutline(value: StoryboardPlanningOutline<Shot, Direction>): void
   recoverOutline?(value: StoryboardPlanningOutline<Shot, Direction>, issue: unknown, key: string): Promise<StoryboardPlanningOutline<Shot, Direction>>
   validateBatch?(shots: Array<Shot & Expansion>, scene: StoryboardPlanningOutline<Shot, Direction>['scenes'][number], offset: number): void
@@ -145,43 +148,13 @@ export async function generateStoryboardPlanningBatches<Shot extends StoryboardO
   }).strict()
   type Batch = z.infer<ReturnType<typeof batchSchemaFor>>
 
-  /** Auto-fix shot index continuity before throwing error.
-   * Industry best practice: constraint post-processing instead of strict validation.
-   * Based on successful script-source-map optimization. */
-  const autoFixShotIndices = (shots: Batch['shots'], expectedOffset: number): Batch['shots'] | null => {
-    // Check if indices are consecutive but start at wrong offset
-    const allConsecutive = shots.every((shot, i) =>
-      i === 0 || shot.shot_index === shots[i-1]!.shot_index + 1
-    )
-
-    if (allConsecutive && shots[0]?.shot_index !== expectedOffset) {
-      // Auto-adjust: shift all indices to start at expected offset
-      return shots.map((shot, i) => ({ ...shot, shot_index: expectedOffset + i }))
-    }
-
-    // Check if we have all expected indices but in wrong order
-    const expectedIndices = Array.from({length: shots.length}, (_, i) => expectedOffset + i)
-    const hasAllExpected = expectedIndices.every(idx =>
-      shots.some(s => s.shot_index === idx)
-    )
-
-    if (hasAllExpected) {
-      // Auto-fix: reorder to match expected sequence
-      return [...shots].sort((a, b) => a.shot_index - b.shot_index)
-    }
-
-    return null // Cannot auto-fix
-  }
+  const orderedBatch = (value: Batch): Batch => ({ ...value,
+    shots: [...value.shots].sort((first, second) => first.shot_index - second.shot_index),
+  })
 
   const merge = (value: Batch, scene: typeof outline.scenes[number], offset: number) => {
     if (value.shots.some((item, index) => item.shot_index !== offset + index)) {
-      // Try auto-fix before throwing error
-      const fixed = autoFixShotIndices(value.shots, offset)
-      if (fixed) {
-        value.shots = fixed as typeof value.shots
-      } else {
-        invalid('镜头扩写必须按本批指定的镜头序号各返回一次，不得重复、遗漏或调换顺序')
-      }
+      invalid('镜头扩写必须按本批指定的镜头序号各返回一次，不得重复、遗漏或调换顺序')
     }
     const expanded = value.shots.map(({ shot_index, expansion }) => {
       const original = scene.shots[shot_index]!
@@ -237,19 +210,42 @@ export async function generateStoryboardPlanningBatches<Shot extends StoryboardO
         batch = batchSchema.parse(legacySingles.get(key)); merge(batch, scene, offset)
         assertActive(); control.retain(key, batch)
       } else {
-        batch = await withModelOperationStage('shot_expansion', () => generateStructuredOutput('storyboard_shot_batch', batchSchema, options.generate,
-          (options.expansionPrompt?.(scene, offset, count, outline) ?? options.prompt) + '\n【仅扩写本批镜头的画面与摄影】\n' +
-          '整场大纲已通过校验，是本次镜头身份、时长、台词分配、动作起止与接镜的唯一边界。' +
-          'JSON根对象必须包含scene_id和shots数组；每个shots元素只能包含shot_index和expansion。只扩写指定镜头序号的expansion字段；不能重新规划镜头、重分配台词或修改大纲。' +
-          '参考完整大纲中的前后镜头，首帧、连续动作、摄影终点与接镜须相容，不重复相邻镜已经完成的动作。' +
-          'audio_plan已锁定，video_prompt不重复下达台词、旁白、声场或音乐指令。' +
-          'directing仅含purpose、camera、cut；cut.carry_over即使末镜ending也必须说明具体收束状态，不能留空。' +
-          'JSON字符串内英文双引号必须转义，或使用中文引号；不输出Markdown代码围栏。\n' +
-          `结构示例（只示意字段层级，文本须据本镜填写）：${JSON.stringify({ scene_id: scene.scene_id, shots: indexes.map(shot_index => ({ shot_index, expansion: outputShapeExample(options.expansionSchema) })) })}\n` +
-          (options.expansionPrompt ? '' : `完整大纲：${JSON.stringify(outline)}\n`) + `本批：${JSON.stringify({ scene_id: scene.scene_id, shot_indexes: indexes })}`,
-        { signal: control.signal, correctionContext: 'response_only', validate: value => { merge(value, scene, offset) }, structuralRepair: options.structuralRepair, stopOnBusinessError: true }),
-        { unit_index: completedShots, unit_count: totalShots, scene_id: scene.scene_id, shot_id: scene.shots[offset]?.shot_id || undefined,
-          field_path: `scenes.${scene.scene_id}.shots.${offset}`, checkpoint_reused: false })
+        const outputKey = key + ':structured_output:v1'
+        const checkpoint = structuredClone((control.steps[outputKey] || {}) as StructuredOutputCheckpoint)
+        control.progress?.({ phase: 'shots', completed_shots: completedShots, total_shots: totalShots,
+          current_scene_id: scene.scene_id, current_shot_index: offset, recovery: 'none' })
+        try {
+          batch = await withModelOperationStage('shot_expansion', () => generateStructuredOutput('storyboard_shot_batch', batchSchema,
+            options.generateExpansion ? (text, contract) => options.generateExpansion!(scene, text, contract) : options.generate,
+            (options.expansionPrompt?.(scene, offset, count, outline) ?? options.prompt) + '\n【仅扩写本批镜头的画面与摄影】\n' +
+            '整场大纲已通过校验，是本次镜头身份、时长、台词分配、动作起止与接镜的唯一边界。' +
+            'JSON根对象必须包含scene_id和shots数组；每个shots元素只能包含shot_index和expansion。只扩写指定镜头序号的expansion字段；不能重新规划镜头、重分配台词或修改大纲。' +
+            '参考完整大纲中的前后镜头，首帧、连续动作、摄影终点与接镜须相容，不重复相邻镜已经完成的动作。' +
+            'audio_plan已锁定，video_prompt不重复下达台词、旁白、声场或音乐指令。' +
+            'directing仅含purpose、camera、cut；cut.carry_over即使末镜ending也必须说明具体收束状态，不能留空。' +
+            'JSON字符串内英文双引号必须转义，或使用中文引号；不输出Markdown代码围栏。\n' +
+            `结构示例（只示意字段层级，文本须据本镜填写）：${JSON.stringify({ scene_id: scene.scene_id, shots: indexes.map(shot_index => ({ shot_index, expansion: outputShapeExample(options.expansionSchema) })) })}\n` +
+            (options.expansionPrompt ? '' : `完整大纲：${JSON.stringify(outline)}\n`) + `本批：${JSON.stringify({ scene_id: scene.scene_id, shot_indexes: indexes })}`,
+            { context: { policy: { ...modelTaskPolicies.generation, outputTokens: 8192 * count, minimumOutputTokens: 2048 * count } },
+              signal: control.signal, budgetMs: 120_000, retryTransport: false,
+              ...(options.structuralRepair ? { checkpoint, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
+                persistCheckpoint: () => control.retain(outputKey, structuredClone(checkpoint)) } : {}),
+              correctionContext: 'response_only', validate: value => { merge(orderedBatch(value), scene, offset) }, structuralRepair: options.structuralRepair, stopOnBusinessError: true }),
+            { unit_index: completedShots, unit_count: totalShots, scene_id: scene.scene_id, shot_id: scene.shots[offset]?.shot_id || undefined,
+              field_path: `scenes.${scene.scene_id}.shots.${offset}`, checkpoint_reused: false })
+        } catch (error) {
+          assertActive()
+          if (pendingOutlineDelivery(checkpoint)) {
+            throw Object.assign(new Error(`第 ${offset + 1} 镜的模型请求结果尚未确认，已保存大纲和已完成镜头。`, { cause: error }),
+              { statusCode: 409, code: 'structured_initial_delivery_pending', retryable: false, scene_id: scene.scene_id })
+          }
+          if (error instanceof StreamWaitTimeoutError && error.kind === 'total') {
+            throw Object.assign(new Error(`第 ${offset + 1} 镜扩写超过 120 秒，已保存大纲和已完成镜头。`, { cause: error }),
+              { statusCode: 504, code: 'storyboard_expansion_timeout', retryable: true, scene_id: scene.scene_id })
+          }
+          throw error
+        }
+        batch = orderedBatch(batch)
         assertActive(); control.retain(key, batch)
       }
       assertActive(); shots.push(...merge(batch, scene, offset)); completedShots += count

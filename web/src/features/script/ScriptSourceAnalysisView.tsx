@@ -55,10 +55,11 @@ function SourceQualitySummary({ analysis }: { analysis: ScriptSourceAnalysis }) 
   </section>
 }
 
-export type SourceQualityRoundStart = { quality_scope: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round: true }
-export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, showPhasePrefix = true, starting, unavailable, pollError, hasPreviousFailure, onStart, onPause, onResolveRequest, onRevalidate, onRecover, onCancelRecovery, recovery, onRequestDetails }: {
+export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string }
+export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, showPhasePrefix = true, starting, unavailable, pollError, hasPreviousFailure, onStart, onPause, onResolveRequest, onRevalidate, onRecover, onCancelRecovery, recovery, onRequestDetails, onRetry }: {
   source: ScriptSourceDocument; extractionOnly?: boolean; starting: boolean; unavailable: boolean; pollError: boolean; hasPreviousFailure?: boolean; onStart: (confirmation?: SourceQualityRoundStart) => void; onPause?: () => void; onResolveRequest?: () => void; onRevalidate?: () => void
   onRequestDetails?: () => void; onRecover?: () => void; onCancelRecovery?: () => void; recovery?: SourceRecoveryPresentation | null
+  onRetry?: () => void
   showPhasePrefix?: boolean
 }) {
   const analysis = source.analysis
@@ -67,6 +68,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   useEffect(() => setDetailsOpen(false), [source.updated_at, analysis?.id])
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [confirmingGeneration, setConfirmingGeneration] = useState(false)
+  const [confirmingBlockedContinuation, setConfirmingBlockedContinuation] = useState(false)
   const confirmationSubmit = useRef(false)
   useEffect(() => { if (!starting) confirmationSubmit.current = false }, [starting, analysis?.id,
     qualitySummary?.confirmation_scope?.review_hash, qualitySummary?.confirmation_scope?.findings_hash])
@@ -74,6 +76,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   useEffect(() => { setConfirmingGeneration(false) }, [analysis?.id, analysis?.status, analysis?.local_validation?.checked_at, analysis?.resume?.action,
     analysis?.resume?.next?.phase, analysis?.resume?.next?.response, analysis?.resume?.next?.model_required, qualitySummary?.stop_reason, qualitySummary?.review, qualitySummary?.access,
     qualitySummary?.confirmation_required, qualitySummary?.confirmation_scope?.review_hash, qualitySummary?.confirmation_scope?.findings_hash, source.updated_at])
+  useEffect(() => { setConfirmingBlockedContinuation(false) }, [analysis?.id, analysis?.status, analysis?.resume?.action, analysis?.failure?.message, source.updated_at])
   const revised = (source.revision || 0) > 0
   const recovering = recovery?.state === 'working'
   const pending = recovering || analysis?.status === 'queued' || analysis?.status === 'running'
@@ -96,11 +99,12 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
     : step === 2 ? '正在独立核对分析结果'
     : analysis?.progress?.stage === 'repairing' || analysis?.progress?.stage === 'validating' ? '正在校验全文分析'
       : analysis?.phase === 'synthesis' ? '正在整理全剧信息' : 'AI 正在阅读全文分析'
-  const sourceLabel = revised ? '当前有效稿' : '原剧本'
+  const sourceLabel = source.manuscript_status === 'ready' || analysis?.effective_manuscript_ready || revised ? '当前有效稿' : '原剧本'
+  const needsManuscript = analysis?.status === 'ready' && source.manuscript_status === 'pending' && !analysis.effective_manuscript_ready
   const phaseLabel = (extractionOnly ? ['全文分析', '全剧整合'] : ['全文分析', '全剧整合', '质量核对'])[step]
-  const responseUnknown = interrupted && (reconcile || !!analysis?.story_progress?.pending.some(item => item.status === 'unknown_response'))
+  const responseUnknown = interrupted && (reconcile || analysis?.completion === 'request_unconfirmed' || !!analysis?.story_progress?.pending.some(item => item.status === 'unknown_response'))
   const stateLabel = recovering ? '恢复中' : pending ? pollError ? '状态待更新' : analysis!.status === 'queued' ? '等待执行' : '处理中'
-    : responseUnknown ? '请求结果未知' : extractionOnly && analysis?.failure ? '分析失败'
+    : responseUnknown ? '请求结果未知' : extractionOnly && analysis?.completion === 'partial' ? '部分完成' : extractionOnly && analysis?.failure ? '分析失败'
       : analysis?.status === 'paused' ? extractionOnly ? analysis.pause_reason === 'user' ? '已暂停' : analysis.pause_reason === 'service_restart' ? '执行中断' : '待继续' : '已暂停'
         : analysis?.status === 'failed' ? extractionOnly ? '分析失败' : '未完成' : ''
   const merging = analysis?.story_progress?.pending.some(item => item.key.startsWith('characters_merge:'))
@@ -118,7 +122,9 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const businessPending = [...pendingCounts].map(([kind, count]) => kind === 'characters' || kind === 'characters_merge' ? '人物信息待补齐'
     : kind === 'timeline' ? `${count} 批事件待处理` : kind === 'threads' ? `${count} 批伏笔引用待核对`
       : kind === 'uncertainties' ? `${count} 批不确定事项引用待核对` : '全剧概览待整理').join('、')
-  const reason = extractionOnly && interrupted && !responseUnknown && businessPending ? `${businessPending}；已保存结果会复用。${analysis?.local_validation?.model_required ? '剩余内容需要模型生成，会产生用量。' : ''}` : recovery?.summary?.reason || recovery?.message || (extractionOnly && interrupted && !responseUnknown && !resumeBlocked && (analysis?.failure?.message || analysis?.error) ? (analysis.failure?.message || analysis.error) : undefined) || (pollError && pending ? '暂时无法读取进度，正在重试；已保留上次确认的步骤。'
+  const extractionFailure = extractionOnly && interrupted && !responseUnknown && resumeBlocked && analysis
+    ? analysis.failure?.message || analysis.local_validation?.summary || analysis.error : undefined
+  const reason = extractionFailure || (extractionOnly && interrupted && !responseUnknown && businessPending ? `${businessPending}；已保存结果会复用。${analysis?.local_validation?.model_required ? '剩余内容需要模型生成，会产生用量。' : ''}` : recovery?.summary?.reason || recovery?.message || (extractionOnly && interrupted && !responseUnknown && !resumeBlocked && (analysis?.failure?.message || analysis?.error) ? (analysis.failure?.message || analysis.error) : undefined) || (pollError && pending ? '暂时无法读取进度，正在重试；已保留上次确认的步骤。'
     : pending ? analysis!.status === 'queued' ? `${pendingLabel}，等待执行位置。`
       : analysis?.progress?.stage === 'splitting' ? '正在完整读取当前文稿，重新进行全文分析。' : pendingLabel + '。'
       : interrupted ? semanticStop ? qualityStopLabels[qualitySummary!.stop_reason!] + ' 已保存的分析与待复核事项保留；请先查看具体意见。'
@@ -142,7 +148,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
             : qualitySummary.access === 'blocked' ? '剧本地图已保存；当前实质问题尚未核对通过，相关创作仍受限制。'
               : qualitySummary.advisory ? '剧本地图可用，可继续创作；普通提示仍保留供回查。' : analysis.local_validation?.summary
           : analysis.local_validation?.summary
-          : unavailable ? '请先选择可用文本模型。' : '分析只整理剧本资料，阶段文档仍需生成并确认保存。')
+          : unavailable ? '请先选择可用文本模型。' : '分析只整理剧本资料，阶段文档仍需生成并确认保存。'))
   const diagnostics = new Map<string, string[]>()
   const detail = (label: string, message?: string | null) => {
     if (message) diagnostics.set(message, [...diagnostics.get(message) || [], label])
@@ -158,19 +164,29 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const newQualityRound = !extractionOnly && !!qualitySummary?.confirmation_required && !!qualitySummary.confirmation_scope && !reconcile && !resumeBlocked && !semanticStop
   const needsModelConfirmation = !extractionOnly && (newQualityRound || !!(next?.model_required ?? analysis?.local_validation?.model_required)) && interrupted && !reconcile && !resumeBlocked && !semanticStop && resume.action !== 'revalidate'
   const controlledRecovery = !!onRecover && interrupted && !semanticStop && (reconcile || resumeBlocked || resume.action === 'revalidate')
-  const actionLabel = extractionOnly && recovery?.state === 'risk_required' ? '继续未完成项' : extractionOnly && recovery?.state === 'stopped' && reconcile ? '重新检查未完成项' : controlledRecovery ? '恢复分析' : reconcile ? extractionOnly ? '处理未完成请求' : '检查并恢复' : semanticStop ? '查看待复核事项' : resumeBlocked ? '查看校验问题'
+  const canContinueBlocked = extractionOnly && !!onStart && interrupted && resumeBlocked && !reconcile && !semanticStop && analysis?.failure?.stage !== 'recovery'
+  const canRetry = extractionOnly && interrupted && !reconcile && !!analysis?.story_progress?.can_retry
+  const actionLabel = canRetry ? '继续未完成项' : extractionOnly && recovery?.state === 'risk_required' ? '继续未完成项' : extractionOnly && recovery?.state === 'stopped' && reconcile ? '重新检查未完成项' : controlledRecovery ? '恢复分析' : reconcile ? extractionOnly ? '处理未完成请求' : '检查并恢复' : semanticStop ? '查看待复核事项' : resumeBlocked ? '查看校验问题'
     : resume.action === 'revalidate' ? '重新校验保存回答' : newQualityRound ? '确认新一轮质量处理' : needsModelConfirmation ? '继续生成未完成项'
       : interrupted ? extractionOnly && resume.available ? analysis?.local_validation?.model_required && resume.action === 'continue' ? '继续生成未完成项' : '继续分析' : resume.available ? '继续未完成步骤' : '重试分析' : '开始分析'
-  const act = extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
+  const act = canRetry ? () => setConfirmingBlockedContinuation(true) : extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
     : reconcile ? onResolveRequest : resume.action === 'revalidate' ? onRevalidate
       : needsModelConfirmation ? () => setConfirmingGeneration(true) : () => onStart()
   const actionUnavailable = !act || unavailable && !resumeBlocked && !semanticStop && !reconcile && resume.action !== 'revalidate'
   const saved = analysis?.story_progress
+  const unknownBatch = responseUnknown ? saved?.pending.find(item => item.status === 'unknown_response') : undefined
+  const failedBatch = onRetry && interrupted ? unknownBatch || saved?.pending.find(item => item.execution === 'failed') : undefined
+  const failureReason = onRetry && responseUnknown
+    ? unknownBatch ? `${unknownBatch.label}${unknownBatch.scope_label ? ' ' + unknownBatch.scope_label : ''}的请求结果仍待核对。已保存的结果可继续复用。`
+      : '上次请求结果仍待核对。已保存的结果可继续复用。'
+    : onRetry && interrupted && analysis?.status === 'failed'
+    ? [failedBatch?.label, failedBatch?.message || analysis.failure?.message || analysis.error].filter(Boolean).join('：')
+    : ''
   const taskLabel = qualityTaskLabel || (extractionOnly ? phaseLabel : saved?.pending.length ? [...new Set(saved.pending.map(item => item.label))].join('、') : phaseLabel)
 
   const pendingGroups = new Map<string, NonNullable<ScriptSourceAnalysis['story_progress']>['pending'][number]>()
   for (const [index, item] of (saved?.pending || []).entries()) {
-    const key = `${item.label}:${item.status}`, group = pendingGroups.get(key)
+    const key = item.execution === 'failed' ? item.key : `${item.label}:${item.status}:${item.execution || ''}`, group = pendingGroups.get(key)
     const batch = /^\w+:(\d+)$/.exec(item.key)
     const scope = item.scope_label || `批次 ${batch ? Number(batch[1]) + 1 : index + 1}`
     if (group) group.scope_label += `、${scope}`
@@ -195,8 +211,10 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         {!!saved?.pending.length && <section className="sd-analysis-detail-group" aria-label="待处理任务">
           <h4>待处理任务</h4>
           {pendingTasks.map((item, index) => <div className="sd-analysis-task-detail" key={item.key}>
-            <div><strong>{item.label}{item.scope_label ? ` · ${item.scope_label}` : ` · 批次 ${index + 1}`}</strong><span>{{ saved_response: '已保存完整回答，待校验', unknown_response: '请求结果尚未确认', correction_exhausted: '已保存纠正回答，校验未通过', pending: '尚未执行' }[item.status]}</span></div>
-
+            <div><strong>{item.label}{item.scope_label ? ` · ${item.scope_label}` : ` · 批次 ${index + 1}`}</strong><span>{item.status === 'pending' && item.execution
+              ? { running: '处理中', failed: '处理失败', blocked: '等待前置结果' }[item.execution]
+              : { saved_response: '已保存完整回答，待校验', unknown_response: '请求结果尚未确认', correction_exhausted: '已保存纠正回答，校验未通过', pending: '尚未执行' }[item.status]}</span></div>
+            {item.execution === 'failed' && item.message && <p>{item.message}</p>}
           </div>)}
         </section>}
         {!!saved?.protected_keys?.length && <section className="sd-analysis-detail-group" aria-label="保留请求">
@@ -216,7 +234,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         {pending && revised && <p className="sd-analysis-detail-hint">{pollError ? '当前显示修订后有效稿的分析状态，剧本地图供后续阶段使用。'
           : analysis.status === 'queued' ? '有效稿已修订，等待更新剧本地图，供后续阶段使用。' : '有效稿已修订，正在更新剧本地图，供后续阶段使用。'}</p>}
         {pending && !pollError && <p className="sd-analysis-detail-hint">按实际处理步骤更新，单步耗时不代表剩余时间。</p>}
-        {extractionOnly && analysis.recovery_progress && analysis.recovery_progress.attempts > 0 && <p className="sd-analysis-detail-hint">{pending ? '正在自动处理格式与引用问题' : '自动处理记录'} · 已使用 {analysis.recovery_progress.attempts}/{analysis.recovery_progress.max_requests} 次局部纠正，已保存 {analysis.recovery_progress.completed_responses} 份纠正回答；回答仍须通过校验，已有成果会复用。</p>}
+        {extractionOnly && !onRetry && analysis.recovery_progress && analysis.recovery_progress.attempts > 0 && <p className="sd-analysis-detail-hint">{pending ? '正在自动处理格式与引用问题' : '自动处理记录'} · 已使用 {analysis.recovery_progress.attempts}/{analysis.recovery_progress.max_requests} 次局部纠正，已保存 {analysis.recovery_progress.completed_responses} 份纠正回答；回答仍须通过校验，已有成果会复用。</p>}
         {analysis.failure?.stage === 'format' && <p className="sd-analysis-detail-hint">这是模型返回数据的格式问题，不表示剧本内容质量不合格。</p>}
         {workflowBlocked && <p className="sd-analysis-detail-hint">这是请求、授权或执行流程的阻断，不表示剧本内容质量不合格。</p>}
         {hasPreviousFailure && (pending || analysis.status === 'ready') && <p className="sd-analysis-detail-hint">这里显示当前文稿的分析状态；对话中的“未完成”是对应轮次的历史结果。</p>}
@@ -225,20 +243,25 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   return <section className="sd-source-analysis" data-mode={extractionOnly ? "extract" : undefined} aria-label="剧本分析状态">
     <div className="sd-source-analysis-status" role="status" aria-live="polite">
       <div className="sd-analysis-title">
-        <span aria-label="当前分析阶段">{analysis?.status === 'ready'
+        <span aria-label="当前分析阶段">{needsManuscript ? '已保存历史分析，统一稿待生成' : analysis?.status === 'ready'
           ? qualitySummary && (qualitySummary.review === 'pending' || qualitySummary.access !== 'usable')
             ? `剧本地图已保存 · ${qualitySummary.review === 'pending' ? '待独立核对' : qualitySummary.access === 'scoped' ? '部分范围待处理' : '质量核对未通过'}`
             : `${revised ? '当前有效稿的' : ''}剧本地图已准备 · ${analysis.sections.length} 段剧情`
           : analysis ? `${showPhasePrefix ? '当前阶段：' : ''}${phaseLabel}` : revised ? '当前有效稿已修订，可更新剧本地图' : '原剧本已保存，可开始 AI 分析'}</span>
         {stateLabel && <span className="sd-analysis-state" data-state={analysis?.status}>{pending && !pollError ? <LoaderCircle size={11} className="script-director-spinner" /> : null}{stateLabel}</span>}
       </div>
-      {!pending && analysis?.status !== 'ready' && <Button variant="light" size="compact-xs" loading={starting}
-        disabled={actionUnavailable} leftSection={analysis?.status === 'failed' && !resumeBlocked ? <RotateCcw size={12} /> : undefined}
+      {needsManuscript && <Button variant="light" size="compact-xs" loading={starting} disabled={unavailable}
+        onClick={() => onStart()}>生成统一稿</Button>}
+      {onRetry && !pending && analysis?.status !== 'ready' && <Button variant="light" size="compact-xs" loading={starting}
+        disabled={unavailable && !interrupted} onClick={interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : interrupted ? '重试' : '开始分析'}</Button>}
+      {!onRetry && !pending && analysis?.status !== 'ready' && recovery?.state !== 'risk_required' && <Button variant="light" size="compact-xs" loading={starting}
+        disabled={canRetry ? unavailable : actionUnavailable} leftSection={analysis?.status === 'failed' && !resumeBlocked ? <RotateCcw size={12} /> : undefined}
         onClick={act}>{actionLabel}</Button>}
+      {!onRetry && canContinueBlocked && !canRetry && <Button variant="subtle" size="compact-xs" disabled={starting} onClick={() => setConfirmingBlockedContinuation(true)}>继续未完成项</Button>}
       {extractionOnly && !pending && reconcile && onRequestDetails && <Button variant="subtle" size="compact-xs" onClick={onRequestDetails}>请求详情</Button>}
       {pending && (recovering ? onCancelRecovery : onPause) && <Button className="sd-analysis-pause" variant="subtle" size="compact-xs" loading={starting}
         onClick={recovering ? onCancelRecovery : onPause} leftSection={<Pause size={12} />}>{recovering ? '取消等待' : '暂停分析'}</Button>}
-      {analysis?.status === 'ready' && (!qualitySummary || qualitySummary.review !== 'pending' && qualitySummary.access === 'usable') && <CheckCircle2 size={16} className="sd-analysis-ready" />}
+      {analysis?.status === 'ready' && !needsManuscript && (!qualitySummary || qualitySummary.review !== 'pending' && qualitySummary.access === 'usable') && <CheckCircle2 size={16} className="sd-analysis-ready" />}
     </div>
     {!extractionOnly && (pending || interrupted) && <List type="ordered" listStyleType="none" className="sd-source-analysis-steps" aria-label="剧本分析步骤" role="list">
       {(extractionOnly ? ['全文分析', '全剧整合'] : ['全文分析', '全剧整合', '质量核对']).map((label, index) => {
@@ -252,13 +275,23 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         </List.Item>
       })}
     </List>}
+    {(!!analysis?.story_facts?.length || !!analysis?.event_progress) && <WorkspaceDisclosure label={analysis?.event_progress
+      ? `原文核对 · 已确认 ${analysis.event_progress.confirmed} 条${analysis.event_progress.pending ? ` · 待核对 ${analysis.event_progress.pending} 条` : ''}${analysis.event_progress.unresolved + analysis.event_progress.contradicted ? ` · 未纳入时间线 ${analysis.event_progress.unresolved + analysis.event_progress.contradicted} 条` : ''}`
+      : '原文核对'}>
+      {!analysis.event_progress && <p>已确认 {analysis.story_facts?.filter(fact => fact.status === 'supported').length ?? 0} 条</p>}
+      {analysis.story_facts?.filter(fact => fact.status !== 'supported').map(fact => <WorkspaceDisclosure key={fact.id}
+        label={`${fact.subject ? `${fact.subject} · ` : ''}${fact.statement}`}>
+        <p>{fact.reason || (fact.required ? '待补充或核对' : '身份待核实')}</p>
+        {fact.quote && <blockquote>{fact.quote}</blockquote>}
+      </WorkspaceDisclosure>)}
+    </WorkspaceDisclosure>}
     {(pending || interrupted) && <div className="sd-analysis-summary">
       {!extractionOnly && <span>当前任务<strong>{taskLabel}</strong></span>}
       {(saved || recovery?.summary) && <small aria-label="全剧整合进度">{extractionOnly ? `已保存 ${saved?.completed ?? recovery?.summary?.saved_count ?? 0} 项${saved ? ` / 当前计划 ${saved.total} 项（计划可能扩展）` : ''}` : `已展开子任务：${saved?.completed}/${saved?.total} 项已保存`}</small>}
       {analysis?.status === 'running' && !pollError && <SourceAnalysisElapsed key={analysis.id} startedAt={analysis.started_at} />}
     </div>}
     {!extractionOnly && recovery?.summary?.pending_items.length ? <p className="sd-analysis-detail-hint">未完成：{[...new Set(recovery.summary.pending_items.map(item => item.label + (item.scope_label ? `（${item.scope_label}）` : '')))].join('、')}</p> : null}
-    {reason && <div className="sd-analysis-note" data-attention={interrupted || undefined} aria-label="分析状态说明">{reason}</div>}
+    {(failureReason || reason) && <div className="sd-analysis-note" data-attention={interrupted || undefined} aria-label="分析状态说明">{failureReason || reason}</div>}
     {analysis && (<Accordion className="workspace-disclosure sd-analysis-details" value={detailsOpen ? 'details' : null} onChange={value => setDetailsOpen(value === 'details')}
       keepMounted keepMountedMode="display-none" transitionDuration={120}>
       <Accordion.Item value="details"><Accordion.Control className="workspace-disclosure-control">技术详情</Accordion.Control><Accordion.Panel>{analysisDetails}</Accordion.Panel></Accordion.Item>
@@ -281,6 +314,27 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
             quality_scope: qualitySummary.confirmation_scope, confirm_new_quality_round: true,
           } : undefined)
         }}>{newQualityRound ? '确认并开始新一轮' : '继续生成'}</Button>
+      </div>
+    </Modal>
+    <Modal opened={confirmingBlockedContinuation && (canContinueBlocked || canRetry)} onClose={() => setConfirmingBlockedContinuation(false)} title="继续未完成项" centered size="sm" zIndex={310}>
+      <p className="sd-analysis-confirm-note">已保存的分析结果会保留并优先复用。本次只处理尚未完成的内容，可能需要调用模型并产生新的模型用量。</p>
+      {canRetry && !!saved?.retryable_keys?.length && <ul>
+        {saved.pending.filter(item => saved.retryable_keys!.includes(item.key)).map(item => <li key={item.key}>
+          {item.label}{item.scope_label ? ` · ${item.scope_label}` : ''}
+          {item.failure_code === 'source_evidence_selection_invalid' ? '（需重新选择补读章节）' : ''}
+          {item.failure_code === 'model_json_syntax' || item.failure_code === 'model_field_contract' ? '（模型回答格式错误）' : ''}
+        </li>)}
+      </ul>}
+      {analysis?.story_progress && <WorkspaceDisclosure label="当前进度">
+        <SourceAnalysisField label="已保存">{analysis.story_progress.completed}/{analysis.story_progress.total} 项</SourceAnalysisField>
+        <SourceAnalysisField label="待处理">{analysis.story_progress.pending.length} 项</SourceAnalysisField>
+      </WorkspaceDisclosure>}
+      <div className="sd-source-dialog-actions">
+        <Button variant="default" onClick={() => setConfirmingBlockedContinuation(false)}>暂不继续</Button>
+        <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry)} onClick={() => {
+          setConfirmingBlockedContinuation(false)
+          onStart({ reset_extraction_recovery: true, ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
+        }}>确认并继续</Button>
       </div>
     </Modal>
   </section>
@@ -333,6 +387,17 @@ export function ScriptSourcePreview({ source, sourceOnly = false, reading = fals
   source: ScriptSourceDocument; sourceOnly?: boolean; reading?: boolean; defaultTab?: 'current' | 'map' | 'story'; onReviewFeedback?: (feedback: string) => Promise<boolean>; reviewFeedbackSubmitting?: boolean; reviewFeedbackUnavailable?: string
 }) {
   const analysis = sourceOnly ? null : source.analysis
+  const hasEffectiveManuscript = source.manuscript_status === 'ready' || source.analysis?.effective_manuscript_ready
+  const showArchive = hasEffectiveManuscript || Boolean(source.revision)
+  const [tab, setTab] = useState<string | null>(defaultTab)
+  const [sourceFocus, setSourceFocus] = useState<{ offset: number; quote: string } | null>(null)
+  const sourceMarker = useRef<HTMLElement>(null)
+  useEffect(() => { setSourceFocus(null); setTab(defaultTab) }, [source.project_id, source.updated_at, defaultTab])
+  useEffect(() => {
+    if (tab === 'current' && sourceFocus) sourceMarker.current?.scrollIntoView?.({ block: 'center' })
+  }, [tab, sourceFocus])
+  const safeSourceFocus = sourceFocus && source.content.slice(sourceFocus.offset, sourceFocus.offset + sourceFocus.quote.length) === sourceFocus.quote
+    ? sourceFocus : null
   const [original, setOriginal] = useState<ScriptSourceDocument | null>(null)
   const [originalError, setOriginalError] = useState(false)
   const [reviewFeedback, setReviewFeedback] = useState('')
@@ -344,15 +409,19 @@ export function ScriptSourcePreview({ source, sourceOnly = false, reading = fals
   useEffect(() => {
     let active = true
     setOriginal(null); setOriginalError(false)
-    if (source.revision) void api<ScriptSourceDocument | null>(`/projects/${source.project_id}/script/source/original`)
+    if (showArchive && tab === 'original') void api<ScriptSourceDocument | null>(`/projects/${source.project_id}/script/source/original`)
       .then(value => { if (active) { setOriginal(value); setOriginalError(!value) } })
       .catch(() => { if (active) setOriginalError(true) })
     return () => { active = false }
-  }, [source.project_id, source.updated_at, source.revision])
-  return <><Tabs defaultValue={defaultTab} variant={reading ? 'pills' : undefined} className="sd-source-preview-tabs">
-    <Tabs.List><Tabs.Tab value="current">{source.revision ? '当前有效稿' : '原剧本'}</Tabs.Tab>{!!source.revision && <Tabs.Tab value="original">上传原稿</Tabs.Tab>}{!sourceOnly && <><Tabs.Tab value="map" disabled={!analysis?.sections.length}>剧本地图</Tabs.Tab><Tabs.Tab value="story" disabled={!analysis?.story}>全剧信息</Tabs.Tab></>}</Tabs.List>
-    <Tabs.Panel value="current"><SourcePreviewContent source={source} reading={reading} /></Tabs.Panel>
-    {!!source.revision && <Tabs.Panel value="original"><p className="sd-source-preview-hint">上传时的原稿保留供追溯，后续创作使用当前有效稿。</p>{originalError
+  }, [source.project_id, source.updated_at, showArchive, tab])
+  return <><Tabs value={tab} onChange={setTab} variant={reading ? 'pills' : undefined} className="sd-source-preview-tabs">
+    <Tabs.List><Tabs.Tab value="current">{showArchive ? '当前有效稿' : '原剧本'}</Tabs.Tab>{showArchive && <Tabs.Tab value="original">上传原稿</Tabs.Tab>}{!sourceOnly && <><Tabs.Tab value="map" disabled={!analysis?.sections.length}>剧本地图</Tabs.Tab><Tabs.Tab value="story" disabled={!analysis?.story}>全剧信息</Tabs.Tab></>}</Tabs.List>
+    <Tabs.Panel value="current">{safeSourceFocus ? <div className="sd-source-preview-body sd-source-map-original">
+      {source.content.slice(0, safeSourceFocus.offset)}
+      <mark ref={sourceMarker}>{safeSourceFocus.quote}</mark>
+      {source.content.slice(safeSourceFocus.offset + safeSourceFocus.quote.length)}
+    </div> : <SourcePreviewContent source={source} reading={reading} />}</Tabs.Panel>
+    {showArchive && <Tabs.Panel value="original"><p className="sd-source-preview-hint">上传时的原稿保留供追溯。</p>{originalError
       ? <div className="sd-source-preview-body">读取上传原稿失败，请重新打开文稿预览。</div>
       : original ? <SourcePreviewContent source={original} /> : <div className="sd-source-preview-body">正在读取上传原稿…</div>}</Tabs.Panel>}
     {!sourceOnly && <><Tabs.Panel value="map"><div className="sd-source-map">
@@ -369,7 +438,30 @@ export function ScriptSourcePreview({ source, sourceOnly = false, reading = fals
         <p className="sd-source-preview-hint">以下信息来自当前有效稿的全剧整合，可按所列剧情段落回查原文；不代表新创作决定。</p>
         <section className="sd-source-map-section"><h3>全剧主线</h3><p>{analysis.story.summary}</p></section>
         <section className="sd-source-map-section"><h3>背景设定与规则</h3>{analysis.story.settings?.length ? analysis.story.settings.map((item, index) => <p key={index}>{item.description}<small>来源：剧情段落 {item.section_ids.map(id => id + 1).join('、')}</small></p>) : <p>未单独提取设定时，以原文及已保存的故事资料为准，无需重复分析。</p>}</section>
-        <section className="sd-source-map-section"><h3>人物与身份</h3>{analysis.story.characters.map((item, index) => <p key={index}><b>{item.name}</b>{item.aliases.length ? `（${item.aliases.join('、')}）` : ''} · {item.description}<small>来源：剧情段落 {item.section_ids.map(id => id + 1).join('、')}</small></p>)}</section>
+        <section className="sd-source-map-section">
+          <h3>人物与身份</h3>
+          {analysis.story.characters.map((item, index) => <div key={index}>
+            <p><b>{item.name}</b>{item.aliases.length ? `（${item.aliases.join('、')}）` : ''} · {item.description}</p>
+            {item.roles?.map((role, roleIndex) => {
+              const evidence = analysis.story_role_evidence?.find(entry => entry.character_name === item.name && entry.role === role.text)
+              return evidence ? <WorkspaceDisclosure key={roleIndex} label={`${role.text} · 查看依据`}>
+                <div className="sd-source-map-original">
+                  <small>{analysis.sections[evidence.section_id]?.title}</small>
+                  <p>{evidence.quote}</p>
+                  <Button variant="subtle" size="compact-xs" onClick={() => { setSourceFocus(evidence); setTab('current') }}>跳转原文</Button>
+                </div>
+              </WorkspaceDisclosure> : <p key={roleIndex}>{role.text}</p>
+            })}
+          </div>)}
+          {!!analysis.story_pending_roles?.length && <WorkspaceDisclosure label={`待核实身份（${analysis.story_pending_roles.length}）`}>
+            {analysis.story_pending_roles.map((item, index) => <p key={index}>{item.character_name} · {item.name}</p>)}
+          </WorkspaceDisclosure>}
+          {!!analysis.source_map_pending_evidence?.length && <WorkspaceDisclosure label={`待核实原文证据（${analysis.source_map_pending_evidence.length}）`}>
+            {analysis.source_map_pending_evidence.map((item, index) => <WorkspaceDisclosure key={`${item.page}-${item.section_index}-${item.kind}-${index}`} label={item.kind === 'events' ? '事件出处待核实' : '人物出处待核实'}>
+              <p>{item.message}</p>
+            </WorkspaceDisclosure>)}
+          </WorkspaceDisclosure>}
+        </section>
         <section className="sd-source-map-section"><h3>事件与因果</h3>{analysis.story.timeline.map((item, index) => <p key={index}>{item.summary}<small>来源：剧情段落 {item.section_ids.map(id => id + 1).join('、')}</small></p>)}</section>
         <section className="sd-source-map-section"><h3>伏笔与回收</h3>{analysis.story.threads.length ? analysis.story.threads.map((item, index) => <p key={index}>{item.setup}<small>{item.payoff || '原稿未明确回收'} · 剧情段落 {item.section_ids.map(id => id + 1).join('、')}</small></p>) : <p>原稿未识别到明确的伏笔与回收。</p>}</section>
         <section className="sd-source-map-section"><h3>结局与最终状态</h3><p>{analysis.story.ending.summary}</p></section>

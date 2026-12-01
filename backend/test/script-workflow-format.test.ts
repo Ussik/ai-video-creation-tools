@@ -8,7 +8,7 @@ import { generateStageDraftWithContinuation } from '../src/modules/script/script
 import { hasRetainedGenerationWork, workflowDocumentContext } from '../src/modules/script/script-workflow-context.js'
 import { workflowEnvelope, workflowInstructions, workflowRequest, workflowStageDraftInput, workflowStageEnvelope } from '../src/modules/script/script-workflow.js'
 
-const request = workflowRequest.parse({ stage: 'props' })
+const request = workflowRequest.parse({ stage: 'props', artifact_types: [...scriptStageArtifacts.props] })
 const prompt = '保留完整剧情。原文中的 type、status 和 artifact_type 是对白，不得改写。'
 const result = { artifacts: scriptStageArtifacts.props.map(artifact_type => ({ artifact_type, title: artifact_type, content: `${artifact_type} 的完整设计正文。` })), scenes: [] }
 const invalid = { artifacts: result.artifacts.map(({ artifact_type, ...artifact }, index) => index
@@ -129,22 +129,15 @@ test('character subtasks and single-document redesign instructions stay inside t
   assert.doesNotMatch(redesign, /整阶段重新设计|提交全部栏目/)
 })
 
-test('the reported props field mismatch is corrected once against the stage schema without changing source text', async () => {
+test('props save fields are normalized in the initial response without another model call', async () => {
   let calls = 0
   const draft = await generateStageDraftWithContinuation(request, prompt, async (text, contract) => {
+    calls++
     assert.ok(text.includes(prompt))
-    if (++calls === 1) {
-      assert.equal(contract?.name, 'workflow_draft')
-      return JSON.stringify(invalid)
-    }
-    assert.equal(contract?.name, 'script_stage_artifact_repair')
-    assert.match(text, /仅修正文档字段格式/)
-    assert.match(text, /artifact_type是必填文档类型，不得用type代替/)
-    assert.match(text, /artifact:1/)
-    assert.match(text, /status/)
-    return JSON.stringify({ repairs: result.artifacts.map(({ content: _content, ...artifact }, index) => ({ candidate_id: `artifact:${index}`, ...artifact, removed_fields: index ? ['type', 'status'] : ['status'] })) })
+    assert.equal(contract?.name, 'workflow_draft')
+    return JSON.stringify(invalid)
   })
-  assert.equal(calls, 2)
+  assert.equal(calls, 1)
   assert.deepEqual(draft.artifacts, result.artifacts)
 })
 
@@ -155,15 +148,16 @@ test('an empty legacy failed attempt reuses the bounded task while invalid outpu
     version: 1, round: 2, initialEnded: false, artifacts: [], scenes: [], target: null, mode: 'document', blocks: [], noProgress: 0,
   }, value => value)
   let calls = 0
+  const blocked = { ...result.artifacts[0], content: null }
   await assert.rejects(generateStageDraftWithContinuation(request, prompt, async () => {
-    calls++; return JSON.stringify(invalid)
-  }, { steps }), (error: any) => error.statusCode === 422 && error.raw_output === JSON.stringify(invalid))
-  assert.equal(calls, 2)
+    calls++; return JSON.stringify({ artifacts: [blocked], scenes: [] })
+  }, { steps }), { statusCode: 422 })
+  assert.equal(calls, 1)
   const state = steps.checkpoint.steps['draft:stream:state']!
   assert.equal(state.input_hash, createHash('sha256').update(JSON.stringify(identity)).digest('hex'))
   assert.deepEqual((state.value as any).artifacts, [])
   assert.deepEqual((state.value as any).blocks, [])
-  assert.equal((state.value as any).pendingArtifacts.length, 4)
+  assert.deepEqual((state.value as any).blockedArtifacts, [{ candidate_id: 'artifact:0', original: blocked }])
   assert.equal(hasRetainedGenerationWork(steps.checkpoint), true, 'unadopted original prose must survive a prompt compatibility upgrade')
   assert.equal(hasRetainedGenerationWork({ steps: { ...steps.checkpoint.steps, draft: { input_hash: 'old', value: result, duration_ms: 0 } } }), true)
   assert.equal(hasRetainedGenerationWork({ steps: { 'draft:stream:state': { ...state, value: { artifacts: [], scenes: [], blocks: [{ content: prompt }] } } } }), true)

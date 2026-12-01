@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { generationScopeVersion, assertGenerationScope } from '../generation/generation-scope-lifecycle.js'
 import { reportModelResult } from '../generation/model-result-observation.js'
 import type { CanvasPreparationRecovery, ScriptCanvasPlan } from '@video-studio/shared/api/contracts'
@@ -10,7 +11,7 @@ import { creativeInputHash, creativeModelIdentity } from '../skills/creative-mod
 import { bindTaskReasoningById } from '../../infrastructure/providers/task-reasoning.js'
 import type { TextGenerationOptions } from '@video-studio/shared/models/task-reasoning'
 import { canvasExecution, canvasExternalExecutor, type CanvasExecution } from './canvas-preparation-execution.js'
-import { coverageRecoveryState, coverageRecoveryToken, coverageRecoveryPolicy } from '../visuals/visual-coverage-recovery.js'
+import { coverageCorrectionRequest, coverageRecoveryState, coverageRecoveryToken, coverageRecoveryPolicy, settledCoverageCorrection } from '../visuals/visual-coverage-recovery.js'
 import { coverageUnitKey } from '../visuals/visual-coverage-workflow.js'
 import { latestVisualRetry } from '../visuals/visual-profile-retry.js'
 import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
@@ -18,7 +19,7 @@ import { TextProviderError } from '../../infrastructure/providers/text-errors.js
 /** Independent ceilings: changing run ids never replenishes the task ledger. */
 export const canvasPreparationLimits = { max_runs: 3, max_source_updates: 3, run_requests: 256, task_requests: 512, run_tokens: 24_000_000, task_tokens: 48_000_000 } as const
 type State = CanvasPreparationRecovery['state']
-type Run = { id: string; signature: string; model_id?: string; model_signature?: string; text_generation_options?: TextGenerationOptions; full_scope: boolean; state: State; owner?: string; execution?: CanvasExecution; plan?: ScriptCanvasPlan; usage: ScriptRequestUsage; abandoned_at?: string; discarded_at?: string; source_update_from_run_id?: string; terminal_transport?: boolean }
+type Run = { id: string; signature: string; model_id?: string; model_signature?: string; text_generation_options?: TextGenerationOptions; full_scope: boolean; state: State; owner?: string; execution?: CanvasExecution; plan?: ScriptCanvasPlan; usage: ScriptRequestUsage; abandoned_at?: string; discarded_at?: string; source_update_from_run_id?: string; reuse_profiles_from_run_id?: string; replaces_unknown_run_id?: string; confirmed_coverage_corrections?: string[] }
 type Receipt = { fingerprint: string; run_id: string; plan?: ScriptCanvasPlan; error?: { code: string; message: string; statusCode: number; resumable?: boolean } }
 type Manifest = { version: 1; active: string; runs: Run[]; usage: ScriptRequestUsage; receipts: Record<string, Receipt> }
 export type CanvasPreparationAction = { model_id?: string; run_id?: string; request_id?: string; restart_from_run_id?: string; prepare_current_from_run_id?: string; abandon_unknown?: true;
@@ -26,7 +27,7 @@ export type CanvasPreparationAction = { model_id?: string; run_id?: string; requ
   unit_keys?: string[]; retry_unit?: { unit_key: string; token: string }; retry_units?: Array<{ unit_key: string; token: string }>; skip_unit_keys?: string[] }
 type FailedUnit = NonNullable<ScriptCanvasPlan['failed_units']>[number]
 type CoverageCheckpoint = { steps: Record<string, { input_hash: string; value: any }> }
-type Scope = { projectId: string; sceneIds: string[]; designId?: string | null; signature: string; namespaces: string[]; shotIds?: string[]; prepared?: boolean; scopeProfiles?: (profiles: ScriptCanvasPlan['profiles']) => ScriptCanvasPlan['profiles']; coverageContext?: (unit: FailedUnit, profiles: ScriptCanvasPlan['profiles'], checkpoint: CoverageCheckpoint, stepId: string) => { stepId: string; context_hash: string; locallyValid?: (raw: string) => boolean; replay?: FailedUnit['recovery'] } | undefined }
+type Scope = { projectId: string; sceneIds: string[]; designId?: string | null; signature: string; namespaces: string[]; shotIds?: string[]; prepared?: boolean; scopeProfiles?: (profiles: ScriptCanvasPlan['profiles']) => ScriptCanvasPlan['profiles']; coverageContext?: (unit: FailedUnit, profiles: ScriptCanvasPlan['profiles'], checkpoint: CoverageCheckpoint, stepId: string) => { stepId: string; context_hash: string; decisionVersion?: string; locallyValid?: (raw: string) => boolean; replay?: FailedUnit['recovery'] } | undefined }
 const active = new Map<string, { id: string; runId: string; fingerprint: string; promise: Promise<ScriptCanvasPlan>; controller: AbortController }>()
 const failure = (code: string, message: string, statusCode = 409) => Object.assign(new Error(message), { code, statusCode, retryable: false })
 const strip = (plan: ScriptCanvasPlan): ScriptCanvasPlan => { const { preparation: _recovery, ...value } = plan; return structuredClone(value) }
@@ -47,24 +48,42 @@ export function canvasPreparationRuns(scope: Scope) {
     try { return JSON.parse(row.payload) as CoverageCheckpoint }
     catch { throw failure('canvas_preparation_history_invalid', '保留的参考准备记录无法读取，请核对记录；未开始新请求。') }
   })
-  const terminalTransport = (run?: Run) => {
+  const confirmedCorrections = (run?: Run) => {
+    const confirmed = run?.confirmed_coverage_corrections || []
     const task = run?.execution?.task_id
-    if (!task) return false
-    const attempt = one<{ metrics: string }>('SELECT metrics FROM model_request_attempts WHERE task_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 1', task)
-    if (!attempt) return false
+    if (!task || !run || live(run) || external(run)) return confirmed
     try {
-      const metrics = JSON.parse(attempt.metrics)
-      if (metrics.task_id !== task || metrics.response_terminated !== true || metrics.request_has_tools !== false
-        || !['disconnected', 'upstream_error'].includes(metrics.failure_reason)) return false
-      return checkpoints(run!.id).some(checkpoint => Object.entries(checkpoint.steps).some(([id, entry]) => id.startsWith('response:') && !!entry.value?.correction_started && !entry.value?.correction))
-    } catch { return false }
+      // Legacy checkpoints predate per-request terminal states. Require the
+      // owning task and an unambiguous match for every recorded dispatch.
+      const candidates = checkpoints(run.id).flatMap(checkpoint => Object.keys(checkpoint.steps).flatMap(slot => {
+        if (!slot.startsWith('response:') || confirmed.includes(slot)) return []
+        const correction = coverageCorrectionRequest(checkpoint, slot)
+        return correction && correction.requests.every(request => request.state === 'unknown')
+          ? [{ slot, hash: createHash('sha256').update(correction.prompt).digest('hex'), count: correction.requests.length }] : []
+      }))
+      if (!candidates.length) return confirmed
+      const attempts = all<{ id: string; state: string; metrics: string }>('SELECT id,state,metrics FROM model_request_attempts WHERE task_id=?', task)
+        .map(({ id, state, metrics }) => ({ id, state, metrics: JSON.parse(metrics) }))
+      return [...confirmed, ...candidates.filter(candidate => {
+        if (candidates.filter(other => other.hash === candidate.hash).length !== 1) return false
+        const matches = attempts.filter(row => row.metrics.request_prompt_hash === candidate.hash)
+        return matches.length === candidate.count && matches.every(({ id, state, metrics }) =>
+          state === 'settled' && metrics.task_id === task && metrics.request_id === id && metrics.response_terminated === true &&
+          metrics.request_has_tools === false && metrics.response_complete === false && metrics.output_started === false &&
+          ['disconnected', 'upstream_error'].includes(metrics.failure_reason))
+      }).map(candidate => candidate.slot)]
+    } catch { return confirmed }
   }
-  const pendingCount = (runId: string, run?: Run) => checkpoints(runId).flatMap(state => Object.entries(state.steps || {}).filter(([id, entry]) => {
-    if (!id.startsWith('response:')) return false
-    const value = entry.value
-    return !value || value.initial_started && (typeof value.raw !== 'string' || value.initial_started.input_hash !== value.input_hash)
-      || value.correction_started && (!value.correction || value.correction_started.input_hash !== value.correction.input_hash)
-  })).filter(([, entry]) => !(terminalTransport(run) && entry.value?.correction_started && !entry.value?.correction)).length
+  const pendingCount = (runId: string, run?: Run) => {
+    const confirmed = confirmedCorrections(run)
+    return checkpoints(runId).reduce((count, state) => count + Object.entries(state.steps || {}).filter(([id, entry]) => {
+      if (!id.startsWith('response:')) return false
+      const value = entry.value
+      return !value || value.initial_started && (typeof value.raw !== 'string' || value.initial_started.input_hash !== value.input_hash)
+        || value.correction_started && (!value.correction || value.correction_started.input_hash !== value.correction.input_hash)
+          && !settledCoverageCorrection(state, id, confirmed)
+    }).length, 0)
+  }
   const pending = (runId: string, run?: Run) => pendingCount(runId, run) > 0
   const preparedPlan = (): ScriptCanvasPlan => ({ signature: scope.signature, scene_ids: scope.sceneIds, profiles: [], status: 'complete',
     reference_usage_version: 1, coverage_version: 1, visual_coverage: [], used_skills: [], loaded_files: [] })
@@ -88,6 +107,8 @@ export function canvasPreparationRuns(scope: Scope) {
   const external = (run: Run) => run.state === 'running' && !live(run) && canvasExternalExecutor(run.execution)
   const reconcile = (manifest: Manifest) => {
     const run = manifest.runs.find(run => run.id === manifest.active)!
+    const confirmed = confirmedCorrections(run)
+    if (confirmed.length) run.confirmed_coverage_corrections = confirmed
     // A later coverage exception must not hide profiles saved after the last
     // partial receipt. Reconstruct only exact catalog-owned validated units;
     // this read-only projection does not adopt or rewrite business data.
@@ -119,19 +140,19 @@ export function canvasPreparationRuns(scope: Scope) {
         if (!failureKey) continue
         const stepId = 'unit:' + failureKey.slice('visual-unit-failure:'.length)
         if (unit.stage === 'coverage') {
-          const next = coverageRecoveryState(checkpoint, stepId)
           const context = run.signature === scope.signature ? scope.coverageContext?.(unit, run.plan.profiles, checkpoint, stepId) : undefined
+          const next = coverageRecoveryState(checkpoint, stepId, confirmed, context?.decisionVersion)
           unit.model_request_count = next.model_request_count; unit.local_validation_count = next.local_validation_count
           unit.recovery_version = coverageRecoveryPolicy; unit.attempt = next.model_request_count; unit.is_new_model_call = false
           unit.recovery = { ...next.recovery }
+          if (next.terminalFailure) {
+            unit.code = 'visual_coverage_provider_terminated'; unit.message = next.recovery.reason!
+          }
           if (unit.unit_key === coverageUnitKey) {
             if (!next.blocked) unit.recovery = context?.replay || { action: 'inspect', model_call: 'none', reason: '保留的覆盖回答无法匹配当前范围。请核对分镜和档案版本。' }
-          } else if (terminalTransport(run) && context?.stepId === stepId) {
-            const attempt = Object.entries(checkpoint.steps).map(([, entry]) => entry.value).find((value: any) => value?.policy === coverageRecoveryPolicy && value?.id?.startsWith('coverage-v2:' + stepId + ':')) as any
-            if (attempt?.parent_hash && attempt.context_hash) unit.recovery = { action: 'retry', model_call: 'required', token: coverageRecoveryToken(stepId, attempt.parent_hash, attempt.context_hash), reason: '模型连接已明确结束，已有结果保留；可继续本镜用途检查。' }
           } else if (!next.blocked && context?.stepId === stepId && next.source && context.locallyValid?.(next.source.response.raw)) {
             unit.recovery = { action: 'continue', model_call: 'none', reason: '已有完整用途回答可通过本地结构规范化及完整校验，不需新模型调用。' }
-          } else if (unit.code === 'visual_coverage_local_target_unavailable') {
+          } else if (unit.code === 'visual_coverage_local_target_unavailable' && !context?.decisionVersion) {
             unit.recovery = { action: 'inspect', model_call: 'none', reason: unit.message }
           } else if (next.recovery.action === 'retry') {
             if (!context || context.stepId !== stepId || next.context_hash && next.context_hash !== context.context_hash) {
@@ -202,9 +223,9 @@ export function canvasPreparationRuns(scope: Scope) {
   const recovery = (manifest: Manifest, modelId?: string): CanvasPreparationRecovery => {
     const run = manifest.runs.find(run => run.id === manifest.active)!
     const running = run.state === 'running' && (live(run) || external(run))
-    const terminal = terminalTransport(run)
     const unresolved = pendingCount(run.id, run)
-    const unknown = !running && run.state !== 'complete' && (unresolved > 0 || run.state === 'unknown' || run.usage.pending_requests.length > 0)
+    const appearanceUnknown = run.plan?.failed_units?.some(unit => unit.unit_key.startsWith('@appearance:') && unit.recovery?.model_call === 'unknown')
+    const unknown = !running && run.state !== 'complete' && (unresolved > 0 || appearanceUnknown || run.state === 'unknown' || run.usage.pending_requests.length > 0)
     // Business fingerprints prove adoption, even though saving profiles and
     // bindings changes the pre-adoption signature. Never turn this cache hit
     // into a fresh full-scope generation or bypass a live/unknown owner.
@@ -220,10 +241,14 @@ export function canvasPreparationRuns(scope: Scope) {
       ? `已完成的参考对应旧版镜头，其中 ${missingShotIds.length} 个镜头已不在当前范围。旧成果已保留，请核对分镜版本；未重新调用模型。`
       : '分镜或参考来源已变化，旧成果已保留，暂不能用于当前版本。请核对来源；未重新调用模型。'
     const same = prepared || sourceMatches && (!modelId || !run.model_id || modelId === run.model_id)
-    const common = unknown ? '上次请求结果尚未确认。请核对状态；确认放弃等待后可重新整理，原请求不会因此取消，可能重复产生用量。'
+    const canReplace = unknown && !live(run) && !external(run) && !taskLimited
+    const common = unknown ? canReplace
+      ? '上次模型请求的结果未知。可以保留已验证进度，继续整理未完成项。'
+      : '上次模型请求的结果未知，且本任务累计用量已达上限。'
       : running ? '当前参考准备正在进行，可核对进度或停止本地处理；停止不代表上游已取消。'
         : taskLimited && !prepared ? '本次所选场次的参考准备累计预算已用尽；新运行不会重置该预算。' : ''
     const sourceUpdates = manifest.runs.filter(item => item.source_update_from_run_id).length
+    const restartRuns = manifest.runs.filter(item => !item.replaces_unknown_run_id && !item.source_update_from_run_id).length
     const canPrepareCurrent = !prepared && !sourceMatches && !common && !taskLimited
       && sourceUpdates < canvasPreparationLimits.max_source_updates
       && !manifest.runs.some(item => item.source_update_from_run_id && item.signature === scope.signature)
@@ -238,7 +263,7 @@ export function canvasPreparationRuns(scope: Scope) {
     const coverageBlocked = coverageFailures.length > 0 && coverageFailures.length === failures.length && !retryable.length
       && coverageFailures.every(unit => !['retry', 'continue'].includes(unit.recovery?.action || ''))
     const coverageReason = coverageBlocked ? [...new Set(coverageFailures.map(unit => unit.recovery?.reason || '本镜用途证据需人工核对，请查看该项详情；已完成档案保留。'))].join('；') : ''
-    const pendingKeys = [...new Set([...failures.filter(unit => unit.recovery?.action === 'continue').map(unit => unit.unit_key), ...(terminal ? failures.filter(unit => unit.stage === 'coverage').map(unit => unit.unit_key) : [])])]
+    const pendingKeys = failures.filter(unit => unit.recovery?.action === 'continue').map(unit => unit.unit_key)
     const resumable = interrupted(manifest, run)
     const task = run.execution?.task_id && one<{ progress: string; updated_at: string }>('SELECT progress,updated_at FROM model_request_tasks WHERE id=? AND project_id=?', run.execution.task_id, scope.projectId)
     const steps = task ? JSON.parse(task.progress || '[]') : []
@@ -248,9 +273,9 @@ export function canvasPreparationRuns(scope: Scope) {
       can_retry_failed: !reason && retryable.length > 0, retryable_unit_keys: retryable,
       retry_reason: reason || (retryable.length ? '仅为失败对象创建一次新尝试，已成功对象和技能选择复用。' : '本轮没有可直接重试的失败项；可查看详情或全部重新开始。'),
       can_continue: !reason && (resumable || prepared || pendingKeys.length > 0 || run.state === 'cancelled' || run.state === 'complete'), pending_unit_keys: pendingKeys,
-      continue_reason: reason || coverageReason || coverageFailures.find(unit => unit.recovery?.action === 'continue' && unit.unit_key === coverageUnitKey)?.recovery?.reason || (resumable || terminal ? '模型连接中断，已有结果已保留，可重试继续。' : pendingKeys.length || run.state === 'cancelled' ? '继续未完成对象并复用现有记录。' : run.state === 'complete' ? '现有结果已完整验证，可直接采用，不重新调用模型。' : '本运行没有可直接继续的对象；请查看原回答或明确全部重新开始视觉参考准备。'),
-      can_restart_all: !common && !taskLimited && manifest.runs.length < canvasPreparationLimits.max_runs,
-      restart_reason: common || (taskLimited ? '本次所选场次的参考准备累计预算已用尽；新运行不会重置该预算。' : manifest.runs.length >= canvasPreparationLimits.max_runs ? '全量重做版本已达上限；分镜已更新时可按当前范围单独整理，旧成果继续保留。'
+      continue_reason: reason || coverageReason || coverageFailures.find(unit => unit.recovery?.action === 'continue' && unit.unit_key === coverageUnitKey)?.recovery?.reason || (resumable ? '模型连接中断，已有结果已保留，可重试继续。' : pendingKeys.length || run.state === 'cancelled' ? '继续未完成对象并复用现有记录。' : run.state === 'complete' ? '现有结果已完整验证，可直接采用，不重新调用模型。' : '本运行没有可直接继续的对象；请查看原回答或明确全部重新开始视觉参考准备。'),
+      can_restart_all: !common && !taskLimited && restartRuns < canvasPreparationLimits.max_runs,
+      restart_reason: common || (taskLimited ? '本次所选场次的参考准备累计预算已用尽；新运行不会重置该预算。' : restartRuns >= canvasPreparationLimits.max_runs ? '全量重做版本已达上限；分镜已更新时可按当前范围单独整理，旧成果继续保留。'
         : '仅重新整理本次所选场次的人物、场景与道具参考。会产生新的模型用量，旧成果保留，新结果需确认采用。'),
       requires_confirmation: run.full_scope && !prepared,
       adoption: { can_adopt: !prepared && run.full_scope && !run.discarded_at && sourceMatches && run.state === 'complete' && !!run.plan
@@ -263,7 +288,7 @@ export function canvasPreparationRuns(scope: Scope) {
       inspection: { executor: live(run) ? 'active' : external(run) ? 'external' : run.owner ? 'retired' : 'none', owner_request_id: run.owner,
         task_id: run.execution?.task_id, started_at: run.execution?.started_at, heartbeat_at: run.execution?.heartbeat_at,
         cancel_requested: !!run.execution?.cancel_requested, can_cancel: running && !run.execution?.cancel_requested,
-        can_abandon: unknown && !live(run) && !external(run) && !taskLimited && manifest.runs.length < canvasPreparationLimits.max_runs,
+        can_abandon: canReplace,
         unresolved_responses: unresolved, pending_requests: run.usage.pending_requests.length,
         ...(progress ? { progress: { label: progress.label, completed_units: progress.completed_units, total_units: progress.total_units }, steps } : {}),
         message: common || (!prepared && !sourceMatches ? sourceReason : '') || (run.state === 'complete' ? '已完成，可复用现有结果加入画布。' : run.state === 'partial' ? '本轮已结束，保留了完成部分，可继续未完成项。' : '没有活跃执行者，可继续未完成项。') },
@@ -313,7 +338,7 @@ export function canvasPreparationRuns(scope: Scope) {
       }
       return run.full_scope
     },
-    async execute(input: CanvasPreparationAction, signal: AbortSignal, work: (run: { id: string; full_scope: boolean; signal: AbortSignal; terminal_transport?: boolean; text_generation_options?: TextGenerationOptions }) => Promise<ScriptCanvasPlan>): Promise<ScriptCanvasPlan> {
+    async execute(input: CanvasPreparationAction, signal: AbortSignal, work: (run: { id: string; full_scope: boolean; signal: AbortSignal; reuse_validated_profiles: boolean; checkpoint_run_id?: string; confirmed_coverage_corrections?: readonly string[]; text_generation_options?: TextGenerationOptions }) => Promise<ScriptCanvasPlan>): Promise<ScriptCanvasPlan> {
       const fingerprint = creativeInputHash(input), id = input.request_id || 'legacy-' + fingerprint
       const existing = active.get(key)
       if (existing) {
@@ -330,7 +355,6 @@ export function canvasPreparationRuns(scope: Scope) {
       }
       let run = manifest.runs.find(run => run.id === manifest.active)!
       const caps = recovery(manifest, input.model_id)
-      const terminal = terminalTransport(run)
       const abandon = input.abandon_unknown === true && input.restart_from_run_id === run.id && caps.inspection?.can_abandon === true
       if (caps.state === 'running' || caps.state === 'unknown' && !abandon) throw failure('canvas_preparation_unknown', caps.restart_reason)
       if (input.abandon_unknown && !abandon) throw failure('canvas_preparation_abandon_blocked', '必须先核对当前未知运行且确认没有活跃执行者；未开始新请求。')
@@ -352,8 +376,13 @@ export function canvasPreparationRuns(scope: Scope) {
         if (!input.request_id || input.restart_from_run_id !== run.id || !caps.can_restart_all && !abandon || input.unit_keys || input.retry_unit || input.retry_units || input.skip_unit_keys) {
           throw failure('canvas_preparation_restart_blocked', caps.restart_reason || '请核对当前运行后重新开始。')
         }
-        if (abandon) run.abandoned_at = new Date().toISOString()
-        run = { id: input.request_id, signature: scope.signature, model_id: input.model_id, full_scope: true, state: 'idle', usage: createScriptRequestUsage() }
+        const previous = run
+        if (abandon) previous.abandoned_at = new Date().toISOString()
+        const canResumeScope = abandon && previous.signature === scope.signature && previous.model_id === input.model_id
+          && checkpoints(previous.id).some(checkpoint => checkpoint.steps['object-catalog'])
+        run = { id: input.request_id, signature: scope.signature, model_id: input.model_id, full_scope: canResumeScope ? previous.full_scope : true,
+          state: 'idle', usage: createScriptRequestUsage(), reuse_profiles_from_run_id: previous.id,
+          ...(abandon ? { replaces_unknown_run_id: previous.id } : {}) }
         manifest.runs.push(run); manifest.active = run.id
       } else {
         if (input.run_id && input.run_id !== run.id) throw failure('canvas_preparation_run_changed', '当前运行已经变化，请刷新参考准备状态。')
@@ -371,6 +400,8 @@ export function canvasPreparationRuns(scope: Scope) {
         const unit = run.plan.failed_units?.find(unit => unit.unit_key === retry.unit_key)
         if (!unit || unit.recovery?.action !== 'retry' || unit.recovery.token !== retry.token) throw failure('canvas_preparation_retry_unavailable', '指定对象当前不可重试，请刷新状态或全部重新开始。')
       }
+      const localOnly = !retries.length && !!input.unit_keys?.length && input.unit_keys.every(key =>
+        run.plan?.failed_units?.some(unit => unit.unit_key === key && unit.recovery?.action === 'continue' && unit.recovery.model_call === 'none'))
       run.model_id = input.model_id || run.model_id
       if (run.model_id) {
         const modelSignature = creativeModelIdentity(run.model_id)
@@ -387,7 +418,7 @@ export function canvasPreparationRuns(scope: Scope) {
         if ((latest && creativeInputHash(latest)) !== expected) throw failure('canvas_preparation_owner_changed', '参考准备状态已变化，请刷新恢复状态；未启动新请求。')
         // Compare the single family registry, not obsolete source snapshots.
         if (latest?.runs.some(item => item.state === 'running' && (live(item) || external(item))) || !abandon && pending(run.id, run) && run.state !== 'complete') throw failure('canvas_preparation_unknown', '已有参考准备请求尚未确认，不能启动另一个运行；请先核对原请求。')
-        run.state = 'running'; run.owner = id; run.execution = canvasExecution(); run.terminal_transport = terminal && !!input.unit_keys?.some(key => key.startsWith('@appearance:')); save(manifest)
+        run.state = 'running'; run.owner = id; run.execution = canvasExecution(); save(manifest)
       })()
       const controller = new AbortController(), abort = () => controller.abort(signal.reason)
       signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort()
@@ -409,7 +440,12 @@ export function canvasPreparationRuns(scope: Scope) {
           const value = await withTextRequestUsage({ usage: manifest.usage, limits: { max_requests: canvasPreparationLimits.task_requests, max_total_requests: canvasPreparationLimits.task_requests * 4, max_tokens: canvasPreparationLimits.task_tokens },
             budgetLabel: '本次所选场次参考准备累计任务', signal: workSignal, onUpdate: persistUsage }, () =>
             withTextRequestUsage({ usage: run.usage, limits: { max_requests: canvasPreparationLimits.run_requests, max_total_requests: canvasPreparationLimits.run_requests * 4, max_tokens: canvasPreparationLimits.run_tokens },
-              budgetLabel: '本运行参考准备', signal: workSignal, onUpdate: persistUsage }, () => withReasoning(() => work({ id: run.id, full_scope: run.full_scope, signal: workSignal, terminal_transport: run.terminal_transport, text_generation_options: run.text_generation_options }))))
+              budgetLabel: '本运行参考准备', signal: workSignal, onUpdate: persistUsage,
+              ...(localOnly ? { beforeAdmission: () => { throw failure('canvas_preparation_local_replay_only', '本次只校验已保存的回答。请刷新状态核对剩余项。') } } : {}),
+            }, () => withReasoning(() => work({ id: run.id, full_scope: run.full_scope, signal: workSignal,
+                reuse_validated_profiles: Boolean(run.source_update_from_run_id || run.reuse_profiles_from_run_id),
+                checkpoint_run_id: run.replaces_unknown_run_id,
+                confirmed_coverage_corrections: run.confirmed_coverage_corrections, text_generation_options: run.text_generation_options }))))
           workSignal.throwIfAborted()
           run.plan = strip(value); run.state = value.status === 'partial' || value.failed_units?.length ? 'partial' : 'complete'
           manifest.receipts[id] = { fingerprint, run_id: run.id, plan: strip(value) }; save(manifest)

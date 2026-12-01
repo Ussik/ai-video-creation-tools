@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 import type { ScriptSourceAnalysis, ScriptSourceStory } from '@video-studio/shared/script/script-source-document'
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
+import { sourceEventProgress, sourceEventTimeline } from './script-source-facts.js'
 import { sourceStorySchema, synthesizeSourceStoryParts } from './script-source-story-parts.js'
 import { missingSourceStoryNames, repairSourceStoryCharacters } from './script-source-story-character-repair.js'
 import { shouldPartitionSourceStory } from './script-source-story-plan.js'
@@ -17,13 +18,22 @@ const ids = z.array(z.number().int().min(0)).min(1).max(1000)
 const envelope = z.object({ covered_section_ids: ids, story: sourceStorySchema }).strict()
 
 function validateSourceStoryCandidate(state: ScriptSourceAnalysis, input: unknown): ScriptSourceStory {
-  const story = sourceStorySchema.parse(input), expected = new Set(state.sections.map((_, id) => id))
+  const evidenceFirst = state.story_fact_policy === 'evidence-first'
+  const story = (evidenceFirst ? sourceStorySchema.extend({ timeline: z.array(sourceStorySchema.shape.timeline.element) }) : sourceStorySchema).parse(input), expected = new Set(state.sections.map((_, id) => id))
   for (const item of [...story.characters, ...story.timeline, ...story.threads, story.ending, ...story.uncertainties, ...(story.settings || [])]) {
     if (item.section_ids.some(id => !expected.has(id))) throw new Error('全剧信息引用了不存在的章节')
   }
+  for (const character of story.characters) for (const role of character.roles || []) {
+    if (role.section_ids.some(id => !expected.has(id))) throw new Error('人物身份引用了不存在的章节')
+  }
   const eventSections = new Set(story.timeline.flatMap(event => event.section_ids))
   const missingEvents = state.sections.flatMap((section, id) => section.events.length && !eventSections.has(id) ? [id] : [])
-  if (missingEvents.length) throw new Error(`全剧时间线遗漏了目录已有关键事件的章节：${missingEvents.join('、')}`)
+  if (!evidenceFirst && missingEvents.length) throw new Error(`全剧时间线遗漏了目录已有关键事件的章节：${missingEvents.join('、')}`)
+  if (evidenceFirst) {
+    if (sourceEventProgress(state)?.pending) throw new Error('仍有事件未完成原文核对')
+    const projection = sourceEventTimeline(state, [...expected])
+    if (JSON.stringify(story.timeline) !== JSON.stringify(projection)) throw new Error('全剧时间线与原文核对结论不一致')
+  }
   return story
 }
 
@@ -81,7 +91,7 @@ export async function synthesizeSourceStory(state: ScriptSourceAnalysis, generat
   ])).digest('hex')
   const retainedWholeReply = candidateHash && state.story_candidate?.input_hash === candidateHash &&
     (state.story_candidate.result !== undefined || state.story_candidate.output_checkpoint?.raw !== undefined)
-  if (!retainedWholeReply && (shouldPartitionSourceStory(state, source?.content.length) || state.story_work)) {
+  if (!retainedWholeReply && (state.story_fact_policy === 'evidence-first' || shouldPartitionSourceStory(state, source?.content.length) || state.story_work)) {
     if (!source) throw new Error('长稿全剧整合需要完整原文，不能仅凭目录摘要发布结果')
     delete state.story_candidate
     return synthesizeSourceStoryParts(state, generate, persist, signal, source, input,
@@ -116,6 +126,7 @@ export async function synthesizeSourceStory(state: ScriptSourceAnalysis, generat
     '目录已有证据的人名必须出现在characters的name或有证据的aliases中；已有关键事件的章节必须在timeline中有对应条目，不用covered_section_ids代替事实梳理。\n' +
     '按全文实际复杂度完整保留关键人物、事件、线索及来源，不为追求短摘要遗漏后半部或压缩成少量泛化事件。去重整理，不复制引文整段堆积。\n' +
     '保留原文约束的完整语义：数量总额、分配及已满或用尽状态必须一起保留；人物“不相信”与“承认真实但不服从”等动机不可混同；先后动作与各自发生时点不可合并。规则前提、例外和结局已发生的事实不得降格成可能发生；没有依据的细节不推断补齐。\n' +
+    (state.checkpoint_retry?.target === 'whole-story' ? `当前整合第 ${state.checkpoint_retry.round} 轮重试。上次校验问题：${JSON.stringify(state.checkpoint_retry.message)}。错误记录仅用于定位。\n` : '') +
     `【全剧整合资料】\n${JSON.stringify({ final: true, source, knowledge: knowledgeContext(state.sections, source ? scriptSourcePassages(source.content).flatMap(p => p.units) : []), materials: input })}`,
     { signal, budgetMs, checkpoint: checkpoint?.output_checkpoint, persistCheckpoint: checkpoint ? persist : undefined,
       ...sourceStructuredPolicy(!!state.map_input_policy), guardInitialDispatch: true,

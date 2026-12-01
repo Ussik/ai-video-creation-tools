@@ -27,6 +27,12 @@ app.post('/api/projects/:id/read',async()=>{
  return {id:context.taskId}
 })
 let runningId='', started!:()=>void
+app.post('/api/projects/:id/script/canvas/prepare', async () => {
+ const context = currentModelRequestContext()!
+ context.onDispatch?.({ request_id: 'first-reference-attempt' })
+ context.onMetrics?.({ request_id: 'first-reference-attempt', http_status: 200, delivery: 'completed' })
+ return { status: 'partial', failed_units: [{ unit_key: 'shot-2' }] }
+})
 const dispatched=new Promise<void>(resolve=>{started=resolve})
 app.post('/api/projects/:id/slow',async()=>{
  const context=currentModelRequestContext()!; runningId=context.taskId!
@@ -41,6 +47,7 @@ test('request hooks keep one scope across handler and persist unknown usage, exc
  const rows=(await app.inject('/api/projects/p/model-requests')).json()
  const row=rows.find((item:{id:string})=>item.id===response.json().id)
  assert.equal(row.state,'succeeded'); assert.equal(row.usage.requests,1); assert.equal(row.usage.input_tokens,40)
+ assert.equal(row.route,'/api/projects/:id/read'); assert.equal(row.operation_stage,null)
  assert.equal(row.usage.uncertain_requests,1); assert.equal(row.usage.estimated_output_tokens,1000)
  assert.deepEqual(row.progress, [{ phase_id: 'shots', label: '逐场分镜', completed_units: 2, total_units: 5 }, { phase_id: 'review', label: '审读分页', completed_units: 3, total_units: null }])
  assert.equal(row.attempts.length,1); assert.ok(!JSON.stringify(row).includes('secret'))
@@ -56,6 +63,64 @@ test('stopping a request reaches its backend signal and does not report provider
  assert.equal(activeModelRequestUsesModel('aux-model'),false)
  const rows=(await app.inject('/api/projects/p/model-requests')).json()
  assert.equal(rows.find((row:{id:string})=>row.id===runningId).state,'cancelled')
+})
+test('task selection is project scoped and settlement retains dispatch metadata', async () => {
+ const taskId = 'job:scoped-detail'
+ await observeModelTask({ taskId, projectId: 'p', owner: 'job', label: 'test', operationStage: 'visual_organization' }, async () => {
+  const context = currentModelRequestContext()!
+  context.onDispatch?.({ request_id: 'first-shot', scene_id: 'scene-1', shot_id: 'shot-1' })
+  context.onMetrics?.({ request_id: 'first-shot', http_status: 200, delivery: 'completed' })
+ })
+ const query = new URLSearchParams({ task_id: taskId })
+ const rows = (await app.inject(`/api/projects/p/model-requests?${query}`)).json()
+ assert.deepEqual(rows.map((row: { id: string }) => row.id), [taskId])
+ const metrics = rows[0].attempts[0].metrics
+ assert.equal(metrics.operation_stage, 'visual_organization')
+ assert.equal(metrics.scene_id, 'scene-1')
+ assert.equal(metrics.shot_id, 'shot-1')
+ assert.equal(metrics.delivery, 'completed')
+ assert.deepEqual((await app.inject(`/api/model-requests?${query}`)).json(), [])
+})
+test('local request contents are redacted, scoped to their task and omitted from telemetry', async () => {
+ const telemetry: unknown[] = []
+ const observation = createModelRequestObservation({ taskId: 'job:local-content', projectId: 'p', owner: 'job', label: 'media' }, {
+  observation: () => ({ dispatch: value => telemetry.push(value), metrics: value => telemetry.push(value), finish() {} }),
+ })
+ await observation.run(async () => {
+  const response = await observeProviderFetch('https://offline.invalid/create', {
+   method: 'POST', headers: { Authorization: 'Bearer fixture-key-private' },
+   body: JSON.stringify({ prompt: 'visible request text', custom: 'fixture-key-private', api_key: 'other-secret',
+    image_url: 'https://offline.invalid/private?token=signed-secret', inlineData: { data: 'encoded-image' } }),
+  }, 'media_create', async () => Response.json({
+   content: 'visible response text', reasoning_content: 'hidden reasoning',
+   calls: [{ arguments: JSON.stringify({ label: 'visible tool argument', api_key: 'nested-secret', encrypted_content: 'encrypted-thought' }) }],
+   data: [{ b64_json: 'short-base64', data: 'short-media-data' }],
+  }))
+  await response.json()
+ })
+ observation.finish('succeeded')
+ const list = (await app.inject('/api/projects/p/model-requests?task_id=job%3Alocal-content')).json()
+ const attempt = list[0].attempts[0].id
+ const suffix = '/model-requests/job%3Alocal-content/attempts/' + attempt + '/content'
+ const result = await app.inject('/api/projects/p' + suffix)
+ assert.equal(result.headers['cache-control'], 'no-store')
+ assert.deepEqual(result.json().parts.map((part: { part: string }) => part.part), ['request', 'response'])
+ assert.match(result.body, /visible request text/)
+ assert.match(result.body, /visible response text/)
+ assert.match(result.body, /visible tool argument/)
+ for (const secret of ['fixture-key-private', 'other-secret', 'signed-secret', 'encoded-image', 'hidden reasoning', 'nested-secret', 'encrypted-thought', 'short-base64', 'short-media-data']) assert.ok(!result.body.includes(secret))
+ assert.deepEqual((await app.inject('/api' + suffix)).json(), { parts: [] })
+ assert.ok(!JSON.stringify(telemetry).includes('visible request text'))
+ assert.ok(!JSON.stringify(telemetry).includes('visible response text'))
+ assert.ok(!JSON.stringify(list).includes('visible request text'))
+})
+test('partial canvas preparation keeps successful provider delivery but marks the task incomplete', async () => {
+ const response = await app.inject({ method: 'POST', url: '/api/projects/p/script/canvas/prepare', payload: {} })
+ assert.equal(response.statusCode, 200)
+ const id = response.headers['x-model-task-id']
+ const rows = (await app.inject('/api/projects/p/model-requests?task_id=' + id)).json()
+ assert.equal(rows[0].state, 'failed')
+ assert.equal(rows[0].attempts[0].metrics.delivery, 'completed')
 })
 test('background retries retain cumulative usage; independent tasks do not mix ledgers',async()=>{
  for(let index=0;index<2;index++) await observeModelTask({taskId:'job:test',projectId:'p',owner:'job',label:'text'},async()=>{

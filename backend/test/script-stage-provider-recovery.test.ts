@@ -98,7 +98,7 @@ test('an initial Responses failure retains closed documents but cannot approve a
   assert.equal(draft.artifacts[1]!.content, first.content + '\n\n' + second.content)
 })
 
-test('a successful Responses body with malformed block metadata repairs through the real provider without resending the source', async t => {
+test('a successful Responses body with malformed block metadata is normalized locally across the provider response', async t => {
   const store = workspace(), contracts: Array<string | undefined> = []
   const req = workflowRequest.parse({ stage: 'locations', artifact_types: ['location_layouts'] })
   const prefix = { id: 'layout:south', title: '空间与动线', content: '南门经天井通向正房，西厢可绕至后院。', scenes: [] }
@@ -111,20 +111,15 @@ test('a successful Responses body with malformed block metadata repairs through 
       status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } })
     if (calls === 2) return eventResponse(JSON.stringify({ blocks: [prefix, malformed], complete: true }),
       { type: 'response.completed', response: { status: 'completed', usage: { output_tokens: 1082 } } })
-    assert.equal(calls, 3)
-    assert.equal(contracts.at(-1), 'script_stage_block_repair')
-    assert.ok(!body.input.includes(prompt)); assert.ok(body.input.includes(malformed.content))
-    assert.deepEqual((store.snapshot().steps['draft:stream:state']!.value as { blocks: unknown[] }).blocks, [prefix])
-    return eventResponse(JSON.stringify({ repairs: [{ candidate_id: 'block:1', id: malformed.id, title: malformed.title,
-      add_empty_scenes: true, removed_fields: [] }] }), { type: 'response.completed', response: { status: 'completed' } })
+    assert.fail('field normalization must not call the provider')
   })
   const draft = await generateStageDraftWithContinuation(req, prompt, transport(contracts), { steps: store.runner() })
-  assert.deepEqual(contracts, ['workflow_draft', 'script_stage_blocks', 'script_stage_block_repair'])
+  assert.deepEqual(contracts, ['workflow_draft', 'script_stage_blocks'])
   assert.equal(draft.artifacts[0]!.content, prefix.content + '\n\n' + malformed.content)
-  assert.equal(calls, 3); assert.deepEqual(store.snapshot().steps, {})
+  assert.equal(calls, 2); assert.deepEqual(store.snapshot().steps, {})
 })
 
-test('the Responses provider repairs a mixed props page but needs a separate valid completion after empty-structure confirmation', async t => {
+test('a mixed props response needs a separate valid completion after empty-structure confirmation', async t => {
   const store = workspace(), contracts: Array<string | undefined> = []
   const req = workflowRequest.parse({ stage: 'props', artifact_types: ['prop_functions'] })
   const retained = Array.from({ length: 12 }, (_, index) => ({ id: `prop:${index}`, title: '剧情功能与使用规则', content: `道具${index}的既定使用限制与剧情功能。`, scenes: [] }))
@@ -137,20 +132,14 @@ test('the Responses provider repairs a mixed props page but needs a separate val
     const body = JSON.parse(String(init?.body)); calls++
     if (calls === 1) return eventResponse(JSON.stringify({ blocks: [pending, { scenes: [] }], complete: true }),
       { type: 'response.completed', response: { status: 'completed' } })
-    if (calls === 2) {
-      assert.equal(contracts.at(-1), 'script_stage_block_repair'); assert.ok(!body.input.includes(prompt))
-      return eventResponse(JSON.stringify({ repairs: [{ candidate_id: 'block:0', id: pending.id, title: pending.title,
-        add_empty_scenes: true, removed_fields: [] }], empty_units: [{ candidate_id: 'block:1', disposition: 'discard_empty_structure' }] }),
-      { type: 'response.completed', response: { status: 'completed' } })
-    }
-    assert.equal(calls, 3); assert.equal(contracts.at(-1), 'script_stage_blocks')
+    assert.equal(calls, 2); assert.equal(contracts.at(-1), 'script_stage_blocks')
     assert.ok(body.input.includes(prompt)); assert.ok(body.input.includes(pending.content)); assert.match(body.input, /空结构纠正/)
     const state = store.snapshot().steps['draft:stream:state']!.value as { blocks: unknown[]; blockStructureCorrections: unknown[] }
     assert.equal(state.blocks.length, 13); assert.equal(state.blockStructureCorrections.length, 1)
     return eventResponse(JSON.stringify({ blocks: [], complete: true }), { type: 'response.completed', response: { status: 'completed' } })
   })
   const draft = await generateStageDraftWithContinuation(req, prompt, transport(contracts), { steps: store.runner() })
-  assert.deepEqual(contracts, ['script_stage_blocks', 'script_stage_block_repair', 'script_stage_blocks'])
+  assert.deepEqual(contracts, ['script_stage_blocks', 'script_stage_blocks'])
   assert.equal(draft.artifacts[0]!.content, [...retained, pending].map(item => item.content).join('\n\n'))
-  assert.equal(calls, 3); assert.deepEqual(store.snapshot().steps, {})
+  assert.equal(calls, 2); assert.deepEqual(store.snapshot().steps, {})
 })

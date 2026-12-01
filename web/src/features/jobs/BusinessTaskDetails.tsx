@@ -22,6 +22,9 @@ export default function BusinessTaskDetails({ task, embedded = false, loadDetail
     <Text size="sm" c="dimmed">{task.summary}</Text>
     {error && <Alert color="red">{error}</Alert>}
     {active && !record && !error && <Loader size="xs" aria-label="正在读取任务详情" />}
+    {record?.details?.reference_save && <Text size="sm">
+      {record.details.reference_save.state === 'saved' ? '参考设定已保存' : '参考设定保存失败'}
+    </Text>}
     {record?.details?.models.map(model => <Text key={model.id} size="sm">{model.label}：{model.requests} 次请求{model.uncertain_requests ? `，${model.uncertain_requests} 次待核对` : ''}</Text>)}
     {record && <><AiOperationRecords projectId={task.project_id} operationIds={record.operation_ids} />
       <ModelTaskProgress projectId={task.project_id} taskIds={record.model_task_ids} /></>}

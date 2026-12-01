@@ -25,6 +25,33 @@ function at(value: unknown, path: Path): unknown {
   }
   return value
 }
+
+// An unexpected business identifier or result arm may contradict the task.
+// The owning task must interpret it before projecting to the output schema.
+const scopeField = /^(?:(?:.*_)?(?:id|ids|index|indices|number|version|hash|type|status)|stage|scope|action|operation|complete|completed|authorized|approved|result|errors?|refusal)$/i
+
+export function isModelAnnotation(key: string): boolean {
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_')
+  return !unsafeKeys.has(key) && !scopeField.test(normalized)
+}
+
+export function projectModelAnnotations<T>(candidate: unknown, schema: z.ZodType<T>, issues: readonly z.ZodIssue[]) {
+  if (!issues.length || issues.length > 128 || !safeJson(candidate)) return
+  const changes: Path[] = []
+  for (const issue of issues) {
+    if (issue.code !== 'unrecognized_keys' || !safePath(issue.path) ||
+        issue.keys.some(key => !isModelAnnotation(key))) return
+    changes.push(...issue.keys.map(key => [...issue.path as Path, key]))
+  }
+  const value = structuredClone(candidate)
+  for (const path of changes) {
+    const parent = at(value, path.slice(0, -1))
+    if (!object(parent) || !Object.hasOwn(parent, path.at(-1)!)) return
+    delete parent[path.at(-1)!]
+  }
+  const parsed = schema.safeParse(value)
+  return parsed.success ? { data: parsed.data, value, removed: changes.length } : undefined
+}
 function resolve(schema: JsonSchema, root: JsonSchema): JsonSchema | undefined {
   const seen = new Set<unknown>()
   while (typeof schema.$ref === 'string') {

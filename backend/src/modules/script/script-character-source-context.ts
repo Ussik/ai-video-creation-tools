@@ -84,10 +84,12 @@ export function buildScriptCharacterSourceContext(state: Pick<ScriptSourceAnalys
   const sourceVersion = scriptSourceVersion(source)
   const contextHash = hash(['script-character-context-v4', sourceVersion, state.source_version, state.sections, options])
   const base = { source_version: sourceVersion, analysis_source_version: state.source_version, context_hash: contextHash }
-  const full = (reason: string): ScriptCharacterSourceContext => ({ ...base, mode: 'full', reason,
+  const full = (reason: string): ScriptCharacterSourceContext => {
+    return { ...base, mode: 'full', reason,
     known_names: [...options.targetNames], selected_section_ids: state.sections.map((_, id) => id), source_ranges: [], literal_matches: [],
-    coverage: { complete_source: true, total_length: source.content.length, selected_length: source.content.length,
-      total_sections: state.sections.length, selected_sections: state.sections.length } })
+      coverage: { complete_source: true, total_length: source.content.length, selected_length: source.content.length,
+      total_sections: state.sections.length, selected_sections: state.sections.length } }
+  }
   if (options.enabled === false) return full('disabled')
   if (options.includeAdditionalCharacters) return full('full_discovery_required')
   if (state.source_version !== sourceVersion) return full('analysis_version_mismatch')

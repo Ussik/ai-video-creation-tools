@@ -89,8 +89,8 @@
   border-radius: 10px;
   background: var(--fc-surface);
 }
-.sd-analysis-runtime .workspace-disclosure-control { padding-inline: 12px; }
-.sd-analysis-runtime .mantine-Accordion-content { padding: 2px 8px 8px; }
+.sd-analysis-runtime .workspace-disclosure-control { padding-inline: 20px; }
+.sd-analysis-runtime .mantine-Accordion-content { padding: 2px 16px 12px; }
 .source-workspace-analysis .sd-analysis-runtime {
   margin-top: 0;
   border-inline: 0;

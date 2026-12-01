@@ -79,6 +79,38 @@ test('read-only preparation then atomic drafts, required bindings and shot promp
   assert.equal(all('SELECT * FROM asset_tasks WHERE project_id=?', f.project.id).length, 0)
 })
 
+test('canvas preparation reads the linked effective manuscript range and scoped location details', async t => {
+  let captured = ''
+  const f = await setup(t, async prompt => { captured = prompt; return JSON.stringify({ profiles: [] }) })
+  const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+  const timestamp = now()
+  const content = '统一稿开端\n车站场次\n统一稿结局'
+  const manuscript = { content, blocks: [{ first_unit: 0, last_unit: 2, kind: 'outline' as const, speaker: null,
+    scene_start: false, episode_number: null, offset: 0, length: content.length, text: content }] }
+  run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, 'story.txt', content, timestamp)
+  saveEffectiveManuscript({ project_id: f.project.id, filename: 'story.txt', content, updated_at: timestamp }, manuscript)
+  const { effectiveManuscriptContext } = await import('../src/modules/script/script-source-versions.js')
+  const selected = '车站场次'
+  run('INSERT INTO script_source_scene_origins (scene_id,source_version,source_offset,source_length,source_text,scene_hash) VALUES (?,?,?,?,?,?)',
+    f.scene.id, effectiveManuscriptContext(f.project.id)!.version, content.indexOf(selected), selected.length, selected, 'test')
+  run(`INSERT INTO script_artifacts (id,project_id,artifact_type,episode_number,title,content,status,position,created_at,updated_at)
+    VALUES (?,?,'locations',0,'场景设定',?,'ready',0,?,?)`, `locations-${f.project.id}`, f.project.id,
+    '# 车站\n检票口布置在东侧。\n# 太空舱\n反应堆外壳覆有镀铬护板。', now(), now())
+  const draft = await plan(f)
+  assert.match(captured, /"content":"车站场次"/)
+  assert.doesNotMatch(captured, /统一稿开端|统一稿结局/)
+  assert.match(captured, /检票口布置在东侧/)
+  assert.doesNotMatch(captured, /反应堆外壳覆有镀铬护板/)
+  assert.match(captured, /拿起钥匙/)
+
+  const nextTimestamp = '2099-01-01T00:00:00.000Z'
+  run('UPDATE script_source_documents SET updated_at=? WHERE project_id=?', nextTimestamp, f.project.id)
+  saveEffectiveManuscript({ project_id: f.project.id, filename: 'story.txt', content, updated_at: nextTimestamp }, manuscript)
+  await f.invoke('commit', { ...draft, reference_usage_version: 1 }, 409)
+  assert.equal(f.calls(), 1)
+  assert.equal(all('SELECT * FROM shots WHERE project_id=?', f.project.id).length, 0)
+})
+
 test('long scenes require planned shots before canvas preparation and cannot create oversized templates', async t => {
   const f = await setup(t)
   await call('PATCH', `/api/script-scenes/${f.scene.id}`, { duration: 120 })
@@ -615,7 +647,9 @@ test('deleting every current shot keeps the scene design and template preparatio
   const designId = independentDesign(f.project.id, [sceneId], '保持的新方案')
   run('UPDATE shots SET superseded_by=? WHERE id=?', designId, oldShot.id)
   const removedId = independentShot(f.project.id, sceneId, designId)
-  await call('DELETE', `/api/shots/${removedId}`)
+  const management = `/api/projects/${f.project.id}/shot-management`
+  const { revision } = await call('GET', management)
+  await call('POST', management + '/actions', { action: 'trash', shot_id: removedId, revision })
   const { sceneVisualDesignIds } = await import('../src/modules/visuals/visual-profiles.js')
   assert.equal(sceneVisualDesignIds(f.project.id, [sceneId]).get(sceneId), designId)
   const saved = await f.invoke('commit', await plan(f))
@@ -696,11 +730,10 @@ test('catalog preparation and saved partial recovery use the same canonical cove
       if (evidence) {
         const target = JSON.parse(evidence[1]!)
         arbitrationShots.push(target.shot_id)
-        const ref = (field: string) => ({ ref_id: target.candidates.find((candidate: { field: string }) => candidate.field === field).ref_id })
+        const ref = (field: string) => target.candidates.find((candidate: string[]) => candidate[1] === field)[0]
         assert.deepEqual(Object.keys((contract.schema as any).properties.decisions.properties), ['loc_station'])
-        return JSON.stringify({ decisions: { loc_station: { relation_to_base: 'independent',
-          image: { visible: true, evidence: ref('image_prompt') }, video: { visible: true, phase: 'throughout', evidence: ref('video_prompt') },
-          reason: '围栏在开镜和视频中持续出现。' } } })
+        return JSON.stringify({ decisions: { loc_station: { image_visible: true, image_evidence_ref: ref('image_prompt'),
+          video_phase: 'throughout', video_evidence_ref: ref('video_prompt') } } })
       }
       return JSON.stringify({ visual_coverage: coverage })
     }, true, true)

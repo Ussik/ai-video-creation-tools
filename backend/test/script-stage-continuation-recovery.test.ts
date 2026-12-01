@@ -6,7 +6,7 @@ import { createGenerationSteps, type GenerationCheckpoint } from '../src/modules
 import { generateStageDraftWithContinuation, stageContinuationStateSchema } from '../src/modules/script/script-stage-continuation.js'
 import { workflowRequest } from '../src/modules/script/script-workflow.js'
 
-const request = workflowRequest.parse({ stage: 'outline' })
+const request = workflowRequest.parse({ stage: 'outline', artifact_types: [...scriptStageArtifacts.outline] })
 const prompt = '完整原稿：主角开场拿到铜钥匙，最后归还。作者要求完整整理全部事件，不虚构集数。'
 const artifact = (artifact_type: string) => ({ artifact_type, title: artifact_type, content: artifact_type + '完整内容。' })
 const originals = scriptStageArtifacts.outline.slice(0, -1).map(artifact)

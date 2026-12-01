@@ -13,7 +13,7 @@ import type { Shot } from '../src/infrastructure/database/db.js'
 const testData = await mkdtemp(join(tmpdir(), 'video-audio-plan-'))
 process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { all, db, initDb, now, run } = await import('../src/infrastructure/database/db.js')
-const { registerVideoAudioPlanRoutes } = await import('../src/modules/canvas/video-audio-plan.js')
+const { registerVideoAudioPlanRoutes, videoAudioPlanSchema, videoSpeechReferences } = await import('../src/modules/canvas/video-audio-plan.js')
 initDb()
 after(async () => { db.close(); await rm(testData, { recursive: true, force: true }) })
 const exactLine = '刘叔，这两天自来水管没洗吧？煮出来的汤底，隐隐带着股烂鱼死水腥泥味。'
@@ -409,4 +409,14 @@ test('concurrent identical conflict clicks share the retained result without a d
   assert.equal(f.prompts.length, 1)
   assert.equal(results[0].handoff_conflict.candidate_version, results[1].handoff_conflict.candidate_version)
   assert.deepEqual(results.map(result => result.handoff_conflict.model_request_count), [1, 0])
+})
+
+test('speech references hydrate canonical text and reject a reference from another scope', () => {
+  const speech = videoSpeechReferences('shot-a', [source])
+  const other = videoSpeechReferences('shot-b', [source])
+  const wire = (speech_ref: string) => ({ ...audio(), speech: [{ speaker: '许知夜', mode: 'dialogue', delivery: '', speech_ref }] })
+  const result = videoAudioPlanSchema.parse(speech.normalize(wire(speech.entries[0]!.ref_id)))
+  assert.equal(result.speech[0]!.text, exactLine)
+  assert.equal(result.speech[0]!.source_text, exactLine)
+  assert.equal(videoAudioPlanSchema.safeParse(speech.normalize(wire(other.entries[0]!.ref_id))).success, false)
 })

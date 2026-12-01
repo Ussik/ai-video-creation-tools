@@ -17,6 +17,11 @@ export function initBusinessTasks() {
     scope_json TEXT NOT NULL,state TEXT NOT NULL,summary TEXT NOT NULL,entry TEXT NOT NULL,operation_ids TEXT NOT NULL DEFAULT '[]',
     model_task_ids TEXT NOT NULL DEFAULT '[]',job_ids TEXT NOT NULL DEFAULT '[]',domain_task_id TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_business_tasks_project ON business_tasks(project_id,created_at)`)
+  db.exec(`CREATE TABLE IF NOT EXISTS business_task_reference_saves (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id,run_id)
+  )`)
 }
 /** Inventory of explicit user actions, not a regex fallback for arbitrary AI routes. */
 export function businessAction(route: string, body: unknown): { kind: BusinessTaskKind; name: string; entry: BusinessTaskRecord['entry'] } | undefined {
@@ -56,6 +61,22 @@ const toRecord = (row: Stored): BusinessTaskRecord => ({ id: row.id, project_id:
   scope: parse(row.scope_json, { shot_ids: [], scene_ids: [], episode_numbers: [], label: '项目' }), status: row.state, summary: row.summary, entry: row.entry,
   operation_ids: parse(row.operation_ids, []), model_task_ids: parse(row.model_task_ids, []), job_ids: parse(row.job_ids, []),
   ...(row.domain_task_id ? { domain_task_id: row.domain_task_id } : {}), created_at: row.created_at, updated_at: row.updated_at })
+function includeChildModelTasks(projectId: string, tasks: BusinessTaskRecord[]): void {
+  if (!tasks.length || !has('model_request_task_links')) return
+  const children = new Map<string, string[]>()
+  for (const link of all<{ parent_id: string; child_id: string }>(`SELECT links.parent_id,links.child_id
+    FROM model_request_task_links links JOIN model_request_tasks child ON child.id=links.child_id
+    WHERE links.project_id=? AND child.project_id=links.project_id`, projectId)) {
+    const siblings = children.get(link.parent_id)
+    if (siblings) siblings.push(link.child_id)
+    else children.set(link.parent_id, [link.child_id])
+  }
+  for (const task of tasks) {
+    const ids = new Set(task.model_task_ids)
+    for (const id of ids) for (const child of children.get(id) || []) ids.add(child)
+    task.model_task_ids = [...ids]
+  }
+}
 function planningRecords(projectId: string): BusinessTaskRecord[] {
   return all<{ namespace: string; payload: string }>('SELECT namespace,payload FROM script_step_checkpoints WHERE project_id=? AND namespace LIKE ?', projectId, 'storyboard-planning-task:%')
     .flatMap(row => {
@@ -74,6 +95,7 @@ function planningRecords(projectId: string): BusinessTaskRecord[] {
 export function projectBusinessTasks(projectId: string) {
   required<Project>('projects', projectId)
   const tasks = [...all<Stored>('SELECT * FROM business_tasks WHERE project_id=? ORDER BY created_at DESC', projectId).map(toRecord), ...planningRecords(projectId)]
+  includeChildModelTasks(projectId, tasks)
   // Only exact operation IDs/model-task IDs/result job IDs may associate records.
   for (const task of tasks) if (task.status === 'running' && task.operation_ids.length) {
     const op = one<{ state: string; lease_until: number }>('SELECT state,lease_until FROM ai_operations WHERE id=? AND project_id=?', task.operation_ids[0]!, projectId)
@@ -87,14 +109,22 @@ export function projectBusinessTasks(projectId: string) {
 export function businessTaskDetails(projectId: string, id: string): BusinessTaskRecord | undefined {
   const task = projectBusinessTasks(projectId).tasks.find(task => task.id === id)
   if (!task) return
-  const operationSet = new Set(task.operation_ids)
+  const related = task.kind === 'reference' && task.domain_task_id
+    ? all<Stored>("SELECT * FROM business_tasks WHERE project_id=? AND kind='reference' AND domain_task_id=? ORDER BY created_at,id", projectId, task.domain_task_id).map(toRecord)
+    : []
+  includeChildModelTasks(projectId, related)
+  const operationIds = [...new Set([...task.operation_ids, ...related.flatMap(row => row.operation_ids)])]
+  const operationSet = new Set(operationIds)
   const operations = has('ai_operations') ? all<any>('SELECT id,route,state,result,model_task_id FROM ai_operations WHERE project_id=?', projectId).filter(row => operationSet.has(row.id)) : []
-  const modelIds = new Set([...task.model_task_ids, ...operations.map(row => row.model_task_id).filter(Boolean)])
+  const modelIds = new Set([...task.model_task_ids, ...related.flatMap(row => row.model_task_ids), ...operations.map(row => row.model_task_id).filter(Boolean)])
   const models = has('model_request_tasks') ? all<any>('SELECT id,state,label,usage,results FROM model_request_tasks WHERE project_id=?', projectId).filter(row => modelIds.has(row.id)).map(row => {
     const usage = parse<any>(row.usage, {}), results = parse<any[]>(row.results, [])
     return { id: row.id, state: row.state, label: row.label, requests: Number(usage.requests || 0), uncertain_requests: Number(usage.uncertain_requests || 0), phases: [...new Set(results.map(result => String(result.stage || '')).filter(Boolean))] }
   }) : []
-  return { ...task, details: { operations: operations.map(row => ({ id: row.id, state: row.state, route: row.route, message: object(parse(row.result, {})).detail })), models } }
+  const referenceSave = task.kind === 'reference' && task.domain_task_id
+    ? one<{ state: 'saved' | 'failed'; updated_at: string }>('SELECT state,updated_at FROM business_task_reference_saves WHERE project_id=? AND run_id=?', projectId, task.domain_task_id)
+    : undefined
+  return { ...task, operation_ids: operationIds, model_task_ids: models.map(model => model.id), details: { operations: operations.map(row => ({ id: row.id, state: row.state, route: row.route, message: object(parse(row.result, {})).detail })), models, ...(referenceSave ? { reference_save: referenceSave } : {}) } }
 }
 export function registerBusinessTaskHistory(app: FastifyInstance) {
   initBusinessTasks()
@@ -120,6 +150,20 @@ export function registerBusinessTaskHistory(app: FastifyInstance) {
       .run(reply.statusCode >= 400 ? 'failed' : ['partial','unknown','running','failed','cancelled'].includes(String(task.state)) || result.status === 'partial' ? 'interrupted' : 'succeeded', reply.statusCode >= 400 ? String(result.detail || result.message || '未完成，请回原功能查看') : task.state === 'unknown' ? '响应尚未确认，请核对原任务' : task.state === 'partial' || result.status === 'partial' ? '部分成果已保留，请回原功能继续未完成项' : '已完成，请回原功能查看结果',
         JSON.stringify(modelId ? [modelId] : []),JSON.stringify(jobIds),typeof task.run_id === 'string' ? task.run_id : null,now(),id)
     return payload
+  })
+  app.addHook('onResponse', async (request, reply) => {
+    if (request.method !== 'POST' || request.routeOptions.url !== '/api/projects/:id/script/canvas/commit') return
+    const projectId = (request.params as { id: string }).id
+    const runId = object(request.body).run_id
+    if (typeof runId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(runId)) return
+    const saved = reply.statusCode >= 200 && reply.statusCode < 300
+    try {
+      db.prepare(`INSERT INTO business_task_reference_saves(project_id,run_id,state,updated_at)
+        SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM business_tasks WHERE project_id=? AND kind='reference' AND domain_task_id=?)
+        ON CONFLICT(project_id,run_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at
+        WHERE business_task_reference_saves.state!='saved' OR excluded.state='saved'`)
+        .run(projectId, runId, saved ? 'saved' : 'failed', now(), projectId, runId)
+    } catch (error) { request.log.error({ err: error }, '参考设定保存记录写入失败') }
   })
   app.get('/api/projects/:id/task-history',async request => projectBusinessTasks((request.params as {id:string}).id))
   app.get('/api/projects/:id/task-history/:taskId',async (request,reply) => {

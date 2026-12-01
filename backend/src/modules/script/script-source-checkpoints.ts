@@ -110,7 +110,8 @@ export function sourceAnalysisRecoveryCheckpoints(state: ScriptSourceAnalysis): 
     } else checkpoint = sourceQualityReviewCheckpoint(state)
   } else {
     const pending = state.story_work?.tasks.filter(task => task.result === undefined) || []
-    const candidate = state.work?.[state.completed_chunks]?.output_checkpoint || state.story_candidate?.output_checkpoint
+    const normalization = state.normalized_source?.find(chunk => !chunk.spans)?.checkpoint
+    const candidate = normalization || state.work?.[state.completed_chunks]?.output_checkpoint || state.story_candidate?.output_checkpoint
     if (!candidate && pending.length) return pending.map(task => {
       const value = task.output_candidate?.checkpoint || task.output_checkpoint
       const checkpoint = sourceCheckpointLeaf(value && !('steps' in value) ? value : undefined)
@@ -136,6 +137,9 @@ export function sourceAnalysisResume(state: ScriptSourceAnalysis, blocked = fals
   }, 0)
   if (state.analysis_mode === 'extract') {
     if (state.status === 'ready') return { available: true, message: '原文索引和全剧资料已保存，可复用；无需质量审核通过。' }
+    if (state.source_map_pending_evidence?.length) return {
+      available: true, action: 'revalidate', message: `已保存原稿目录和全剧资料；有 ${state.source_map_pending_evidence.length} 条原文证据待核实，继续时只处理这些条目。`,
+    }
     if (blocked) return { available: false, blocked: true, action: 'reconcile_request', message: '上次分析请求结果尚未确认，已保留资料；先核对提供商记录与原请求，不能直接重发。' }
     if (state.story) return { available: true, action: 'revalidate', message: '全剧资料已保存，可在本地完成技术校验，不进入质量审核。' }
     const story = sourceStoryResume(state)
@@ -212,6 +216,7 @@ export function sourceAnalysisResume(state: ScriptSourceAnalysis, blocked = fals
 }
 
 export function sourceAnalysisStepLabel(state: ScriptSourceAnalysis) {
+  if (state.progress?.stage === 'splitting' && state.map_input_policy === 'normalized-source-v1') return '统一原稿'
   if (state.progress?.stage === 'repairing' && state.story) return '分析问题修补'
   if (state.story) return '独立质量核对'
   if (state.phase === 'synthesis') return '全剧整合'

@@ -28,15 +28,16 @@ function denseManuscript() {
 }
 const signal = () => new AbortController().signal
 const marker = '【全剧整合资料】\n'
-type PartInput = { source: { content: string }; materials: unknown[]; part: { key: string; kind: string; target_names?: string[]; section_ids?: number[] } }
+type PartInput = { source: { content?: string }; materials: unknown[]; evidence_input?: { selected_section_ids: number[] };
+  part: { key: string; kind: string; scope_version?: number; target_names?: string[]; section_ids?: number[] } }
 function reply(state: ScriptSourceAnalysis, input: PartInput) {
   const ids = state.sections.map((_, id) => id)
   if (input.part.kind === 'overview') return { summary: '全剧调查后回家。', ending: { summary: '最终回家。', section_ids: [22] }, covered_section_ids: ids }
   if (input.part.kind === 'characters') return { characters: input.part.target_names!.map(name => ({ name, aliases: [], description: `${name}参与调查。`,
     section_ids: state.sections.flatMap((section, id) => section.characters.some(character => character.name === name) ? [id] : []) })) }
   if (input.part.kind === 'timeline') return { covered_section_ids: input.part.section_ids,
-    timeline: input.part.section_ids!.map(id => ({ summary: state.sections[id]!.events.map(event => event.summary).join('；'), section_ids: [id] })) }
-  if (input.part.kind === 'threads') return { threads: input.part.section_ids!.includes(0) ? [{ setup: '开篇线索。', payoff: '最终解释。', section_ids: [0, 22] }] : [] }
+    timeline: input.part.section_ids!.map(id => ({ summary: state.sections[id]!.events.map(event => event.summary).join('；'), section_ids: [id], ...(input.part.scope_version === 2 ? { primary_section_id: id } : {}) })) }
+  if (input.part.kind === 'threads') return { threads: input.part.section_ids!.includes(0) ? [{ setup: '开篇线索。', payoff: '最终解释。', section_ids: [0, 22], primary_section_id: 0 }] : [] }
   if (input.part.kind === 'uncertainties') return { uncertainties: [] }
   return assert.fail(`unexpected task ${input.part.kind}`)
 }
@@ -59,6 +60,66 @@ test('output density partitions a short manuscript without one model task per se
   assert.equal(shouldPartitionSourceStory(sparse, source.content.length), false, 'length and section count alone do not penalize a sparse source')
 })
 
+test('versioned evidence-pack planning bounds new timeline source ranges while legacy planning stays unchanged', () => {
+  const { state } = denseManuscript()
+  const legacy = sourceStoryTasks(state).filter(task => task.kind === 'timeline')
+  const planned = sourceStoryTasks(state, false, false, true, 2).filter(task => task.kind === 'timeline')
+  assert.ok(planned.length >= legacy.length)
+  for (const task of planned) {
+    const bytes = task.section_ids!.reduce((sum, id) => sum + state.sections[id]!.length, 0)
+    assert.ok(bytes <= 24_000 || task.section_ids!.length === 1)
+  }
+})
+
+test('long extraction discovers characters in source ranges and resumes the same plan after interruption', async () => {
+  const { state, source } = denseManuscript()
+  state.analysis_mode = 'extract'
+  source.content = state.sections.map((section, id) => {
+    const text = `第${id + 1}场：人物${id}回家。
+`.padEnd(2_000, '。')
+    const evidence = { offset: id * 2_000, quote: text.slice(0, text.indexOf('。') + 1) }
+    Object.assign(section, { offset: evidence.offset, length: text.length,
+      characters: [{ name: `人物${id}`, description: '回家', evidence }], events: [], open_threads: [] })
+    return text
+  }).join('')
+  const calls = new Map<string, number>()
+  const generate = async (prompt: string) => {
+    const input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
+    const { part } = input
+    calls.set(part.key, (calls.get(part.key) || 0) + 1)
+    if (part.kind === 'overview') {
+      assert.equal(input.source.content, undefined)
+      assert.equal(input.source_map.length, state.sections.length)
+      if ((calls.get(part.key) || 0) === 1) {
+        assert.deepEqual(input.evidence_input.source_ranges, [])
+        return JSON.stringify({ needs_section_ids: [22], reason: '读取最后一场确认结局。' })
+      }
+      assert.deepEqual(input.evidence_input.source_ranges.map((range: { section_id: number }) => range.section_id), [22])
+    }
+    if (part.kind === 'characters') {
+      assert.equal(input.source.content, undefined)
+      assert.ok(input.evidence_input.source_ranges.reduce((sum: number, range: { length: number }) => sum + range.length, 0) < source.content.length)
+      return JSON.stringify({ characters: part.section_ids.map((id: number) => ({
+        name: `人物${id}`, aliases: [], description: '回家', section_ids: [id],
+      })) })
+    }
+    if (part.kind === 'timeline') return JSON.stringify({ covered_section_ids: part.section_ids, timeline: [] })
+    if (part.kind === 'threads') return JSON.stringify({ threads: [] })
+    return JSON.stringify(reply(state, input))
+  }
+  const pause = pauseBeforeStoryRequest(state, 'characters:1', new Error('checkpoint interruption'))
+  await assert.rejects(synthesizeSourceStory(state, generate, pause, signal(), undefined, undefined, source), /checkpoint interruption/)
+  assert.equal(state.story_work?.plan_version, 5)
+  assert.equal(calls.get('characters:0'), 1)
+  assert.equal(calls.has('characters:1'), false)
+  const resumed = structuredClone(state)
+  const result = await synthesizeSourceStory(resumed, generate, () => {}, signal(), undefined, undefined, source)
+  assert.equal(result.characters.length, state.sections.length)
+  assert.equal(calls.get('overview'), 2, 'resume reuses the overview and its requested evidence')
+  assert.equal(calls.get('characters:0'), 1)
+  assert.equal(calls.get('characters:1'), 1)
+})
+
 test('dense short synthesis resumes pre-dispatch pauses but protects unknown delivery with all complete subtasks intact', async t => {
   for (const interruption of ['before_dispatch', 'unknown_delivery'] as const) await t.test(interruption, async () => {
     const { state, source } = denseManuscript(), calls = new Map<string, number>()
@@ -68,8 +129,13 @@ test('dense short synthesis resumes pre-dispatch pauses but protects unknown del
     const generate = async (prompt: string, contract?: { name: string }) => {
       assert.notEqual(contract?.name, 'script_source_story', 'do not first risk the large whole-story output')
       const input: PartInput = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
-      assert.equal(input.source.content, source.content)
-      assert.equal(input.materials.length, 23)
+      if (input.evidence_input) {
+        assert.equal(input.source.content, undefined)
+        assert.ok((input.part.section_ids || []).every(id => input.evidence_input!.selected_section_ids.includes(id)))
+      } else {
+        assert.equal(input.source.content, source.content)
+        assert.equal(input.materials.length, 23)
+      }
       calls.set(input.part.key, (calls.get(input.part.key) || 0) + 1)
       if (interrupted && interruption === 'unknown_delivery' && input.part.key === 'timeline:1') throw new TextProviderError('terminal stream test interruption', false)
       return JSON.stringify(reply(state, input))

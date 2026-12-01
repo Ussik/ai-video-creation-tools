@@ -64,6 +64,31 @@ test('server shutdown and restart retain candidate and timings without replay un
   } finally { await second.close() }
 })
 
+test('pending upstream delivery retains the candidate and recovery budget under the original task', async () => {
+  const projectId = await project(), requestId = randomUUID()
+  const input = { source: 'pending delivery' }
+  let dispatches = 0
+  const tasks = createStoryboardPlanningTasks({ identity: (_projectId, value) => hash(value),
+    execute: async (_projectId, _input, control) => {
+      dispatches++
+      control.retain('candidate', 'saved', projection)
+      throw Object.assign(new Error('请核对上次模型请求'), { code: 'structured_initial_delivery_pending',
+        statusCode: 409, delivery: 'unknown', retryable: false })
+    } })
+  try {
+    const task = tasks.start(projectId, input, requestId)
+    await until(() => tasks.read(projectId, task.id).status === 'failed')
+    const failed = tasks.read(projectId, task.id)
+    assert.equal(failed.error?.failure_type, 'delivery_pending')
+    assert.equal(failed.recovery_budget, 3)
+    assert.equal(failed.can_resume, false)
+    assert.deepEqual(failed.candidate, projection)
+    assert.throws(() => tasks.resume(projectId, task.id))
+    assert.equal(tasks.start(projectId, input, requestId).id, task.id)
+    assert.equal(dispatches, 1)
+  } finally { await tasks.close() }
+})
+
 test('legacy failed outline exposes actual retained counts without rewriting its checkpoint', async () => {
   const projectId = await project(), id = randomUUID(), input = { source: 'outline' }
   const outline = { scenes: [{ scene_id: 'scene-a', scene_duration: 120,

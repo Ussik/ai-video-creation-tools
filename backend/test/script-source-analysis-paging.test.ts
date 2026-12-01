@@ -22,6 +22,14 @@ type MapInput = { complete_source: boolean; passages: Array<{ units: Unit[] }>; 
   page: number; total: number; first_unit: number; last_unit: number; offset: number; length: number
 } }
 const inputFor = <T>(prompt: string, marker: string): T => JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
+function normalizationReply(prompt: string, contract?: { name?: string }) {
+  if (contract?.name !== 'script_source_normalize') return
+  const marker = '【统一剧本资料】\n'
+  const input = inputFor<{ first_unit: number; last_unit: number }>(prompt, marker)
+  return JSON.stringify({ spans: [{ first_unit: input.first_unit, last_unit: input.last_unit,
+    kind: 'other', speaker: null, scene_start: input.first_unit === 0, episode_number: null }] })
+}
+
 const limits = { reading: 300, repairing: 300, synthesis: 3000 }
 const finalFact = '终场，沈月归还信物，城市恢复流动。'
 
@@ -41,6 +49,7 @@ function screenplay() {
 const content = screenplay()
 assert.equal(content.length, 65594)
 const plan = sourceWorkPlan(scriptSourcePassages(content))
+const densePlan = sourceWorkPlan(scriptSourcePassages(content), true)
 
 function project(label: string) {
   const id = newId(), stamp = now()
@@ -57,21 +66,31 @@ async function terminal(id: string) {
   throw new Error('analysis did not finish')
 }
 
-function assertFullContext(prompt: string) {
+function assertSourceContext(prompt: string) {
   if (prompt.includes(mapMarker)) {
     const input = inputFor<MapInput>(prompt, mapMarker)
-    assert.equal(input.complete_source, true)
-    assert.equal(input.passages.flatMap(passage => passage.units).map(unit => unit.text).join(''), content)
+    const units = input.passages.flatMap(passage => passage.units)
+    if (input.complete_source) assert.equal(units.map(unit => unit.text).join(''), content)
+    else {
+      const { first_unit, last_unit, offset, length } = input.output_window
+      assert.equal(units.filter(unit => unit.id >= first_unit && unit.id <= last_unit).map(unit => unit.text).join(''), content.slice(offset, offset + length))
+      assert.ok(units.map(unit => unit.text).join('').length < content.length)
+    }
   } else if (prompt.includes(storyMarker)) {
-    const input = inputFor<{ source: { content: string }; materials: Array<{ section: { id: number } }> }>(prompt, storyMarker)
-    assert.equal(input.source.content, content)
-    assert.equal(input.materials.length, 177, 'every synthesis task retains the complete dense directory')
+    const input = inputFor<{ source: { content?: string }; materials: unknown[];
+      evidence_input?: { source_ranges: Array<{ content: string; offset: number; length: number }> } }>(prompt, storyMarker)
+    if (input.evidence_input) {
+      assert.equal(input.source.content, undefined)
+      for (const range of input.evidence_input.source_ranges) assert.equal(range.content, content.slice(range.offset, range.offset + range.length))
+    } else {
+      assert.equal(input.source.content, content)
+      assert.equal(input.materials.length, 177)
+    }
   } else if (prompt.includes(reviewMarker)) {
     const input = inputFor<{ units: Unit[]; sections: unknown[] }>(prompt, reviewMarker)
     assert.equal(input.units.map(unit => unit.text).join(''), content)
     assert.equal(input.sections.length, 177)
   }
-  assert.ok(prompt.includes(finalFact), 'even the first output page can see the final-episode fact')
 }
 
 function denseMap(input: MapInput) {
@@ -94,14 +113,15 @@ function denseMap(input: MapInput) {
   }) }
 }
 function reply(prompt: string) {
-  assertFullContext(prompt)
+  assertSourceContext(prompt)
   return prompt.includes(mapMarker) ? JSON.stringify(denseMap(inputFor<MapInput>(prompt, mapMarker))) : sourceAnalysisFixture(prompt)!
 }
 function assertReady(id: string, state: ScriptSourceAnalysis) {
   assert.equal(state.status, 'ready', state.error || '')
   assert.ok([5, sourceAnalysisPipelineVersion].includes(state.pipeline_version!))
-  assert.equal(state.completed_chunks, state.pipeline_version === 5 ? 1 : plan.length)
-  assert.equal(state.total_chunks, state.pipeline_version === 5 ? 1 : plan.length)
+  const expectedPlan = state.map_output_policy === 'dense-v1' ? densePlan : plan
+  assert.equal(state.completed_chunks, state.pipeline_version === 5 ? 1 : expectedPlan.length)
+  assert.equal(state.total_chunks, state.pipeline_version === 5 ? 1 : expectedPlan.length)
   assert.equal(state.completed_characters, content.length)
   assert.equal(state.sections.length, 177)
   validateSourceCoverage(content, state.sections)
@@ -113,11 +133,11 @@ function assertReady(id: string, state: ScriptSourceAnalysis) {
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM script_artifacts WHERE project_id=?').get(id)!.count, 0)
 }
 
-test('65k/59-episode dense analysis keeps full context and resumes only the second page after an actual upstream failure', async () => {
+test('65k/59-episode dense analysis resumes at the second page after an upstream failure', async () => {
   const id = project('第二页超时续跑'), pages: number[] = []
   let unavailable = true
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    assertFullContext(prompt)
+    assertSourceContext(prompt)
     if (prompt.includes(mapMarker)) {
       const input = inputFor<MapInput>(prompt, mapMarker)
       pages.push(input.output_window.page)
@@ -129,8 +149,8 @@ test('65k/59-episode dense analysis keeps full context and resumes only the seco
     analyzer.start(id, 'model')
     const failed = await terminal(id)
     assert.equal(failed.status, 'failed'); assert.equal(failed.completed_chunks, 1)
-    assert.equal(failed.sections.length, 21)
-    assert.equal(failed.completed_characters, plan[0]!.length)
+    assert.equal(failed.sections.length, 9)
+    assert.equal(failed.completed_characters, densePlan[0]!.length)
     assert.equal(failed.story, undefined); assert.equal(failed.quality, undefined)
     assert.equal(scriptSourceIndex(id)!.story_map, undefined, 'partial pages cannot unlock a published source index')
     assert.match(failed.error!, /目录第 2\/.*上游第二页请求超时/)
@@ -141,7 +161,7 @@ test('65k/59-episode dense analysis keeps full context and resumes only the seco
     const ready = await terminal(id)
     assertReady(id, ready)
     assert.deepEqual(ready.sections.slice(0, savedFirstPage.length), savedFirstPage)
-    assert.deepEqual(pages, [1, 2, ...plan.slice(1).map((_, index) => index + 2)])
+    assert.deepEqual(pages, [1, 2, ...densePlan.slice(1).map((_, index) => index + 2)])
   } finally { await analyzer.close() }
 })
 
@@ -151,7 +171,7 @@ test('service shutdown and recovery of a persisted running task both resume afte
     let began!: () => void, release!: () => void
     const started = new Promise<void>(resolve => { began = resolve })
     const first = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-      assertFullContext(prompt)
+      assertSourceContext(prompt)
       if (prompt.includes(mapMarker)) {
         const page = inputFor<MapInput>(prompt, mapMarker).output_window.page
         firstPages.push(page)
@@ -169,7 +189,7 @@ test('service shutdown and recovery of a persisted running task both resume afte
     }
     release()
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM source_model_requests WHERE project_id=? AND state='completed'").get(id) as { count: number }).count, 3,
+    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM source_model_requests WHERE project_id=? AND state='completed'").get(id) as { count: number }).count, 3 + densePlan.length,
       'the exact late response is durable before a reconstructed run consumes it')
     const second = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
       if (prompt.includes(mapMarker)) resumedPages.push(inputFor<MapInput>(prompt, mapMarker).output_window.page)
@@ -183,7 +203,7 @@ test('service shutdown and recovery of a persisted running task both resume afte
       const ready = await terminal(id)
       assertReady(id, ready)
       assert.deepEqual(firstPages, [1, 2, 3])
-      assert.deepEqual(resumedPages, plan.slice(3).map((_, index) => index + 4), 'the known complete third page is recovered instead of dispatched again')
+      assert.deepEqual(resumedPages, densePlan.slice(3).map((_, index) => index + 4), 'the known complete third page is recovered instead of dispatched again')
       assert.deepEqual(ready.sections.slice(0, interrupted.sections.length), interrupted.sections)
       assert.ok(Date.parse(ready.started_at!) > Date.parse('2000-01-01T00:00:00.000Z'))
     } finally { await second.close() }
@@ -253,7 +273,7 @@ test('v5 completed maps and stories retain validated progress while only unfinis
   }
 })
 
-test('a page using an ID outside its output window retains its candidate and repairs only that boundary on resume', async () => {
+test('a page with a rejected boundary repair is replaced from the last saved page', async () => {
   const id = project('坏页范围隔离'), pages: number[] = [], corrections: string[] = []
   const boundaryMarker = '【目录边界定点修复】\n'
   let invalid = true
@@ -267,7 +287,7 @@ test('a page using an ID outside its output window retains its candidate and rep
     if (prompt.includes(mapMarker)) {
       const input = inputFor<MapInput>(prompt, mapMarker)
       pages.push(input.output_window.page)
-      if (input.output_window.page === 2) {
+      if (input.output_window.page === 2 && invalid) {
         const value = denseMap(input)
         value.sections[0]!.start_unit = 0
         return JSON.stringify(value)
@@ -285,13 +305,15 @@ test('a page using an ID outside its output window retains its candidate and rep
     const saved = structuredClone(failed.sections)
     assert.ok(failed.work![1]!.result, 'unvalidated candidates remain private repair checkpoints')
     assert.equal(failed.work![1]!.boundary_repair!.status, 'failed')
-    invalid = false; analyzer.start(id, 'model')
+    const source = db.prepare('SELECT updated_at FROM script_source_documents WHERE project_id=?').get(id) as { updated_at: string }
+    invalid = false
+    analyzer.start(id, 'model', { explicitDispatch: true, sourceUpdatedAt: source.updated_at, checkpointRetryId: failed.id })
     const ready = await terminal(id)
     assertReady(id, ready)
     assert.deepEqual(ready.sections.slice(0, saved.length), saved)
     assert.equal(pages.filter(page => page === 1).length, 1)
-    assert.equal(pages.filter(page => page === 2).length, 1, 'resume repairs the retained second-page candidate')
-    assert.equal(corrections.length, 2, 'explicit resume permits exactly one new boundary patch')
+    assert.equal(pages.filter(page => page === 2).length, 2, 'resume replaces only the rejected second page')
+    assert.equal(corrections.length, 1)
   } finally { await analyzer.close() }
 })
 
@@ -315,7 +337,7 @@ test('a legacy full-rebuild correction resumes saved pages after an actual upstr
   const before = structuredClone(saved.sections)
   let unavailable = true
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
-    assertFullContext(prompt)
+    assertSourceContext(prompt)
     if (prompt.includes(mapMarker)) {
       const page = inputFor<MapInput>(prompt, mapMarker).output_window.page
       pages.push(page)
@@ -349,7 +371,7 @@ function directoryContinuation(prompt: string) {
   const suffix = prompt.indexOf(directoryContinuationMarker)
   assert.ok(suffix >= 0, 'directory item continuation keeps the original map prompt')
   const original = prompt.slice(0, suffix)
-  assertFullContext(original)
+  assertSourceContext(original)
   const input = inputFor<MapInput>(original, mapMarker)
   const retained = JSON.parse(prompt.slice(prompt.lastIndexOf(retainedDirectoryMarker) + retainedDirectoryMarker.length)) as ReturnType<typeof denseMap>['sections']
   const expected = sourceMapSchema.parse(denseMap(input)).sections
@@ -373,24 +395,26 @@ function checkpointDirectoryItems(state: ScriptSourceAnalysis) {
   })
 }
 
-test('dense first-page output truncation continues closed directory items with full context and finishes all 177 sections', async () => {
+test('dense first-page output truncation continues closed directory items within its original evidence window and finishes all 177 sections', async () => {
   const id = project('首目录页截断自动续传'), fullPages: number[] = [], continuationPrefixes: number[] = []
   let firstInput: MapInput | undefined
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
+    const normalized = normalizationReply(prompt, contract)
+    if (normalized) return normalized
     if (contract?.name === 'script_source_map_page') {
       const continuation = directoryContinuation(prompt)
       assert.deepEqual(continuation.input, firstInput, 'the entire source and fixed output window survive continuation')
       const partial = scriptSourceAnalysis(id)!
       assert.equal(partial.completed_chunks, 0)
       assert.deepEqual(partial.sections, [])
-      assert.deepEqual(partial.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), plan)
+      assert.deepEqual(partial.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), densePlan)
       assert.equal(scriptSourceIndex(id)!.story_map, undefined)
       assert.deepEqual(checkpointDirectoryItems(partial), continuation.retained, 'every complete prefix is durable before dispatch')
       continuationPrefixes.push(continuation.retained.length)
       return continuation.result
     }
     if (contract?.name === 'script_source_map') {
-      assertFullContext(prompt)
+      assertSourceContext(prompt)
       const input = inputFor<MapInput>(prompt, mapMarker)
       fullPages.push(input.output_window.page)
       if (input.output_window.page === 1) {
@@ -405,10 +429,10 @@ test('dense first-page output truncation continues closed directory items with f
     analyzer.start(id, 'model')
     const ready = await terminal(id)
     assertReady(id, ready)
-    assert.deepEqual(fullPages, plan.map((_, index) => index + 1), 'normal later pages still take one full-page call each')
-    assert.deepEqual(continuationPrefixes, [2, 10, 18])
+    assert.deepEqual(fullPages, densePlan.map((_, index) => index + 1), 'normal later pages still take one full-page call each')
+    assert.deepEqual(continuationPrefixes, [2])
     const expectedFirst = resolveSourceSections(sourceMapSchema.parse(denseMap(firstInput!)),
-      workPassages(scriptSourcePassages(content), plan[0]!)).sections.map((section, unit_id) => ({ ...section, unit_id }))
+      workPassages(scriptSourcePassages(content), densePlan[0]!)).sections.map((section, unit_id) => ({ ...section, unit_id }))
     assert.deepEqual(ready.sections.slice(0, expectedFirst.length), expectedFirst, 'continued items retain exact boundaries and evidence')
   } finally { await analyzer.close() }
 })
@@ -417,8 +441,10 @@ test('dense directory continuation disconnect persists two private items and a f
   const id = project('目录条目续传重启恢复'), fullPages: number[] = [], resumedPrefixes: number[] = []
   let firstInput: MapInput | undefined, interrupted = false
   const first = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
+    const normalized = normalizationReply(prompt, contract)
+    if (normalized) return normalized
     if (contract?.name === 'script_source_map') {
-      assertFullContext(prompt)
+      assertSourceContext(prompt)
       const input = inputFor<MapInput>(prompt, mapMarker)
       assert.equal(input.output_window.page, 1)
       fullPages.push(input.output_window.page)
@@ -447,7 +473,7 @@ test('dense directory continuation disconnect persists two private items and a f
     assert.equal(failed.work![0]!.result, undefined)
     assert.equal(failed.work![0]!.output_checkpoint!.raw, undefined)
     assert.ok(!JSON.stringify(failed.work![0]!.output_checkpoint).includes('未闭合目录条目'))
-    assert.deepEqual(failed.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), plan)
+    assert.deepEqual(failed.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), densePlan)
     const { scriptSourceDocument } = await import('../src/modules/script/script-source-documents.js')
     const exposed = scriptSourceDocument(id)!.analysis!
     assert.equal(Object.hasOwn(exposed, 'work'), false)
@@ -457,6 +483,8 @@ test('dense directory continuation disconnect persists two private items and a f
   } finally { await first.close() }
   const savedCheckpoint = structuredClone(failed!.work![0]!.output_checkpoint)
   const resumed = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
+    const normalized = normalizationReply(prompt, contract)
+    if (normalized) return normalized
     if (contract?.name === 'script_source_map_page') {
       const continuation = directoryContinuation(prompt)
       assert.deepEqual(continuation.input, firstInput, 'reconstructed analyzer retains full source and original output window')
@@ -474,13 +502,46 @@ test('dense directory continuation disconnect persists two private items and a f
   try {
     const queued = resumed.start(id, 'model')
     assert.deepEqual(queued.work![0]!.output_checkpoint, savedCheckpoint)
-    assert.deepEqual(queued.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), plan)
+    assert.deepEqual(queued.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), densePlan)
     const ready = await terminal(id)
     assertReady(id, ready)
-    assert.deepEqual(resumedPrefixes, [2, 10, 18])
-    assert.deepEqual(fullPages, plan.map((_, index) => index + 1))
+    assert.deepEqual(resumedPrefixes, [2])
+    assert.deepEqual(fullPages, densePlan.map((_, index) => index + 1))
     const expectedFirst = resolveSourceSections(sourceMapSchema.parse(denseMap(firstInput!)),
-      workPassages(scriptSourcePassages(content), plan[0]!)).sections.map((section, unit_id) => ({ ...section, unit_id }))
+      workPassages(scriptSourcePassages(content), densePlan[0]!)).sections.map((section, unit_id) => ({ ...section, unit_id }))
     assert.deepEqual(ready.sections.slice(0, expectedFirst.length), expectedFirst)
   } finally { await resumed.close() }
+})
+
+test('directory scope failure retries only the rejected page and stops after five automatic attempts', async () => {
+  const id = project('目录越界断点重试')
+  const pages: number[] = []
+  let rejectPage = true
+  const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
+    const normalized = normalizationReply(prompt, contract)
+    if (normalized) return normalized
+    if (contract?.name !== 'script_source_map') throw new Error('fixture synthesis stop')
+    const input = inputFor<MapInput>(prompt, mapMarker)
+    const { page, first_unit, last_unit } = input.output_window
+    pages.push(page)
+    const section = { start_unit: first_unit, title: '目录测试', episode_number: null, summary: '目录测试', characters: [], events: [] }
+    if (page === 3 && rejectPage) {
+      return JSON.stringify({ sections: [section, { ...section, start_unit: last_unit + 10 }] })
+    }
+    return JSON.stringify({ sections: [section] })
+  }, limits, { automaticRetries: true })
+  try {
+    analyzer.start(id, 'model', { extractionOnly: true, explicitDispatch: true })
+    const failed = await terminal(id)
+    assert.equal(failed.completed_chunks, 2, failed.error || "")
+    assert.equal(failed.automatic_retry_attempt, 5)
+    assert.deepEqual(pages, [1, 2, 3, 3, 3, 3, 3, 3])
+    rejectPage = false
+    const source = db.prepare('SELECT updated_at FROM script_source_documents WHERE project_id=?').get(id) as { updated_at: string }
+    analyzer.start(id, 'model', { extractionOnly: true, explicitDispatch: true, sourceUpdatedAt: source.updated_at, checkpointRetryId: failed.id })
+    const resumed = await terminal(id)
+    assert.equal(resumed.completed_chunks, failed.total_chunks)
+    assert.deepEqual(resumed.sections.slice(0, failed.sections.length), failed.sections)
+    assert.deepEqual(pages.slice(8), Array.from({ length: failed.total_chunks - 2 }, (_, index) => index + 3))
+  } finally { await analyzer.close() }
 })

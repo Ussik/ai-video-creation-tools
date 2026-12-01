@@ -137,7 +137,7 @@ test('partial production shows a concise result and retries only eligible failur
     assert.deepEqual([...footer.querySelectorAll('button')].map(node => node.textContent), ['关闭', '重试'])
     assert.equal(button('重试').disabled, false)
     await act(async () => { button('重试').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.deepEqual(requests.filter(item => item.path.endsWith('/canvas/prepare')).at(-1)!.body.unit_keys, ['PROP-FRIED-NOODLE'])
+    assert.deepEqual(requests.filter(item => item.path.endsWith('/canvas/prepare')).at(-1)!.body.unit_keys, ['PROP-FRIED-NOODLE', 'PROP-BRONZE-GONG'])
     assert.ok(!requests.some(item => /canvas\/commit|storyboard\/canvas/.test(item.path)))
   } finally { await view.destroy() }
 })
@@ -151,7 +151,7 @@ test('an object retry is explicit and later closes without dispatching or claimi
     assert.equal(document.querySelector('.reference-failure-panel'), null)
     await act(async () => { button('重试').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     const retry = requests.filter(item => item.path.endsWith('/canvas/prepare')).at(-1)!.body
-    assert.deepEqual(retry.unit_keys, ['PROP-FRIED-NOODLE'])
+    assert.deepEqual(retry.unit_keys, ['PROP-FRIED-NOODLE', 'PROP-BRONZE-GONG'])
     assert.deepEqual(retry.retry_units, [{ unit_key: 'PROP-FRIED-NOODLE', token: 'b'.repeat(64) }])
     const before = requests.length
     await act(() => button('关闭').click())
@@ -171,10 +171,10 @@ test('a disconnected object retry removes stale retry affordances and requires c
     await act(async () => { button('重试').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.match(document.querySelector('[role="alert"]')!.textContent!, /核对请求记录/)
     assert.equal(document.querySelector('.reference-failure-panel'), null)
-    assert.equal(button('重试').disabled, true)
-    const before = requests.length
-    await act(() => button('重试').click())
-    assert.equal(requests.length, before)
+    assert.equal([...document.querySelectorAll('button')].some(node => node.textContent === '重试'), false,
+      'unknown delivery removes the retry action')
+    assert.equal([...document.querySelectorAll('button')].some(node => node.textContent === '重试'), false,
+      'an unconfirmed retry is not shown as an action')
   } finally { await view.destroy() }
 })
 

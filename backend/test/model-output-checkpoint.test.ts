@@ -375,15 +375,34 @@ test('frozen full correction replays its exact completed request when business d
   assert.equal(calls, 2); assert.deepEqual(checkpoint.correction_request, frozen)
   assert.equal(checkpoint.correction!.input_hash, frozen!.input_hash)
 })
-test('syntax failure retains complete correction bytes, precise location and used allowance', async () => {
+test('recoverable quotes preserve the original bytes without spending the correction allowance', async () => {
   const checkpoint: StructuredOutputCheckpoint = {}, schema = z.object({ description: z.string() }).strict()
   const invalid = '{"description":"他自称"巡夜司"，是否有人继承未知"}'
   let calls = 0
   const options = { checkpoint, freezeCorrection: true, preserveInputIdentity: true }
-  await assert.rejects(generateStructuredOutput('script_source_story_uncertainties', schema, async () => { calls++; return invalid }, '保留引号', options), error => {
-    assert.equal((error as any).code, 'model_json_syntax'); assert.match((error as Error).message, /JSON 语法错误：位置/); return true
+  const result = await generateStructuredOutput('script_source_story_uncertainties', schema, async () => { calls++; return invalid }, '保留引号', options)
+  assert.deepEqual(result, { description: '他自称"巡夜司"，是否有人继承未知' })
+  assert.equal(calls, 1)
+  assert.equal(checkpoint.original_raw, invalid)
+  assert.equal(checkpoint.correction_request, undefined)
+  assert.equal(checkpoint.correction, undefined)
+  assert.deepEqual(await generateStructuredOutput('script_source_story_uncertainties', schema, noRequest, '保留引号', options), result)
+})
+
+test('syntax failure retains complete correction bytes, precise location and used allowance', async () => {
+  const checkpoint: StructuredOutputCheckpoint = {}, schema = z.object({ description: z.string() }).strict()
+  const original = '{"description":true false}'
+  const correction = '{"description":false true}'
+  let calls = 0
+  const options = { checkpoint, freezeCorrection: true, preserveInputIdentity: true }
+  await assert.rejects(generateStructuredOutput('script_source_story_uncertainties', schema,
+    async () => ++calls === 1 ? original : correction, '保留引号', options), {
+    code: 'model_json_syntax', message: /JSON 语法错误：位置/,
   })
-  assert.equal(calls, 2); assert.equal(checkpoint.original_raw, invalid); assert.equal(checkpoint.correction!.raw, invalid)
+  assert.equal(calls, 2)
+  assert.equal(checkpoint.original_raw, original)
+  assert.equal(checkpoint.correction?.raw, correction)
+  assert.equal(checkpoint.correction_request?.input_hash, checkpoint.correction?.input_hash)
   await assert.rejects(generateStructuredOutput('script_source_story_uncertainties', schema, noRequest, '保留引号', options), /JSON 语法错误：位置/)
 })
 test('source native schema keeps explicit textual field requirements even when the gateway accepts parameters', async () => {
