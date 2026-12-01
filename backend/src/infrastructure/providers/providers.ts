@@ -938,11 +938,12 @@ export async function streamText(
   const outgoing = background ? { ...body as Record<string, unknown>, stream: false, background: true } : body
   const contractName = request.structured_output?.name
   const textApi = settings.text_api as StandardTextApiSettings | undefined
-  const sourceDirectoryDefault = model.protocol === 'responses' && (contractName === 'script_source_map' || contractName === 'script_source_map_page') &&
+  const sourceAnalysisDefault = model.protocol === 'responses' &&
+    (contractName === 'script_source_normalize' || contractName === 'script_source_map' || contractName === 'script_source_map_page') &&
     textApi?.mode === 'standard' && textApi.output_mode === undefined && textApi.max_output_tokens === undefined
-  // A source directory chunk hit the upstream 8,192-token default in Langfuse trace 2ba6fb85f2644c011296e4388fb675ed.
-  // Allow up to 16,384 tokens for the directory entries and their source evidence.
-  const requestSettings = sourceDirectoryDefault ? { ...settings, text_api: { ...textApi,
+  // The third source normalization chunk hit the upstream 8,192-token default in Langfuse trace 2ba6fb85f2644c011296e4388fb675ed.
+  // Allow up to 16,384 tokens for complete annotation spans or directory entries with evidence.
+  const requestSettings = sourceAnalysisDefault ? { ...settings, text_api: { ...textApi,
     max_output_tokens: Math.min(16_384, resolveTextCapabilities(settings).limits.output_tokens ?? 16_384) } } : settings
   const planned = await prepareTextRequest(requestSettings, outgoing, model.protocol, {
     modelId: model.id, purpose: requestPurpose(request.structured_output?.name), url: requestUrl, headers, signal: modelStepSignal(signal),
