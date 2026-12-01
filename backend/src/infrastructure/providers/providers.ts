@@ -35,7 +35,7 @@ import { localModelContent } from './model-request-content.js'
 import type { TextContextEstimate } from './text-context.js'
 import { textCapabilitiesConfigError, resolveTextCapabilities } from '@video-studio/shared/models/text-capabilities'
 import { currentTaskReasoning, reasoningMetrics } from './task-reasoning.js'
-import { resolveTextApiSettings } from '@video-studio/shared/models/text-api-settings'
+import { resolveTextApiSettings, type StandardTextApiSettings } from '@video-studio/shared/models/text-api-settings'
 import { beginTextRequest, isTextRequestBudgetError } from './text-request-usage.js'
 import { currentModelRequestContext } from '../../modules/generation/model-task-policy.js'
 import { parseTextUsage, requestPurpose, type ParsedTextUsage } from './text-usage-parse.js'
@@ -936,7 +936,15 @@ export async function streamText(
     target.include = [...new Set([...(Array.isArray(target.include) ? target.include as string[] : []), 'reasoning.encrypted_content'])]
   }
   const outgoing = background ? { ...body as Record<string, unknown>, stream: false, background: true } : body
-  const planned = await prepareTextRequest(settings, outgoing, model.protocol, {
+  const contractName = request.structured_output?.name
+  const textApi = settings.text_api as StandardTextApiSettings | undefined
+  const sourceDirectoryDefault = model.protocol === 'responses' && (contractName === 'script_source_map' || contractName === 'script_source_map_page') &&
+    textApi?.mode === 'standard' && textApi.output_mode === undefined && textApi.max_output_tokens === undefined
+  // A source directory chunk hit the upstream 8,192-token default in Langfuse trace 2ba6fb85f2644c011296e4388fb675ed.
+  // Allow up to 16,384 tokens for the directory entries and their source evidence.
+  const requestSettings = sourceDirectoryDefault ? { ...settings, text_api: { ...textApi,
+    max_output_tokens: Math.min(16_384, resolveTextCapabilities(settings).limits.output_tokens ?? 16_384) } } : settings
+  const planned = await prepareTextRequest(requestSettings, outgoing, model.protocol, {
     modelId: model.id, purpose: requestPurpose(request.structured_output?.name), url: requestUrl, headers, signal: modelStepSignal(signal),
     estimateBody: (request.images?.length || request.video) ? textVideoCapacityBody(textImageCapacityBody(outgoing)) : outgoing,
     visualInputTokens: (request.images?.length || 0) * 4096 + (request.video ? Math.ceil(request.video.duration_ms / 1000 * (request.video.fps ?? 1)) * 2048 : 0),
