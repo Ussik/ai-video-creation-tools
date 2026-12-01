@@ -148,7 +148,13 @@ test('pausing synthesis preserves unknown request protection and only reuses the
   }
 })
 
-test('service recovery preserves paused progress without starting a model until the user resumes', async () => {
+test('service recovery preserves paused progress without starting a model until the user resumes', async t => {
+  const previous = process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY
+  process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY = '2'
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY
+    else process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY = previous
+  })
   const item = project('暂停重启'), entered = deferred(), lateResult = deferred()
   const first = createScriptSourceAnalyzer(async (_project, _model, prompt) => {
     if (prompt.includes('【全剧整合资料】')) { entered.resolve(); await lateResult.promise }

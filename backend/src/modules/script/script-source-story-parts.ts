@@ -65,9 +65,9 @@ type Result = z.infer<typeof overviewSchema> | z.infer<typeof charactersSchema> 
 
 const normalizeFact = (value: string) => value.normalize('NFKC').trim().replace(/\s+/gu, ' ')
 
-function sourceStoryConcurrency(compactPlan: boolean): number {
-  const configured = Number(process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY || (compactPlan ? 2 : 1))
-  return Number.isFinite(configured) ? Math.max(1, Math.min(2, Math.trunc(configured))) : 2
+export function sourceStoryConcurrency(compactPlan: boolean): number {
+  const configured = Number(process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY || (compactPlan ? 5 : 2))
+  return Number.isFinite(configured) ? Math.max(1, Math.min(5, Math.trunc(configured))) : 5
 }
 
 function normalizeItems<T extends { section_ids: number[] }>(items: T[], keyOf: (item: T) => string): T[] {
