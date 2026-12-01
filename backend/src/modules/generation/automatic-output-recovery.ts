@@ -9,8 +9,20 @@ export type AutomaticOutputRecovery = {
 }
 type RecoveryAction = (action: 'started' | 'response_saved' | 'stopped', reference: boolean) => void
 const scopes = new AsyncLocalStorage<{ state: AutomaticOutputRecovery; persist: () => void; onAction?: RecoveryAction }>()
-export const createAutomaticOutputRecovery = (): AutomaticOutputRecovery => ({ version: 1,
-  max_requests: 12, max_task_requests: 2, max_reserved_chars: 1_000_000, requests: [] })
+export const createAutomaticOutputRecovery = (): AutomaticOutputRecovery => {
+  // 🚀 优化：支持环境变量配置，同时设置更合理的默认值
+  const maxRequests = Number(process.env.VIDEO_STUDIO_AUTO_RECOVERY_MAX_REQUESTS) || 100
+  const maxTaskRequests = Number(process.env.VIDEO_STUDIO_AUTO_RECOVERY_MAX_TASK_REQUESTS) || 10
+  const maxReservedChars = Number(process.env.VIDEO_STUDIO_AUTO_RECOVERY_MAX_CHARS) || 10_000_000
+
+  return {
+    version: 1,
+    max_requests: Number.isFinite(maxRequests) && maxRequests > 0 ? maxRequests : 100,
+    max_task_requests: Number.isFinite(maxTaskRequests) && maxTaskRequests > 0 ? maxTaskRequests : 10,
+    max_reserved_chars: Number.isFinite(maxReservedChars) && maxReservedChars > 0 ? maxReservedChars : 10_000_000,
+    requests: []
+  }
+}
 export function withAutomaticOutputRecovery<T>(state: AutomaticOutputRecovery, persist: () => void, work: () => T, onAction?: RecoveryAction): T {
   // A corrupt/edited journal cannot silently reset the paid allowance.
   if (state.version !== 1 || !Array.isArray(state.requests) ||
