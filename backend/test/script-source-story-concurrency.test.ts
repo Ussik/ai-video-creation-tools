@@ -4,11 +4,13 @@ import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
 import { synthesizeSourceStory, validateSourceStory } from '../src/modules/script/script-source-story.js'
+import { sourceStoryConcurrency } from '../src/modules/script/script-source-story-parts.js'
 import { sourceStoryTasks } from '../src/modules/script/script-source-story-plan.js'
 import { scriptSourceVersion } from '../src/modules/script/script-source-identity.js'
 import { currentModelRequestContext } from '../src/modules/generation/model-task-policy.js'
 import { modelAttemptNumber } from '../src/modules/generation/model-execution.js'
 import { beginTextRequest, createScriptRequestUsage, isTextRequestBudgetError, withTextRequestUsage } from '../src/infrastructure/providers/text-request-usage.js'
+import { sourceAnalysisFixture } from './fixtures/script-source-analysis.js'
 
 type Character = { name: string; aliases: string[]; description: string; section_ids: number[] }
 type Input = { complete_source: boolean; source: { filename: string; content?: string }; character_context?: unknown;
@@ -65,6 +67,51 @@ async function configured<T>(value: string | undefined, work: () => Promise<T>) 
     else process.env.VIDEO_STUDIO_SOURCE_STORY_CONCURRENCY = previous
   }
 }
+
+test('story concurrency defaults by plan and bounds environment overrides', async () => {
+  for (const [value, compact, legacy] of [
+    [undefined, 5, 2], ['', 5, 2], ['3', 3, 3], ['10', 5, 5],
+    ['4.9', 4, 4], ['0', 1, 1], ['invalid', 5, 5],
+  ] as const) {
+    await configured(value, async () => {
+      assert.equal(sourceStoryConcurrency(true), compact)
+      assert.equal(sourceStoryConcurrency(false), legacy)
+    })
+  }
+})
+
+test('a fresh compact plan dispatches five requests before any finishes and checkpoints each result', () => configured(undefined, async () => {
+  const { state, source } = fixture()
+  state.analysis_mode = 'extract'
+  delete state.story_work
+  const controller = new AbortController(), firstWave = gate()
+  const started: string[] = [], retained = new Set<string>()
+  let active = 0, maximum = 0
+  let planVersion: number | undefined
+  const execution = synthesizeSourceStory(state, async prompt => {
+    started.push(inputFrom(prompt).part.key)
+    maximum = Math.max(maximum, ++active)
+    try {
+      await firstWave.promise
+      return sourceAnalysisFixture(prompt)!
+    } finally { active-- }
+  }, () => {
+    planVersion ??= state.story_work?.plan_version
+    state.story_work?.tasks.forEach(task => { if (task.result !== undefined) retained.add(task.key) })
+  }, controller.signal, undefined, 1000, source)
+  try {
+    await until(() => active === 5, 'five compact-plan requests must overlap')
+    assert.equal(planVersion, 5)
+    await setImmediate()
+    assert.equal(started.length, 5, 'the sixth request must wait for a worker slot')
+    firstWave.resolve()
+    const story = await execution
+    assert.equal(maximum, 5)
+    assert.equal(story.characters.length, 17)
+    assert.deepEqual(retained, new Set(started))
+    assert.deepEqual(validateSourceStory(state, story, source), story)
+  } finally { firstWave.resolve(); controller.abort(); await execution.catch(() => {}) }
+}))
 
 test('independent discovery overlaps overview, later scoped characters wait for both, and request concurrency stays at two', () => configured(undefined, async () => {
   const { state, source } = fixture(), controller = new AbortController(), overview = gate(), discovery = gate()
