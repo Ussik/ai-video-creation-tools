@@ -16,8 +16,11 @@ import { currentInitialSourceRepairRequest, currentDerivedSourceRepairCorrection
 import type { SourceAnalyzer } from './script-source-analysis.js'
 import { currentInitialSourceStoryRequest, currentInitialSourceQualityRequest, currentDerivedSourceCorrectionRequest,
   type InitialSourceStoryRequest, type InitialSourceQualityRequest, type DerivedSourceCorrectionRequest } from './source-story-dispatch-identity.js'
+import { decideRecoveryStrategy, estimateCompletionTime, smartRecoveryEnabled } from './smart-recovery-decision.js'
+import { addRequestRecoveryFields } from '../../infrastructure/database/request-recovery-migration.js'
 
-type RequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null }
+type RequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null;
+  dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
 const digest = (value: unknown) => createHash('sha256').update(canonicalAiValue(value)).digest('hex')
 const requestScope = (identity: unknown, namespace?: string) => digest(namespace ? { identity, controlled_recovery: namespace } : identity)
 const ledgerKey = (base: string, namespace?: string) => namespace ? digest(['source-controlled-request-v1', namespace, base]) : base
@@ -45,6 +48,7 @@ export function initSourceModelRecovery() {
     scope TEXT NOT NULL,response_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(project_id,scope,response_key));`)
   const columns = db.prepare('PRAGMA table_info(source_model_requests)').all() as Array<{ name: string }>
   if (!columns.some(column => column.name === 'response_key')) db.exec('ALTER TABLE source_model_requests ADD COLUMN response_key TEXT')
+  addRequestRecoveryFields(db)
   initSourceRequestRecovery()
   initSourceModelAdmission()
 }
@@ -171,7 +175,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     let cleanupUnsentBackground: (() => void) | undefined
     try {
     if (options.requestNamespace && !options.onControlledDispatch) sourceRecoveryConflict('独立恢复请求缺少本次授权的原子派发门禁，未发起请求')
-    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
+    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
     let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])
     let row = epoch ?? baseRow
     if (!epoch && !delivered.has(key)) {
@@ -179,6 +183,16 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       if (directoryReply !== undefined) {
         delivered.add(key)
         return directoryReply
+      }
+    }
+    if (row?.state === 'dispatched' && !row.response_key && smartRecoveryEnabled()) {
+      const decision = decideRecoveryStrategy({ dispatched_at: row.dispatched_at, expected_completion_ms: row.expected_completion_ms, state: row.state })
+      if (decision.strategy === 'auto_retry') {
+        console.log(`自动恢复: ${decision.reason}`)
+        const changed = db.prepare(`UPDATE source_model_requests
+          SET state='auto_retry_timeout', recovery_strategy='auto_retry', updated_at=?
+          WHERE project_id=? AND scope=? AND request_key=? AND state='dispatched'`).run(now(), projectId, scope, key)
+        if (changed.changes === 1) row = { ...row, state: 'auto_retry_timeout', recovery_strategy: 'auto_retry' }
       }
     }
     // A failed row is an explicitly terminated attempt. Its delivery records
@@ -353,7 +367,8 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         if (removed.changes !== 1) sourceRecoveryConflict('本次未发送请求的后台标记已变化，已保留现场停止本地释放')
       }
     }
-    const upsert = (state: string, delivery: string, result: string | null = null) => {
+    const upsert = (state: string, delivery: string, result: string | null = null,
+      dispatchMetadata?: { dispatchedAt: number; expectedCompletionMs: number; recoveryStrategy?: string }) => {
       if (epoch) {
         if (!sourceRecoveryEpochCurrent({ ...epoch, run_id: runId })) { recordLateSourceRequest(projectId, scope, key, runId, state, delivery, result, epoch.id); return false }
         const owner = db.prepare('SELECT consumed_at,local_request_id FROM source_request_recovery_epochs WHERE id=?').get(epoch.id) as { consumed_at: string | null; local_request_id: string | null }
@@ -364,9 +379,23 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         return changed.changes === 1
       }
       if (frozenSourceRequest(projectId, scope, key)) { recordLateSourceRequest(projectId, scope, key, runId, state, delivery, result); return false }
-      db.prepare(`INSERT INTO source_model_requests (project_id,scope,request_key,run_id,state,delivery,result,response_key,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(project_id,scope,request_key) DO UPDATE SET run_id=excluded.run_id,state=excluded.state,delivery=excluded.delivery,result=excluded.result,response_key=excluded.response_key,updated_at=excluded.updated_at`)
-        .run(projectId, scope, key, runId, state, delivery, result, backgroundKey, now())
+      const changed = db.prepare(`INSERT INTO source_model_requests
+        (project_id,scope,request_key,run_id,state,delivery,result,response_key,updated_at,dispatched_at,expected_completion_ms,recovery_strategy)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(project_id,scope,request_key) DO UPDATE SET
+          run_id=excluded.run_id,state=excluded.state,delivery=excluded.delivery,result=excluded.result,
+          response_key=excluded.response_key,updated_at=excluded.updated_at,
+          dispatched_at=COALESCE(excluded.dispatched_at,source_model_requests.dispatched_at),
+          expected_completion_ms=COALESCE(excluded.expected_completion_ms,source_model_requests.expected_completion_ms),
+          recovery_strategy=COALESCE(excluded.recovery_strategy,source_model_requests.recovery_strategy)
+        WHERE source_model_requests.run_id=excluded.run_id OR
+          (excluded.state='prepared' AND source_model_requests.state IN ('auto_retry_timeout','failed','settled'))`)
+        .run(projectId, scope, key, runId, state, delivery, result, backgroundKey, now(),
+          dispatchMetadata?.dispatchedAt ?? null, dispatchMetadata?.expectedCompletionMs ?? null, dispatchMetadata?.recoveryStrategy ?? null)
+      if (changed.changes !== 1) {
+        recordLateSourceRequest(projectId, scope, key, runId, state, delivery, result)
+        return false
+      }
       return true
     }
     // Only a background identity for THIS exact request permits re-entry to
@@ -436,7 +465,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
               else {
                 if (upgradingRepair && pendingEpoch) supersedeSourceRepairContract(pendingEpoch, scope, key, runId, [runId, ...completedStoryRuns], metric.request_id, repairUpgrade())
                 else if (!independentOrdinary && supersession && pendingEpoch) supersedeSourceCheckpoint(pendingEpoch, scope, key, runId, [runId, ...completedStoryRuns], metric.request_id, supersession)
-                if (!upsert('dispatched', 'unknown')) sourceRecoveryConflict('当前请求的派发身份已变化，已停止请求')
+                if (!upsert('dispatched', 'unknown', null, { dispatchedAt: Date.now(), expectedCompletionMs: estimateCompletionTime(args[3]?.name || '') })) sourceRecoveryConflict('当前请求的派发身份已变化，已停止请求')
                 const stamp = (db.prepare('SELECT updated_at FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as { updated_at: string }).updated_at
                 recordSourceDispatch(projectId, scope, key, runId, stamp, metric.request_id)
               }
@@ -508,10 +537,19 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     if (!boundary && !['script_source_normalize', 'script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') &&
       !/^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')) return
     const key = ledgerKey(digest([args[1], args[2], args[3]]), options.requestNamespace)
-    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
+    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
     let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])
-    const row = epoch ?? baseRow
+    let row = epoch ?? baseRow
     if (!row || row.run_id !== runId && (boundary || !completedStoryRuns.has(row.run_id))) return
+    if (row.state === 'dispatched' && !epoch && !row.response_key && smartRecoveryEnabled()) {
+      const decision = decideRecoveryStrategy({ dispatched_at: row.dispatched_at, expected_completion_ms: row.expected_completion_ms, state: row.state })
+      if (decision.strategy === 'auto_retry') {
+        const changed = db.prepare(`UPDATE source_model_requests
+          SET state='auto_retry_timeout', recovery_strategy='auto_retry', updated_at=?
+          WHERE project_id=? AND scope=? AND request_key=? AND state='dispatched'`).run(now(), projectId, scope, key)
+        if (changed.changes === 1) row = { ...row, state: 'auto_retry_timeout', recovery_strategy: 'auto_retry' }
+      }
+    }
     if (row.state === 'dispatched') throw Object.assign(new Error('上次原稿分析请求的受理结果未知，不能自动重新生成。'), { statusCode: 409, code: 'source_request_unknown', outcome_certainty: 'unknown' })
     if (row.state === 'completed' && row.delivery === 'completed' && row.result !== null) return row.result
   }

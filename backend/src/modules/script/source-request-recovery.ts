@@ -2,8 +2,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { db, now } from '../../infrastructure/database/db.js'
 import { sourceRepairReferencePolicy, type SourceRepairContractUpgrade, type SourceRepairUpgradeBinding } from './source-repair-request-identity.js'
+import { decideRecoveryStrategy, smartRecoveryEnabled } from './smart-recovery-decision.js'
 
-export type SourceRequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null; updated_at: string }
+export type SourceRequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null; updated_at: string;
+  dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
 export type SourceRequestBlocker = SourceRequestRow & { id: string; scope: string; request_key: string; epoch_id: string | null; local_request_id: string | null; upstream_request_id: string | null; identity_binding: 'native' | 'unbound' }
 export type SupersededSourceCheckpoint = { analysisBinding: string; reason: 'stale_quality_checkpoint'; checkpointHash: string; currentCheckpointHash: string }
 export type SourceRecoveryEpoch = SourceRequestRow & { id: string; action_id: string; project_id: string; scope: string; request_key: string; consumed_at: string | null; local_request_id: string | null; upstream_request_id: string | null }
@@ -94,6 +96,8 @@ export function sourceRequestBlockers(projectId: string, runIds: string[]): Sour
     const epoch = latestSourceRecoveryEpoch(projectId, base.scope, base.request_key, runs)
     const row = epoch ?? base
     if (epoch && epoch.state !== 'dispatched') continue
+    if (!epoch && smartRecoveryEnabled() && !base.response_key &&
+      decideRecoveryStrategy({ dispatched_at: base.dispatched_at, expected_completion_ms: base.expected_completion_ms, state: base.state }).strategy === 'auto_retry') continue
     // A native accepted Responses identity retains the existing exact GET path.
     const responseScope = epoch ? base.scope + ':epoch:' + epoch.id : base.scope
     const responses = row.response_key ? db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').all(projectId, responseScope, row.response_key)
