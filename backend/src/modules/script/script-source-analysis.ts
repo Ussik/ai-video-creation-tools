@@ -45,7 +45,9 @@ import { scriptSourceVersion, sourceAnalysisGeneration, sourceAnalysisRequestIde
 import { sourceAnalysisConfigurationHash, sourceRevisionMapReuse } from './script-source-revision-reuse.js'
 import { persistScriptSourceProposalBase, planScriptSourceProposalReuse } from './script-source-proposal-reuse.js'
 import { validScriptSourceMapReuseState } from './script-source-map-reuse.js'
-import { analysisRunExists, createAnalysisRun, createSourceRevision, ensureAnalysisTask, initSourceAnalysisTaskLedger,
+import { analysisRunExists, analysisTaskId, createAnalysisRun, createSourceRevision, ensureAnalysisTask, initSourceAnalysisTaskLedger,
+  currentAnalysisAttempt, recordModelAttemptDispatch, recordModelAttemptState, saveResponseArtifact,
+  bindModelAttemptResponseKey,
   updateAnalysisRunStatus, updateAnalysisTaskStatus } from './source-analysis-task-ledger.js'
 export { scriptSourceVersion } from './script-source-identity.js'
 import { synthesizeSourceStory, validateSourceStory } from './script-source-story.js'
@@ -726,9 +728,11 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       updateAnalysisRunStatus(state.id, state.status)
       for (const task of state.story_work?.tasks || []) {
         if (!task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
-        ensureAnalysisTask({ runId: state.id, taskKey: task.key, kind: task.key.split(':')[0] || 'story',
+        if (!analysisTaskId(state.id, task.key)) ensureAnalysisTask({ runId: state.id, taskKey: task.key, kind: task.key.split(':')[0] || 'story',
           input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
-        const status = task.result !== undefined ? 'ready' : task.execution?.status === 'running' ? 'running'
+        const hasSavedResponse = typeof task.output_candidate?.checkpoint.raw === 'string' || typeof task.output_candidate?.checkpoint.correction?.raw === 'string'
+        const unknownResponse = task.failure?.code === 'source_request_unknown' || task.output_candidate?.checkpoint.initial_started !== undefined && !hasSavedResponse
+        const status = task.result !== undefined ? 'ready' : unknownResponse ? 'unknown' : hasSavedResponse ? 'response_ready' : task.execution?.status === 'running' ? 'running'
           : task.execution?.status === 'blocked' ? 'blocked' : task.failure?.code === 'source_request_unknown' ? 'unknown'
             : task.failure ? 'retryable' : 'pending'
         updateAnalysisTaskStatus(state.id, task.key, status)
@@ -812,6 +816,39 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       }
       const recoverGenerate = sourceModelRecovery(projectId, state.id, sourceAnalysisRequestIdentity(state, configurationHash), taskGenerate,
         { completedStoryRunIds: state.story_response_run_ids, ...(staleRepair ? { supersededCheckpoint: staleRepair } : {}),
+          onLedgerDispatch: details => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId) recordModelAttemptDispatch(attemptId, { sourceScope: details.scope, sourceRequestKey: details.requestKey,
+              ...(details.responseKey ? { responseKey: details.responseKey } : {}), ...(details.providerRequestId ? { providerRequestId: details.providerRequestId } : {}), delivery: 'unknown' })
+          },
+          onLedgerResponseKey: responseKey => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId) bindModelAttemptResponseKey(attemptId, responseKey)
+          },
+          onLedgerMetrics: details => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId && details.outputStarted) recordModelAttemptState(attemptId, 'output_started', {
+              ...(details.providerRequestId ? { provider_request_id: details.providerRequestId } : {}), ...(details.delivery ? { delivery: details.delivery } : {}), reconciled: true })
+          },
+          onLedgerSettled: details => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId) recordModelAttemptState(attemptId, details.unknown ? 'unknown' : !details.sent && ['not_sent', 'rejected'].includes(details.delivery) ? 'failed' : 'settled', { delivery: details.delivery,
+              ...(details.unknown ? { reason: 'provider result requires reconciliation' } : {}) })
+          },
+          onLedgerPartial: (payload, delivery) => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId) saveResponseArtifact({ attemptId, payload, complete: false, delivery, reconciled: true })
+          },
+          onLedgerComplete: (payload, identity) => {
+            const attemptId = currentAnalysisAttempt()
+            if (attemptId) {
+              recordModelAttemptState(attemptId, 'completed', { reconciled: true, delivery: 'completed',
+                source_scope: identity.scope, source_request_key: identity.requestKey,
+                ...(identity.responseKey ? { response_key: identity.responseKey } : {}),
+                ...(identity.providerRequestId ? { provider_request_id: identity.providerRequestId } : {}) })
+              saveResponseArtifact({ attemptId, payload, complete: true, delivery: 'completed', reconciled: true })
+            }
+          },
           ...(state.controlled_recovery ? { requestNamespace: state.controlled_recovery.authorization_id,
             onControlledDispatch: request => {
               const row = one<Row>('SELECT * FROM script_source_analyses WHERE project_id=?', projectId)
