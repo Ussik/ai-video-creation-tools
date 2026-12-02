@@ -27,7 +27,8 @@ The analyzer creates a source revision and a run before queueing. Directory
 pages are mirrored from the existing analysis state into `analysis_tasks` and
 are now the Phase D-1 vertical slice together with the `overview` story task.
 Timeline/event tasks are the Phase D-2 vertical slice. Thread and uncertainty
-tasks are the Phase D-3 vertical slice. These task kinds keep
+tasks are the Phase D-3 vertical slice. Fact verification and supplement tasks
+are the Phase D-4 vertical slice. These task kinds keep
 versioned task inputs, create a ledger attempt before a model call, and carry
 the attempt through the existing `sourceModelRecovery`
 dispatch callback. Provider request identity, source scope/request key,
@@ -47,9 +48,12 @@ loop for `overview` and `directory:*` tasks. Phase D-2 closes it for
 path. Phase D-3 closes the durable loop for `threads:*` and `uncertainties:*`,
 including evidence expansion, cross-range transfer, and local correction
 identities. `characters:*` and `characters_merge:*` retain the Phase C
-implementation and behavior. `fact_verify` and `fact_supplement` remain on
-the old execution path. Legacy snapshots remain readable and are not deleted
-during this migration.
+implementation and behavior. Phase D-4 closes the durable loop for
+`fact_verify:*` and `fact_supplement:*` tasks. Fact supplements remain
+admissible only for verified source gaps and cannot overwrite fact verification
+artifacts. Legacy snapshots and `source_model_requests` remain readable and
+continue as fallback and consistency-observation boundaries. No legacy path is
+removed in this phase.
 
 ## Rollout and rollback
 
@@ -60,15 +64,17 @@ character-task vertical slice. Phase D-1 migrated overview and directory pages
 using the same ledger and kept the old snapshot as the fallback. Phase D-2
 migrates timeline/event tasks using the same ledger and keeps the old snapshot
 as the fallback. Phase D-3 migrates threads and uncertainties using the same
-ledger while retaining their snapshot fallback. Later phases migrate fact
-verification. Removing the
+ledger while retaining their snapshot fallback. Phase D-4 migrates fact
+verification and supplements using the same ledger while retaining legacy fact
+snapshots and source request recovery. Removing the
 legacy path requires an explicit consistency observation period and is outside
 this PR.
 
 ## Verification
 
-Synthetic temporary-SQLite ledger tests cover thread and uncertainty task
-completion and cross-run replay, timeline task completion,
+Synthetic temporary-SQLite ledger tests cover fact verification and supplement
+completion with evidence gating, thread and uncertainty task completion and
+cross-run replay, timeline task completion,
 cross-run replay, task input versions, attempt numbering, provider identity
 linkage, complete and partial responses, validation failure followed by a new
 validator version, unknown dispatch protection, sibling isolation, and expired
@@ -83,3 +89,11 @@ baseline failures. The broader source-analysis control and extraction suites
 also retain their pre-existing failures on that same baseline. The legacy
 `script-source-part-candidate-recovery` suite has five baseline failures on
 that commit, all in old snapshot candidate replay cases.
+
+When fact checkpoints appear before the planned story tasks in a saved
+snapshot, plan matching skips those independently scheduled entries. This
+preserves the selected fact batch's retry round and keeps its replacement
+request distinct from the original completed response. The explicit retry
+test completes on the requested run with `automatic_retry_attempt` at 0.
+All 13 `script-source-analysis-no-review-gate` tests pass on Phase D-4 and the
+D-3 base `8796963ebd1db2d5d1908005e5d0c3fb490e65f2`.

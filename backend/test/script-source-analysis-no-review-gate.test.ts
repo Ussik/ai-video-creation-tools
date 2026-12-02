@@ -159,6 +159,7 @@ test('one retry clears proven unsent siblings and replaces a malformed event bat
     const ready = await terminal(source.project_id)
     assert.equal(ready.status, 'ready', ready.error || '')
     assert.equal(ready.automatic_retry_attempt, 0)
+    assert.equal(ready.id, retried.json().id, 'the explicit retry run must finish without an automatic continuation')
     assert.equal(directoryCalls, 1)
     assert.equal(storyCalls, 7)
     assert.deepEqual(ready.sections, stopped.sections)
