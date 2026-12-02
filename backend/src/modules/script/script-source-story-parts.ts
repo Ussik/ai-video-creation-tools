@@ -386,6 +386,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     signal.throwIfAborted()
     let saved = checkpoint.tasks.find(item => item?.key === task.key)
     if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved); persist() }
+    const archiveCandidate = () => {
+      const candidate = saved.output_candidate
+      if (!candidate) return
+      saved.retry_history = [...(saved.retry_history || []), {
+        candidate: structuredClone(candidate.checkpoint), message: saved.failure?.message, code: saved.failure?.code,
+      }].slice(-8)
+    }
     // An explicit extraction recovery must issue a fresh request for pending
     // tasks. Include the round only for tasks without a validated result so
     // completed siblings keep their original replay identity.
@@ -469,7 +476,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       ? !!scoped && saved.context.input_hash === scoped.context_hash
       : saved.context.strategy === 'whole-source-v1' && compatibleFullContext &&
         (saved.result !== undefined || !saved.context.fallback_from_hash || saved.context.fallback_from_hash === scoped?.context_hash))
-    if (!compatible) { delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist() }
+    if (!compatible) {
+      if (deliveryUnknown(saved)) throw pendingRequest()
+      archiveCandidate()
+      delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist()
+    }
     let useScoped = !!scoped && (saved.context?.strategy === 'character-evidence-v1' || !saved.context && saved.result === undefined)
     let value: Result | undefined
     if (saved.result !== undefined) {
@@ -639,8 +650,19 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         } catch { /* Try the next immutable candidate, then use normal recovery. */ }
       }
     }
+    let limitedResponse: TextOutputLimitError | undefined
     if (!value && (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
+      if (retained?.checkpoint.input_hash && !deliveryUnknown(saved)) {
+        const input = requestInput(useScoped, retained)
+        const request = initialStructuredOutputRequest(`script_source_story_${task.kind}`, input.wireSchema, input.prompt)
+        if (retained.checkpoint.input_hash !== request.input_hash) {
+          archiveCandidate()
+          retained.checkpoint = {}
+          delete saved.failure
+          persist()
+        }
+      }
       const candidates = retained ? [retained] : []
       // An old buggy continuation could replace a complete candidate with an
       // empty diagnosed request. Probe only the code-owned original prompt,
@@ -699,6 +721,15 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         } catch (issue) {
           signal.throwIfAborted()
           failure = issue
+        }
+        if (failure instanceof TextOutputLimitError) {
+          limitedResponse = failure
+          if (replayAttempt === 1) delete candidate.checkpoint.initial_started
+          else { archiveCandidate(); candidate.checkpoint = {} }
+          saved.output_candidate = candidate
+          persist()
+          if (localValidationOnly) throw pendingRequest()
+          break
         }
         if (candidate.checkpoint.raw !== undefined) {
           candidate.replay_version = sourceStoryReplayVersion
@@ -801,6 +832,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             })
             return validatePart(task, envelope(items), state, evidence, tasks)
           }
+          if (limitedResponse && !useScoped && task.kind !== 'overview') return pageList(limitedResponse.partialText)
+          if (limitedResponse && task.kind === 'overview') throw limitedResponse
           const request = async (local: boolean): Promise<Result> => {
             if (!local && saved!.output_checkpoint && task.kind !== 'overview') return pageList()
             let scopeRequired: CharacterScopeRequired | undefined
@@ -879,6 +912,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                 }
                 if (scopeRequired) throw scopeRequired
                 if (error instanceof TextOutputLimitError && task.kind !== 'overview') {
+                  if (retained.checkpoint.correction_started && !retained.checkpoint.correction) {
+                    archiveCandidate()
+                    retained.checkpoint = {}
+                    persist()
+                  }
                   if (local) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
                   return pageList(error.partialText)
                 }
@@ -888,7 +926,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             return local ? { characters: (output as z.infer<typeof charactersSchema>).characters } : output
           }
           if (!useScoped) return request(false)
-          try { return await request(true) }
+          try {
+            if (limitedResponse) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
+            return await request(true)
+          }
           catch (error) {
             stepSignal.throwIfAborted()
             if (!(error instanceof CharacterScopeRequired)) throw error

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { db, now } from '../../infrastructure/database/db.js'
+import { sourceAttemptResponseScope } from './source-story-request-attempts.js'
 import { sourceRepairReferencePolicy, type SourceRepairContractUpgrade, type SourceRepairUpgradeBinding } from './source-repair-request-identity.js'
-import { decideRecoveryStrategy, smartRecoveryEnabled } from './smart-recovery-decision.js'
 
 export type SourceRequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null; updated_at: string;
   dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
@@ -90,22 +90,20 @@ export function frozenSourceRequest(projectId: string, scope: string, key: strin
 export function sourceRequestBlockers(projectId: string, runIds: string[]): SourceRequestBlocker[] {
   if (!exists('source_model_requests')) return []
   const runs = [...new Set(runIds)].filter(Boolean)
-  const original = (db.prepare("SELECT * FROM source_model_requests WHERE project_id=? AND state='dispatched'").all(projectId) as Array<SourceRequestRow & { scope: string; request_key: string }>).filter(row => runs.includes(row.run_id) || !!latestSourceRecoveryEpoch(projectId, row.scope, row.request_key, runs))
+  const original = (db.prepare("SELECT * FROM source_model_requests WHERE project_id=? AND state IN ('dispatched','auto_retry_timeout')").all(projectId) as Array<SourceRequestRow & { scope: string; request_key: string }>).filter(row => runs.includes(row.run_id) || !!latestSourceRecoveryEpoch(projectId, row.scope, row.request_key, runs))
   const result: SourceRequestBlocker[] = []
   for (const base of original) {
     const epoch = latestSourceRecoveryEpoch(projectId, base.scope, base.request_key, runs)
     const row = epoch ?? base
     if (epoch && epoch.state !== 'dispatched') continue
-    if (!epoch && smartRecoveryEnabled() && !base.response_key &&
-      decideRecoveryStrategy({ dispatched_at: base.dispatched_at, expected_completion_ms: base.expected_completion_ms, state: base.state }).strategy === 'auto_retry') continue
     // A native accepted Responses identity retains the existing exact GET path.
-    const responseScope = epoch ? base.scope + ':epoch:' + epoch.id : base.scope
+    const responseScope = epoch ? base.scope + ':epoch:' + epoch.id : sourceAttemptResponseScope(projectId, base.scope, base.request_key)
     const responses = row.response_key ? db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').all(projectId, responseScope, row.response_key)
-      : db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=?').all(projectId, responseScope)
+      : []
     if ((responses as Array<{ payload: string }>).some(item => { try { const value = JSON.parse(item.payload); return value.state === 'accepted' && typeof value.id === 'string' && /^resp_[a-zA-Z0-9_-]+$/.test(value.id) } catch { return false } })) continue
     const links = !epoch && exists('source_request_dispatch_links') ? db.prepare('SELECT local_request_id,upstream_request_id FROM source_request_dispatch_links WHERE project_id=? AND scope=? AND request_key=? AND run_id=? AND source_updated_at=?').all(projectId, base.scope, base.request_key, base.run_id, base.updated_at) as Array<{ local_request_id: string; upstream_request_id: string | null }> : []
     const link = epoch?.local_request_id ? epoch : links.length === 1 ? links[0] : undefined
-    const entry = { ...row, scope: base.scope, request_key: base.request_key, epoch_id: epoch?.id ?? null,
+    const entry = { ...row, state: 'dispatched', scope: base.scope, request_key: base.request_key, epoch_id: epoch?.id ?? null,
       local_request_id: link?.local_request_id ?? null, upstream_request_id: link?.upstream_request_id ?? null,
       identity_binding: link ? 'native' as const : 'unbound' as const }
     result.push({ ...entry, id: sourceRecoveryDigest(entry) })

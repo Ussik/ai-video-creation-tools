@@ -33,6 +33,8 @@ export class CompletedOutputReplayMiss extends Error {
   /** A local lookup miss describes unfinished work, never delivery evidence. */
   readonly code = 'source_local_model_required'
 }
+/** A recovery reader has verified that this exact marked attempt settled. */
+export class SettledOutputReplayMiss extends CompletedOutputReplayMiss {}
 /** Private complete outputs only. Correction envelopes stay bound to the exact
  * prompt/contract and are replayed locally after a process interruption. */
 type OutputPersistence = StructuredOutputPersistence
@@ -496,6 +498,12 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       const localDenied = isLocalModelAdmissionDenied(error, intent)
       const providerNotSent = delivery === 'not_sent' && !structuredDispatchMayHaveSent(intent)
       const activeMarker = correction ? checkpoint?.correction_started : checkpoint?.initial_started
+      if (checkpoint && options.completedOnly && intent && error instanceof SettledOutputReplayMiss &&
+        activeMarker?.intent_id === intent.intent_id) {
+        if (correction) delete checkpoint.correction_started
+        else delete checkpoint.initial_started
+        persistCheckpoint()
+      }
       const sameAttempt = !options.completedOnly && (!intent || checkpoint?.input_hash === intent.initial_input_hash &&
         activeMarker?.intent_id === intent.intent_id && activeMarker.input_hash === intent.input_hash)
       const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&

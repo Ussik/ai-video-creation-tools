@@ -55,6 +55,7 @@ import { createSourceStoryDispatchGrant, sourceStoryDispatchAuthorized, sourceQu
   sourceRepairDispatchAuthorized, sourceRepairCorrectionDispatchAuthorized, sourceQualityRoundConfirmation,
   confirmSourceQualityRound } from './script-source-ordinary-dispatch.js'
 import { sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
+import { sourceStoryWireKey } from './source-story-request-attempts.js'
 import { sourceRequestBlockers } from './source-request-recovery.js'
 import { controlledSourceDispatchStep, withControlledSourceWorkflow } from './source-controlled-runtime.js'
 import { prepareSourceWork, sourceAnalysisRecoveryCheckpoints, sourceAnalysisResume, sourceAnalysisStepLabel } from './script-source-checkpoints.js'
@@ -784,8 +785,10 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
           context = { document: latestDocument, state: latest,
             configuration_hash: sourceAnalysisConfigurationHash(configurationFor(latest)), local_active: true,
             current_run_unknown: (!latest.story_work || hasFailedSourceStoryDispatch(latest)) &&
-              sourceRequestBlockers(projectId, [state.id]).some(item => item.run_id === state.id && item.request_key !== requestKey &&
-                !activeRequests.has(item.request_key)) }
+              sourceRequestBlockers(projectId, [state.id]).some(item => {
+                const wireKey = sourceStoryWireKey(projectId, item.scope, item.request_key)
+                return item.run_id === state.id && wireKey !== requestKey && !activeRequests.has(wireKey)
+              }) }
         } catch { return false }
         if (context.current_run_unknown) throw Object.assign(new Error('同轮其他分析请求已中断且最终结果未知，已停止新请求；请先核对该请求。'), {
           statusCode: 409, code: 'source_request_sibling_pending', failure_stage: 'recovery', delivery: 'not_sent', retryable: false,

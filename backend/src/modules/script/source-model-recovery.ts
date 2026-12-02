@@ -3,7 +3,7 @@ import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { db, now } from '../../infrastructure/database/db.js'
 import { withTextResponseRecovery, type BackgroundResponse } from '../../infrastructure/providers/text-background.js'
 import { currentModelRequestContext, withModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
-import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
+import { TextOutputLimitError, TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { currentStructuredDispatchIntent, protectStructuredDispatchIntent, type StructuredDispatchIntent } from '../generation/model-request-admission.js'
 import { initSourceModelAdmission, recordSourceModelAdmission, sourceModelAdmissionDenied } from './source-model-admission.js'
 export { sourceModelAdmissionFact, applyTrustedNotSentToCheckpoint } from './source-model-admission.js'
@@ -16,14 +16,46 @@ import { currentInitialSourceRepairRequest, currentDerivedSourceRepairCorrection
 import type { SourceAnalyzer } from './script-source-analysis.js'
 import { currentInitialSourceStoryRequest, currentInitialSourceQualityRequest, currentDerivedSourceCorrectionRequest,
   type InitialSourceStoryRequest, type InitialSourceQualityRequest, type DerivedSourceCorrectionRequest } from './source-story-dispatch-identity.js'
-import { decideRecoveryStrategy, estimateCompletionTime, smartRecoveryEnabled } from './smart-recovery-decision.js'
+import { estimateCompletionTime } from './smart-recovery-decision.js'
 import { addRequestRecoveryFields } from '../../infrastructure/database/request-recovery-migration.js'
+import { initSourceStoryRequestAttempts, isSourceStoryPartContract, readSourceStoryResponse, recordSourceStoryAttempt,
+  sourceStoryAttemptKeys, sourceStoryAttemptMatchesTask, sourceStoryOutputLimit, sourceStoryTaskAttemptKeys } from './source-story-request-attempts.js'
+import { SettledOutputReplayMiss } from '../generation/model-output.js'
 
 type RequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null;
   dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
 const digest = (value: unknown) => createHash('sha256').update(canonicalAiValue(value)).digest('hex')
 const requestScope = (identity: unknown, namespace?: string) => digest(namespace ? { identity, controlled_recovery: namespace } : identity)
 const ledgerKey = (base: string, namespace?: string) => namespace ? digest(['source-controlled-request-v1', namespace, base]) : base
+const storyTaskKey = () => currentInitialSourceStoryRequest()?.task_key ?? currentModelRequestContext()?.resultDetails?.task_key
+const readRequest = (projectId: string, scope: string, key: string) => db.prepare(`SELECT state,run_id,result,delivery,
+  response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?`)
+  .get(projectId, scope, key) as RequestRow | undefined
+
+function storyAttemptForRun(projectId: string, scope: string, wireKey: string, runs: string[]) {
+  const keys = sourceStoryAttemptKeys(projectId, scope, wireKey)
+  const intent = currentStructuredDispatchIntent()
+  const links = intent ? db.prepare(`SELECT DISTINCT request_key FROM source_model_admission_events
+    WHERE project_id=? AND scope=? AND intent_id=? AND input_hash=? AND phase=? AND outcome='dispatched'`)
+    .all(projectId, scope, intent.intent_id, intent.input_hash, intent.phase) as Array<{ request_key: string }> : []
+  for (const key of keys) {
+    if (links.length && !links.some(link => link.request_key === key)) continue
+    if (!sourceStoryAttemptMatchesTask(projectId, scope, key, storyTaskKey())) continue
+    const row = latestSourceRecoveryEpoch(projectId, scope, key, runs) ?? readRequest(projectId, scope, key)
+    if (!row || !runs.includes(row.run_id)) continue
+    if (links.length === 1 && (row.state === 'failed' || row.state === 'settled' && row.result === null &&
+      ['not_sent', 'rejected', 'completed'].includes(row.delivery))) {
+      throw new SettledOutputReplayMiss('上次模型请求已结束，可按当前任务继续')
+    }
+    return row
+  }
+}
+
+function sourceUnknownRequest(): never {
+  throw Object.assign(new Error('上次原稿分析请求的受理结果未知，不能自动重新生成。'), {
+    statusCode: 409, code: 'source_request_unknown', outcome_certainty: 'unknown', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
+  })
+}
 
 /** A completed recovery can outlive its analysis run. Read only the latest
  * epoch for the exact directory request, keeping the original ledger intact. */
@@ -49,6 +81,7 @@ export function initSourceModelRecovery() {
   const columns = db.prepare('PRAGMA table_info(source_model_requests)').all() as Array<{ name: string }>
   if (!columns.some(column => column.name === 'response_key')) db.exec('ALTER TABLE source_model_requests ADD COLUMN response_key TEXT')
   addRequestRecoveryFields(db)
+  initSourceStoryRequestAttempts()
   initSourceRequestRecovery()
   initSourceModelAdmission()
 }
@@ -89,6 +122,11 @@ export function sourceModelCompletedReader(projectId: string, runId: string, ide
     args[4].throwIfAborted()
     if (!isSourceAnalysisContract(args[3]?.name)) return
     const baseKey = digest([args[1], args[2], args[3]]), key = ledgerKey(baseKey, requestNamespace)
+    if (isSourceStoryPartContract(args[3]?.name)) {
+      const row = storyAttemptForRun(projectId, scope, key, [runId, ...inherited])
+      if (row?.state === 'dispatched' || row?.state === 'auto_retry_timeout') sourceUnknownRequest()
+      return row && readSourceStoryResponse(row)
+    }
     const base = db.prepare('SELECT state,run_id,result,delivery FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?')
       .get(projectId, scope, key) as RequestRow | undefined
     const row = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...inherited]) ?? base
@@ -151,17 +189,17 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   const completedStoryRuns = new Set([...(options.completedStoryRunIds || []),
     ...(options.completedStoryRunId ? [options.completedStoryRunId] : [])])
   const recovery = {
-    read(key: string): BackgroundResponse | undefined {
-      const row = db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').get(projectId, scope, key) as { payload: string } | undefined
+    read(responseScope: string, key: string): BackgroundResponse | undefined {
+      const row = db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').get(projectId, responseScope, key) as { payload: string } | undefined
       if (!row) return
       const value = JSON.parse(row.payload) as BackgroundResponse
       if (!['creating', 'accepted'].includes(value.state) || value.id !== undefined && !/^resp_[a-zA-Z0-9_-]+$/.test(value.id)) throw Object.assign(new Error('原稿分析的上游响应身份损坏，已停止自动派发'), { statusCode: 409 })
       return value
     },
-    save(key: string, value?: BackgroundResponse) {
-      if (!value) { db.prepare('DELETE FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').run(projectId, scope, key); return }
+    save(responseScope: string, key: string, value?: BackgroundResponse) {
+      if (!value) { db.prepare('DELETE FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').run(projectId, responseScope, key); return }
       db.prepare(`INSERT INTO source_model_responses (project_id,scope,response_key,payload) VALUES (?,?,?,?)
-        ON CONFLICT(project_id,scope,response_key) DO UPDATE SET payload=excluded.payload`).run(projectId, scope, key, JSON.stringify(value))
+        ON CONFLICT(project_id,scope,response_key) DO UPDATE SET payload=excluded.payload`).run(projectId, responseScope, key, JSON.stringify(value))
     },
   }
   // A process reconstruction may consume the last complete upstream reply once.
@@ -169,15 +207,33 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   const delivered = new Set<string>()
   const wrapped: SourceAnalyzer = async (...args) => {
     args[4].throwIfAborted()
-    const baseKey = digest([args[1], args[2], args[3]]), key = ledgerKey(baseKey, options.requestNamespace)
+    const baseKey = digest([args[1], args[2], args[3]]), wireKey = ledgerKey(baseKey, options.requestNamespace)
+    const storyPart = isSourceStoryPartContract(args[3]?.name)
+    const taskKey = storyPart ? storyTaskKey() : undefined
+    const runs = [runId, ...completedStoryRuns]
+    let key = storyPart ? sourceStoryAttemptKeys(projectId, scope, wireKey)[0]! : wireKey
     const intent = currentStructuredDispatchIntent()
     let enteredProvider = false, completedDispatch = false, dispatchDenied = false, existingBarrier = false
     let cleanupUnsentBackground: (() => void) | undefined
     try {
     if (options.requestNamespace && !options.onControlledDispatch) sourceRecoveryConflict('独立恢复请求缺少本次授权的原子派发门禁，未发起请求')
-    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
+    const baseRow = readRequest(projectId, scope, key)
     let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])
     let row = epoch ?? baseRow
+    const correctionAttempt = currentModelRequestContext()?.operationStage === 'format_correction'
+    const priorPreparedKey = storyPart && !epoch && row?.state === 'prepared' && row.delivery === 'not_sent' &&
+      row.run_id !== runId && !row.response_key && !frozenSourceRequest(projectId, scope, key) ? key : undefined
+    if (storyPart && row && runs.includes(row.run_id) && (!epoch || !delivered.has(key)) &&
+      sourceStoryAttemptMatchesTask(projectId, scope, key, taskKey)) {
+      const result = readSourceStoryResponse(row)
+      if (result !== undefined) { delivered.add(key); return result }
+    }
+    if (storyPart && !epoch && baseRow && !frozenSourceRequest(projectId, scope, key) &&
+      (priorPreparedKey || baseRow.state === 'completed' && !correctionAttempt || baseRow.state === 'failed' ||
+        baseRow.state === 'settled' && ['not_sent', 'rejected', 'completed'].includes(baseRow.delivery))) {
+      key = digest(['source-story-request-attempt-v1', wireKey, key])
+      row = undefined
+    }
     if (!epoch && !delivered.has(key)) {
       const directoryReply = completedDirectoryRecovery(projectId, scope, key, baseRow, args[3]?.name)
       if (directoryReply !== undefined) {
@@ -185,16 +241,29 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         return directoryReply
       }
     }
-    if (row?.state === 'dispatched' && !row.response_key && smartRecoveryEnabled()) {
-      const decision = decideRecoveryStrategy({ dispatched_at: row.dispatched_at, expected_completion_ms: row.expected_completion_ms, state: row.state })
-      if (decision.strategy === 'auto_retry') {
-        console.log(`自动恢复: ${decision.reason}`)
-        const changed = db.prepare(`UPDATE source_model_requests
-          SET state='auto_retry_timeout', recovery_strategy='auto_retry', updated_at=?
-          WHERE project_id=? AND scope=? AND request_key=? AND state='dispatched'`).run(now(), projectId, scope, key)
-        if (changed.changes === 1) row = { ...row, state: 'auto_retry_timeout', recovery_strategy: 'auto_retry' }
+    if (row?.state === 'dispatched' || row?.state === 'auto_retry_timeout') {
+      existingBarrier = true
+      protectStructuredDispatchIntent(intent)
+      if (!row.response_key || row.state === 'auto_retry_timeout' || storyPart && !runs.includes(row.run_id)) sourceUnknownRequest()
+      const responseScope = epoch ? scope + ':epoch:' + epoch.id
+        : storyPart && key !== wireKey ? scope + ':story-attempt:' + key : scope
+      const saved = recovery.read(responseScope, row.response_key)
+      if (saved?.state !== 'accepted' || !saved.id) sourceUnknownRequest()
+    }
+    const assertNoUnresolvedStoryAttempt = () => {
+      if (!taskKey) return
+      const other = sourceStoryTaskAttemptKeys(projectId, scope, taskKey).find(attempt => {
+        if (attempt === key) return false
+        const prior = latestSourceRecoveryEpoch(projectId, scope, attempt, runs) ?? readRequest(projectId, scope, attempt)
+        return prior && runs.includes(prior.run_id) && ['dispatched', 'auto_retry_timeout'].includes(prior.state)
+      })
+      if (other) {
+        existingBarrier = true
+        protectStructuredDispatchIntent(intent)
+        sourceUnknownRequest()
       }
     }
+    assertNoUnresolvedStoryAttempt()
     // A failed row is an explicitly terminated attempt. Its delivery records
     // how far that previous attempt got, not whether this attempt was sent.
     existingBarrier = row?.state === 'dispatched' || !!row && row.state !== 'failed' &&
@@ -204,7 +273,6 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     // initial quality-repair reply. Correction prompts and quality-repair
     // structure patches remain new work; all replies still require the same
     // scope and request identity and pass the caller's full validation again.
-    const storyPart = /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')
     const inheritedStory = row !== undefined && completedStoryRuns.has(row.run_id) &&
       (['script_source_normalize', 'script_source_map', 'script_source_map_page', 'script_source_story', 'script_source_story_structure_repair'].includes(args[3]?.name || '') ||
         ['script_source_quality_repair', 'script_source_quality_repair_batch'].includes(args[3]?.name || '') && !args[2].includes('\n【一次格式修正】\n') &&
@@ -299,12 +367,14 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         // A correction's original bytes must be an ordinary complete dispatch,
         // not an unknown request or a dedicated recovery response.
         if (frozenSourceRequest(projectId, scope, ledgerKey(derived.initial_request_key, options.requestNamespace))) return false
-        const initial = db.prepare('SELECT state,run_id,result,delivery FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?')
-          .get(projectId, scope, ledgerKey(derived.initial_request_key, options.requestNamespace)) as RequestRow | undefined
+        const initialWire = ledgerKey(derived.initial_request_key, options.requestNamespace)
+        const initialKey = storyPart ? sourceStoryAttemptKeys(projectId, scope, initialWire)[0]! : initialWire
+        const initial = readRequest(projectId, scope, initialKey)
+        if (frozenSourceRequest(projectId, scope, initialKey)) return false
         if (!initial || initial.state !== 'completed' || initial.delivery !== 'completed' || initial.result === null ||
           createHash('sha256').update(initial.result).digest('hex') !== derived.initial_response_hash ||
           !db.prepare('SELECT 1 FROM source_request_dispatch_links WHERE project_id=? AND scope=? AND request_key=? AND run_id=?')
-            .get(projectId, scope, ledgerKey(derived.initial_request_key, options.requestNamespace), initial.run_id)) return false
+            .get(projectId, scope, initialKey, initial.run_id)) return false
         return repairCorrection ? options.ordinaryRepairCorrectionDispatch!(repairCorrectionProof!, initial.run_id) === true
           : options.ordinaryCorrectionDispatch!(correctionProof!, initial.run_id) === true
       }
@@ -327,11 +397,6 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         statusCode: 409, code: 'source_request_sibling_pending', failure_stage: 'recovery', delivery: 'not_sent', retryable: false,
       })
       return (otherPending || repairInitialGate || repairCorrectionGate) && independent
-    }
-    if (differsFromPending && storyPart && row?.state === 'completed' && row.delivery === 'completed' && row.result !== null &&
-      (row.run_id === runId || completedStoryRuns.has(row.run_id)) && !delivered.has(key)) {
-      delivered.add(key)
-      return row.result
     }
     // A genuine same-finding protocol upgrade retains its existing strict
     // recovery path. Marked ordinary finding work requires its own grant even
@@ -357,6 +422,9 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       epoch = { ...epoch, run_id: runId }; row = epoch
     }
     const parent = currentModelRequestContext()
+    const ownerRun = storyPart && !epoch && row?.state === 'dispatched' ? row.run_id : runId
+    const backgroundScope = epoch ? scope + ':epoch:' + epoch.id
+      : storyPart && key !== wireKey ? scope + ':story-attempt:' + key : scope
     let backgroundKey = row?.response_key || null, backgroundPending = false
     let ownedRequestId: string | null = null
     const createdBackgrounds = new Map<string, { scope: string; payload: string }>()
@@ -379,6 +447,8 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         return changed.changes === 1
       }
       if (frozenSourceRequest(projectId, scope, key)) { recordLateSourceRequest(projectId, scope, key, runId, state, delivery, result); return false }
+      if (storyPart && !completedDispatch && row?.state !== 'dispatched' && state !== 'prepared' && state !== 'dispatched' &&
+        readRequest(projectId, scope, key)?.state !== 'prepared') return false
       const changed = db.prepare(`INSERT INTO source_model_requests
         (project_id,scope,request_key,run_id,state,delivery,result,response_key,updated_at,dispatched_at,expected_completion_ms,recovery_strategy)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -388,10 +458,12 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           dispatched_at=COALESCE(excluded.dispatched_at,source_model_requests.dispatched_at),
           expected_completion_ms=COALESCE(excluded.expected_completion_ms,source_model_requests.expected_completion_ms),
           recovery_strategy=COALESCE(excluded.recovery_strategy,source_model_requests.recovery_strategy)
-        WHERE source_model_requests.run_id=excluded.run_id OR
-          (excluded.state='prepared' AND source_model_requests.state IN ('auto_retry_timeout','failed','settled'))`)
-        .run(projectId, scope, key, runId, state, delivery, result, backgroundKey, now(),
-          dispatchMetadata?.dispatchedAt ?? null, dispatchMetadata?.expectedCompletionMs ?? null, dispatchMetadata?.recoveryStrategy ?? null)
+        WHERE (source_model_requests.run_id=excluded.run_id AND
+          (?=0 OR source_model_requests.state IN ('prepared','dispatched') AND excluded.state<>'prepared')) OR
+          (?=0 AND excluded.state='prepared' AND source_model_requests.state IN ('failed','settled'))`)
+        .run(projectId, scope, key, ownerRun, state, delivery, result, backgroundKey, now(),
+          dispatchMetadata?.dispatchedAt ?? null, dispatchMetadata?.expectedCompletionMs ?? null, dispatchMetadata?.recoveryStrategy ?? null,
+          Number(storyPart), Number(storyPart))
       if (changed.changes !== 1) {
         recordLateSourceRequest(projectId, scope, key, runId, state, delivery, result)
         return false
@@ -403,7 +475,8 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     const requestRecovery = {
       read(responseKey: string) {
         if (epoch && !sourceRecoveryEpochCurrent({ ...epoch, run_id: runId })) sourceRecoveryConflict('恢复许可已变化，不能沿用原执行查询后台响应')
-        const value = epoch ? (() => { const saved = db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').get(projectId, scope + ':epoch:' + epoch.id, responseKey) as { payload: string } | undefined; return saved ? JSON.parse(saved.payload) as BackgroundResponse : undefined })() : recovery.read(responseKey)
+        if (row?.state === 'dispatched' && row.response_key !== responseKey) sourceUnknownRequest()
+        const value = recovery.read(backgroundScope, responseKey)
         if (value) { existingBarrier = true; protectStructuredDispatchIntent(intent) }
         if (value && (!['creating', 'accepted'].includes(value.state) || value.id !== undefined && !/^resp_[a-zA-Z0-9_-]+$/.test(value.id))) sourceRecoveryConflict('原稿分析的上游响应身份损坏，已停止自动派发')
         backgroundPending = !!value
@@ -418,17 +491,14 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         return value
       },
       save(responseKey: string, value?: BackgroundResponse) {
-        const responseScope = epoch ? scope + ':epoch:' + epoch.id : scope
+        const responseScope = backgroundScope
         const previous = value?.state === 'creating' ? db.prepare('SELECT payload FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?')
           .get(projectId, responseScope, responseKey) : undefined
         backgroundPending = !!value
         if (value) backgroundKey = responseKey
-        if (epoch) {
-          if (!sourceRecoveryEpochCurrent({ ...epoch, run_id: runId })) return
-          const responseScope = scope + ':epoch:' + epoch.id
-          if (!value) db.prepare('DELETE FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?').run(projectId, responseScope, responseKey)
-          else db.prepare('INSERT INTO source_model_responses (project_id,scope,response_key,payload) VALUES (?,?,?,?) ON CONFLICT(project_id,scope,response_key) DO UPDATE SET payload=excluded.payload').run(projectId, responseScope, responseKey, JSON.stringify(value))
-        } else if (!frozenSourceRequest(projectId, scope, key)) recovery.save(responseKey, value)
+        if (epoch ? sourceRecoveryEpochCurrent({ ...epoch, run_id: runId }) : !frozenSourceRequest(projectId, scope, key)) {
+          recovery.save(responseScope, responseKey, value)
+        }
         if (value?.state === 'accepted' && value.id) {
           existingBarrier = true; protectStructuredDispatchIntent(intent)
           backgroundKey = responseKey
@@ -439,7 +509,23 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         else if (!value || value.state === 'accepted') createdBackgrounds.delete(responseKey)
       },
     }
-    if (!epoch && (!row || row.state !== 'dispatched')) upsert('prepared', 'not_sent')
+    if (!epoch && (!row || row.state !== 'dispatched')) {
+      if (!storyPart) upsert('prepared', 'not_sent')
+      else db.transaction(() => {
+        if (row?.state === 'prepared' && row.run_id === runId) {
+          recordSourceStoryAttempt(projectId, scope, key, wireKey, taskKey)
+          return
+        }
+        if (priorPreparedKey) {
+          const changed = db.prepare(`UPDATE source_model_requests SET state='settled',updated_at=?
+            WHERE project_id=? AND scope=? AND request_key=? AND run_id=? AND state='prepared' AND delivery='not_sent' AND response_key IS NULL`)
+            .run(now(), projectId, scope, priorPreparedKey, baseRow!.run_id)
+          if (changed.changes !== 1) sourceRecoveryConflict('原未发送请求的准备身份已变化，已停止请求')
+        }
+        if (!upsert('prepared', 'not_sent')) sourceRecoveryConflict('当前请求的准备身份已变化，已停止请求')
+        recordSourceStoryAttempt(projectId, scope, key, wireKey, taskKey)
+      }).immediate()
+    }
     let enteredRecovery = false, blockedDispatch = false
     const scopedRecovery = { ...requestRecovery, read(key: string) { enteredRecovery = true; return requestRecovery.read(key) } }
     const upgradingRepair = !!differsFromPending && !independentOrdinary && !(supersession && args[3]?.name === 'script_source_quality')
@@ -450,11 +536,12 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         if (metric.kind !== 'transport') {
           try {
             db.transaction(() => {
+              assertNoUnresolvedStoryAttempt()
               blockSibling(independentOrdinary)
               // This callback must finish synchronously before the provider
               // can POST. A rejection rolls back this attempt's journal and
               // permit consumption together, without settling another owner.
-              if (row?.state === 'dispatched' && !enteredRecovery) throw Object.assign(new Error('上次原稿分析请求的受理结果未知，不能自动重新生成。'), { statusCode: 409, code: 'source_request_unknown', outcome_certainty: 'unknown' })
+              if (row?.state === 'dispatched' && (storyPart || !enteredRecovery)) sourceUnknownRequest()
               const live = epoch ? undefined : db.prepare('SELECT state,delivery FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as { state: string; delivery: string } | undefined
               if (live?.state === 'dispatched' && !(dispatched && ['not_sent', 'rejected'].includes(delivery))) {
                 existingBarrier = true; protectStructuredDispatchIntent(intent)
@@ -500,7 +587,9 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         const terminated = !args[4].aborted && !blockedDispatch && parent?.policy.readOnly !== false &&
           !['tool', 'paid'].includes(parent?.policy.recovery || '') && isSourceAnalysisContract(args[3]?.name) &&
           issue instanceof TextProviderError && issue.retryable && issue.responseTerminated
-        if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
+        if (storyPart && issue instanceof TextOutputLimitError && !blockedDispatch) {
+          if (!upsert('settled', 'completed', sourceStoryOutputLimit(issue))) sourceRecoveryConflict('当前请求的输出上限结果保存失败')
+        } else if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
         else if (terminated) upsert('failed', delivery)
         else if (!blockedDispatch && (!dispatched || delivery === 'not_sent' || delivery === 'rejected' || delivery === 'completed')) upsert('settled', delivery)
         // Unknown/accepted dispatch identity remains durable across automatic
@@ -534,23 +623,16 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   wrapped.readCompleted = async (...args) => {
     args[4].throwIfAborted()
     const boundary = args[3]?.name === 'script_source_map_boundary_repair'
-    if (!boundary && !['script_source_normalize', 'script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '') &&
-      !/^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_(?:structure|local)_repair)?$/.test(args[3]?.name || '')) return
     const key = ledgerKey(digest([args[1], args[2], args[3]]), options.requestNamespace)
-    const baseRow = db.prepare('SELECT state,run_id,result,delivery,response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?').get(projectId, scope, key) as RequestRow | undefined
-    let epoch = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns])
-    let row = epoch ?? baseRow
-    if (!row || row.run_id !== runId && (boundary || !completedStoryRuns.has(row.run_id))) return
-    if (row.state === 'dispatched' && !epoch && !row.response_key && smartRecoveryEnabled()) {
-      const decision = decideRecoveryStrategy({ dispatched_at: row.dispatched_at, expected_completion_ms: row.expected_completion_ms, state: row.state })
-      if (decision.strategy === 'auto_retry') {
-        const changed = db.prepare(`UPDATE source_model_requests
-          SET state='auto_retry_timeout', recovery_strategy='auto_retry', updated_at=?
-          WHERE project_id=? AND scope=? AND request_key=? AND state='dispatched'`).run(now(), projectId, scope, key)
-        if (changed.changes === 1) row = { ...row, state: 'auto_retry_timeout', recovery_strategy: 'auto_retry' }
-      }
+    if (isSourceStoryPartContract(args[3]?.name)) {
+      const row = storyAttemptForRun(projectId, scope, key, [runId, ...completedStoryRuns])
+      if (row?.state === 'dispatched' || row?.state === 'auto_retry_timeout') sourceUnknownRequest()
+      return row && readSourceStoryResponse(row)
     }
-    if (row.state === 'dispatched') throw Object.assign(new Error('上次原稿分析请求的受理结果未知，不能自动重新生成。'), { statusCode: 409, code: 'source_request_unknown', outcome_certainty: 'unknown' })
+    if (!boundary && !['script_source_normalize', 'script_source_story', 'script_source_story_structure_repair', 'script_source_story_local_repair'].includes(args[3]?.name || '')) return
+    const row = latestSourceRecoveryEpoch(projectId, scope, key, [runId, ...completedStoryRuns]) ?? readRequest(projectId, scope, key)
+    if (!row || row.run_id !== runId && (boundary || !completedStoryRuns.has(row.run_id))) return
+    if (row.state === 'dispatched' || row.state === 'auto_retry_timeout') sourceUnknownRequest()
     if (row.state === 'completed' && row.delivery === 'completed' && row.result !== null) return row.result
   }
   return wrapped
