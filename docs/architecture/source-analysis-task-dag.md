@@ -90,7 +90,10 @@ also retain their pre-existing failures on that same baseline. The legacy
 `script-source-part-candidate-recovery` suite has five baseline failures on
 that commit, all in old snapshot candidate replay cases.
 
-On the Phase D-4 branch, `script-source-analysis-no-review-gate` has one
-failure in the checkpoint retry test: `automatic_retry_attempt` is 1 instead
-of 0 after an explicit retry. The same test passes on the D-3 base
-`8796963ebd1db2d5d1908005e5d0c3fb490e65f2`; this regression is unresolved.
+When fact checkpoints appear before the planned story tasks in a saved
+snapshot, plan matching skips those independently scheduled entries. This
+preserves the selected fact batch's retry round and keeps its replacement
+request distinct from the original completed response. The explicit retry
+test completes on the requested run with `automatic_retry_attempt` at 0.
+All 13 `script-source-analysis-no-review-gate` tests pass on Phase D-4 and the
+D-3 base `8796963ebd1db2d5d1908005e5d0c3fb490e65f2`.

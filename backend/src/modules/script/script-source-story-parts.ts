@@ -339,8 +339,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   validateFinal: (input: unknown) => ScriptSourceStory, onProgress?: (message?: string) => void, budgetMs?: number): Promise<ScriptSourceStory> {
   const legacyInputHash = createHash('sha256').update(JSON.stringify(['source-story-parts-v3', state.source_version, source, state.sections])).digest('hex')
   const legacyTasks = sourceStoryTasks(state, true)
-  const isLegacyCheckpoint = state.story_work?.input_hash === legacyInputHash && Array.isArray(state.story_work.tasks) &&
-    JSON.stringify(state.story_work.tasks.slice(0, legacyTasks.length).map(task => task?.key)) === JSON.stringify(legacyTasks.map(task => task.key))
+  // Fact batches are scheduled by the fact workflow, outside the story plan.
+  // Their position in a recovered snapshot must not invalidate the story plan.
+  const savedPlanTasks = Array.isArray(state.story_work?.tasks)
+    ? state.story_work.tasks.filter(task => !/^(fact_verify|fact_supplement):/.test(task?.key || '')) : undefined
+  const matchesPlan = (plan: Task[]) => savedPlanTasks !== undefined && savedPlanTasks.length >= plan.length &&
+    plan.every((task, index) => savedPlanTasks[index]?.key === task.key)
+  const isLegacyCheckpoint = state.story_work?.input_hash === legacyInputHash && matchesPlan(legacyTasks)
   const scopedThreads = (!state.story_work && state.analysis_mode === 'extract') || state.story_work?.policy === 'source-story-v8'
   const evidenceMode = !state.story_work || state.story_work.policy === 'source-story-v7' || scopedThreads
   const compact = evidenceMode || state.story_work?.policy === 'source-story-v6'
@@ -356,8 +361,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const tasks = sourceStoryTasks(state, isLegacyCheckpoint, enhanced, scopedThreads, taskPlanVersion)
   const inputHash = isLegacyCheckpoint ? legacyInputHash
     : taskPlanVersion === 1 && savedHash !== hashPlan(1) ? hashPlan() : hashPlan(taskPlanVersion)
-  if (state.story_work?.input_hash !== inputHash || !Array.isArray(state.story_work.tasks) ||
-    JSON.stringify(state.story_work.tasks.slice(0, tasks.length).map(task => task?.key)) !== JSON.stringify(tasks.map(task => task.key))) {
+  if (state.story_work?.input_hash !== inputHash || !matchesPlan(tasks)) {
     delete state.story_pending_roles
     state.story_work = { ...(enhanced ? { policy: scopedThreads ? 'source-story-v8' as const : evidenceMode ? 'source-story-v7' as const : compact ? 'source-story-v6' as const : 'source-story-v5' as const } : {}),
       ...(taskPlanVersion >= 2 ? { plan_version: taskPlanVersion, evidence_pack_version: state.story_work ? state.story_work.evidence_pack_version ?? 1 : 2 } : {}), input_hash: inputHash, tasks: tasks.map(task => ({ key: task.key })) }
