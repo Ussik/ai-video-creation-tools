@@ -45,6 +45,8 @@ import { scriptSourceVersion, sourceAnalysisGeneration, sourceAnalysisRequestIde
 import { sourceAnalysisConfigurationHash, sourceRevisionMapReuse } from './script-source-revision-reuse.js'
 import { persistScriptSourceProposalBase, planScriptSourceProposalReuse } from './script-source-proposal-reuse.js'
 import { validScriptSourceMapReuseState } from './script-source-map-reuse.js'
+import { analysisRunExists, createAnalysisRun, createSourceRevision, ensureAnalysisTask, initSourceAnalysisTaskLedger,
+  updateAnalysisRunStatus, updateAnalysisTaskStatus } from './source-analysis-task-ledger.js'
 export { scriptSourceVersion } from './script-source-identity.js'
 import { synthesizeSourceStory, validateSourceStory } from './script-source-story.js'
 import { hasPassedSourceQuality, hasUsableSourceQuality, sourceQualitySummary, assertSourceQualityProgress, reviewSourceQuality, sourceQualityInputHash } from './script-source-quality.js'
@@ -638,6 +640,7 @@ export async function analyzeSourceSnapshot(document: Source, modelId: string,
 export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: SourceAnalysisBudgets = budgets,
   options: { concurrency?: number; configuration?: SourceAnalysisConfiguration; automaticRetries?: boolean } = {}) {
   initSourceModelRecovery()
+  initSourceAnalysisTaskLedger()
   let stopped = false
   // One active analysis per process is the safe default. Deployments can
   // explicitly raise this after measuring provider capacity.
@@ -719,6 +722,18 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
     }
     if (recordRuntime) captureSourceRuntimeEvents(state)
     state.updated_at = now()
+    if (analysisRunExists(state.id)) {
+      updateAnalysisRunStatus(state.id, state.status)
+      for (const task of state.story_work?.tasks || []) {
+        if (!task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
+        ensureAnalysisTask({ runId: state.id, taskKey: task.key, kind: task.key.split(':')[0] || 'story',
+          input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
+        const status = task.result !== undefined ? 'ready' : task.execution?.status === 'running' ? 'running'
+          : task.execution?.status === 'blocked' ? 'blocked' : task.failure?.code === 'source_request_unknown' ? 'unknown'
+            : task.failure ? 'retryable' : 'pending'
+        updateAnalysisTaskStatus(state.id, task.key, status)
+      }
+    }
     run('UPDATE script_source_analyses SET status=?, snapshot=?, updated_at=? WHERE project_id=? AND id=?', state.status, JSON.stringify(state), state.updated_at, projectId, state.id)
   }
   function publishEffectiveSource(projectId: string, state: ScriptSourceAnalysis, candidate: Source, passages: SourcePassage[], signal: AbortSignal) {
@@ -1233,6 +1248,21 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
     if (request.checkpointRetryId && compatiblePrevious) {
       supersedePreparedSourceEpochs(projectId,
         [compatiblePrevious.id, ...(compatiblePrevious.story_response_run_ids || [])], compatiblePrevious.id)
+    }
+    // Register the immutable source and durable run before queueing. Legacy
+    // snapshots remain the active executor until each task kind is migrated.
+    const sourceRevisionId = createSourceRevision({ projectId, sourceRef: {
+      filename: document.filename, updated_at: document.updated_at, source_version: state.source_version,
+    }, extractedText: document.content, parserVersion: String(sourceAnalysisPipelineVersion),
+    locator: state.position_index, extractionQuality: { manuscript_status: document.manuscript_status } })
+    createAnalysisRun({ id: state.id, projectId, sourceRevisionId, config: { model_id: modelId, configuration_hash: configurationHash },
+      parserVersion: String(sourceAnalysisPipelineVersion), promptVersion: String(sourceAnalysisPipelineVersion), schemaVersion: String(sourceAnalysisPipelineVersion),
+      validatorVersion: String(sourceAnalysisPipelineVersion), traceContext: { analysis_run_id: state.id } })
+    for (const [index, work] of (state.work || []).entries()) ensureAnalysisTask({ runId: state.id, taskKey: `directory:${index}`, kind: 'directory', input: work, priority: index })
+    for (const task of state.story_work?.tasks || []) {
+      if (!task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
+      ensureAnalysisTask({ runId: state.id, taskKey: task.key,
+        kind: task.key.split(':')[0] || 'story', input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
     }
     markSourceModelRun(projectId, state.id)
     if (compatiblePrevious && !cached) {
