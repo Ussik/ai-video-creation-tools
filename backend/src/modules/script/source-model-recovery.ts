@@ -21,6 +21,7 @@ import { addRequestRecoveryFields } from '../../infrastructure/database/request-
 import { initSourceStoryRequestAttempts, isSourceStoryPartContract, readSourceStoryResponse, recordSourceStoryAttempt,
   sourceStoryAttemptKeys, sourceStoryAttemptMatchesTask, sourceStoryOutputLimit, sourceStoryTaskAttemptKeys } from './source-story-request-attempts.js'
 import { SettledOutputReplayMiss } from '../generation/model-output.js'
+import { initSourceAnalysisTaskLedger } from './source-analysis-task-ledger.js'
 
 type RequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null;
   dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
@@ -95,6 +96,9 @@ export function initSourceModelRecovery() {
   initSourceStoryRequestAttempts()
   initSourceRequestRecovery()
   initSourceModelAdmission()
+  // The task ledger is additive. Existing checkpoints and request rows remain
+  // the execution source of truth while migrations are rolled out per stage.
+  initSourceAnalysisTaskLedger()
 }
 
 /** UI eligibility is read-only; actual re-entry still verifies the exact request. */
