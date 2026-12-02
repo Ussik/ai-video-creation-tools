@@ -519,7 +519,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       return {}
     }
     const characterTask = task.kind === 'characters' || task.kind === 'characters_merge'
-    const durableStoryTask = characterTask || task.kind === 'overview'
+    const durableStoryTask = characterTask || task.kind === 'overview' || task.kind === 'timeline'
     const roleSections = (local: boolean) => usesEvidence ? new Set(evidenceInput()!.selected_section_ids)
       : local ? new Set(scoped!.selected_section_ids) : undefined
     const requestInput = (local: boolean, candidate: NonNullable<typeof saved.output_candidate>) => {
@@ -671,13 +671,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       const previousAttempt = revisionId ? findAttemptForInput(revisionId, task.key, normalizedInput) : undefined
       if (previousAttempt?.status === 'unknown') {
         if (!previousAttempt.provider_request_id || !previousAttempt.source_scope || !previousAttempt.source_request_key) {
-          throw Object.assign(new Error('人物任务的未知请求缺少精确 provider identity，不能恢复或重发'), { code: 'source_request_unknown', delivery: 'unknown' })
+          throw Object.assign(new Error(`${task.kind} 任务的未知请求缺少精确 provider identity，不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
         }
         const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner, 60_000, {
           providerRequestId: previousAttempt.provider_request_id, sourceScope: previousAttempt.source_scope,
           sourceRequestKey: previousAttempt.source_request_key,
         })
-        if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+        if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
         leaseVersion = acquired
         ledgerAttemptId = previousAttempt.attempt_id
         const result = await withAnalysisAttempt(previousAttempt.attempt_id, () => generate(prompt, contract, context))
@@ -697,7 +697,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       updateAnalysisTaskInputVersion(ledgerTaskId, normalizedInput)
       const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner)
-      if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+      if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
       leaseVersion = acquired
       const attempt = createModelAttempt({ taskId: ledgerTaskId, normalizedInput, modelId: state.model_id,
         contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
@@ -719,13 +719,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           ledgerAttemptId = replay.attempt_id
           linkAnalysisTaskAttempt(durableTaskId, replay.attempt_id)
           const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
-          if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+          if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
           leaseVersion = acquired
           return replay.payload
         }
         updateAnalysisTaskInputVersion(durableTaskId, normalizedInput)
         const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
-        if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+        if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
         leaseVersion = acquired
         const attempt = createModelAttempt({ taskId: durableTaskId, normalizedInput, modelId: state.model_id,
           contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
@@ -795,7 +795,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             ledgerTaskId = durableTaskId
             if (leaseVersion === undefined) {
               const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
-              if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+              if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
               leaseVersion = acquired
             }
             const normalizedInput = { task_key: task.key, prompt: input.prompt, contract: { name: `script_source_story_${task.kind}`, schema: input.wireSchema } }
@@ -830,7 +830,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                 try {
                   if (ledgerTaskId && leaseVersion === undefined) {
                     const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner)
-                    if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+                    if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
                     leaseVersion = acquired
                   }
                   if (ledgerTaskId) updateAnalysisTaskStatus(state.id, task.key, 'validating')
@@ -840,15 +840,17 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     if (responseArtifact) {
                       const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                         validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
-                      const provenance = task.kind === 'overview'
+                      const provenance = task.kind === 'overview' || task.kind === 'timeline'
                         ? (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
                           const section = state.sections[sectionId]
-                          return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                          return section ? { section_id: sectionId, offset: section.offset, length: section.length,
+                            evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
                         }) || []
                         : (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character =>
                           (character.section_ids || []).map(sectionId => {
                             const section = state.sections[sectionId]
-                            return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                            return section ? { section_id: sectionId, offset: section.offset, length: section.length,
+                              evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
                           })) || []
                       commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
                         artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
@@ -1065,10 +1067,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                       if (responseArtifact) {
                         const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                           validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
-                        if (task.kind === 'overview') {
+                        if (task.kind === 'overview' || task.kind === 'timeline') {
                           const provenance = (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
                             const section = state.sections[sectionId]
-                            return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                            return section ? { section_id: sectionId, offset: section.offset, length: section.length,
+                              evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
                           }) || []
                           commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
                             artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
@@ -1191,6 +1194,43 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         await facts.projectTimeline(task.key, task.section_ids!)
         signal.throwIfAborted()
         const result = { timeline: sourceEventTimeline(state, task.section_ids!), covered_section_ids: task.section_ids! }
+        const timelineTaskId = analysisTaskId(state.id, task.key)
+        if (timelineTaskId) {
+          const normalizedInput = { task_key: task.key, source_version: state.source_version, section_ids: task.section_ids,
+            mode: 'evidence-first', contract: 'source-timeline-facts-v1' }
+          const revisionId = analysisSourceRevisionId(state.id)
+          const replay = revisionId ? findReplayableAttempt(revisionId, task.key, normalizedInput) : undefined
+          const timelineWorker = `source-story:${state.id}:${task.key}:facts`
+          let timelineLeaseVersion: number | undefined
+          let attemptId: string
+          if (replay) {
+            attemptId = replay.attempt_id
+            linkAnalysisTaskAttempt(timelineTaskId, attemptId)
+            timelineLeaseVersion = acquireAnalysisTaskLease(timelineTaskId, timelineWorker)
+            if (timelineLeaseVersion === undefined) throw new Error(`时间线任务「${task.key}」已由其他 worker 持有`)
+            if (replay.payload !== JSON.stringify(result)) throw new Error(`时间线任务「${task.key}」的本地重放响应与当前事实投影不一致`)
+          } else {
+            updateAnalysisTaskInputVersion(timelineTaskId, normalizedInput)
+            const acquired = acquireAnalysisTaskLease(timelineTaskId, timelineWorker)
+            if (acquired === undefined) throw new Error(`时间线任务「${task.key}」已由其他 worker 持有`)
+            timelineLeaseVersion = acquired
+            const attempt = createModelAttempt({ taskId: timelineTaskId, normalizedInput, modelId: 'local-facts',
+              contractVersion: 'source-timeline-facts-v1', traceContext: { analysis_run_id: state.id, task_key: task.key, local_projection: true } })
+            attemptId = attempt.id
+            recordModelAttemptState(attemptId, 'completed', { reconciled: true, local_projection: true, delivery: 'completed' })
+            saveResponseArtifact({ attemptId, payload: JSON.stringify(result), complete: true, delivery: 'completed', reconciled: true })
+          }
+          const response = responseArtifactForAttempt(attemptId)
+          if (!response) throw new Error(`时间线任务「${task.key}」缺少本地响应 artifact`)
+          const report = saveValidationReport({ attemptId, responseArtifactId: response.id, validatorVersion: 'source-timeline-facts-v1',
+            syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true, source_projection: true }, passed: true })
+          const provenance = task.section_ids!.map(sectionId => {
+            const section = state.sections[sectionId]
+            return section ? { section_id: sectionId, offset: section.offset, length: section.length, evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
+          })
+          commitAnalysisArtifact({ taskId: timelineTaskId, responseArtifactId: response.id, validationReportId: report,
+            artifactType: 'timeline', value: result, provenance, expectedLeaseVersion: timelineLeaseVersion, workerId: timelineWorker })
+        }
         saved.result = result
         saved.event_projection = true
         delete saved.failure
