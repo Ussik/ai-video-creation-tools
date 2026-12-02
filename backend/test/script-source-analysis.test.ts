@@ -87,6 +87,11 @@ test('long-script maps cover every source character and persist verified origina
     const timelineTaskIds = db.prepare("SELECT id FROM analysis_tasks WHERE run_id=? AND task_key LIKE 'timeline:%'").all(state.id) as Array<{ id: string }>
     assert.ok(timelineTaskIds.length > 0)
     assert.ok(timelineTaskIds.every(task => sourceTaskLedger.committedAnalysisArtifact(task.id)), 'timeline tasks commit validated artifacts')
+    for (const kind of ['threads', 'uncertainties']) {
+      const taskIds = db.prepare('SELECT id FROM analysis_tasks WHERE run_id=? AND kind=?').all(state.id, kind) as Array<{ id: string }>
+      assert.ok(taskIds.length > 0)
+      assert.ok(taskIds.every(task => sourceTaskLedger.committedAnalysisArtifact(task.id)), `${kind} tasks commit validated artifacts`)
+    }
     assert.ok(prompts.length > 1)
     assert.equal(prompts.filter(prompt => prompt.includes('【原文片段】')).length, state.total_chunks)
     const overviewPrompts = prompts.filter(prompt => {

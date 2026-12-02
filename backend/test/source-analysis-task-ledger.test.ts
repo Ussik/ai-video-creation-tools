@@ -339,3 +339,77 @@ test('timeline prompt or contract changes create a new attempt while retaining t
     (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(second.id) as { normalized_input_hash: string }).normalized_input_hash,
   )
 })
+
+test('thread and uncertainty tasks commit independent validated artifacts with section provenance', () => {
+  const f = fixture('threads:0', 'threads')
+  const uncertaintyId = ledger.ensureAnalysisTask({ runId: f.runId, taskKey: 'uncertainties:0', kind: 'uncertainties', input: { section_ids: [0] } })
+  for (const [taskId, kind, payload, value] of [
+    [f.taskId, 'threads', JSON.stringify({ threads: [{ setup: '失落信物', payoff: null, section_ids: [0] }] }), { threads: [{ setup: '失落信物', payoff: null, section_ids: [0] }] }],
+    [uncertaintyId, 'uncertainties', JSON.stringify({ uncertainties: [{ description: '来历未说明', section_ids: [0] }] }), { uncertainties: [{ description: '来历未说明', section_ids: [0] }] }],
+  ] as const) {
+    const input = { task_key: kind + ':0', prompt: `${kind} prompt`, contract: { name: `${kind}-v1`, schema: { [kind]: 'array' } } }
+    ledger.updateAnalysisTaskInputVersion(taskId, input)
+    const worker = `source-story:${kind}`, lease = ledger.acquireAnalysisTaskLease(taskId, worker)!
+    const attempt = ledger.createModelAttempt({ taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: `${kind}-v1`,
+      traceContext: { analysis_run_id: f.runId, task_key: kind + ':0' } })
+    const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload, complete: true, delivery: 'completed' })
+    const rejected = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: `${kind}-v1`,
+      syntax: { passed: true }, evidence: { passed: false, error: '范围引用待补充' }, domain: { passed: false }, passed: false })
+    assert.ok(rejected)
+    const report = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: `${kind}-v2`,
+      syntax: { passed: true }, evidence: { passed: true, covered_sections: [0] }, domain: { passed: true, lifecycle: 'consistent' }, passed: true })
+    ledger.commitAnalysisArtifact({ taskId, responseArtifactId: response.id, validationReportId: report, artifactType: kind, value,
+      provenance: [{ section_id: 0, offset: 0, length: 5, span: '原文证据' }], expectedLeaseVersion: lease, workerId: worker })
+  }
+  assert.equal(ledger.analysisReadiness(f.runId).ready, 2)
+  assert.equal(ledger.analysisReadiness(f.runId).readyAll, true)
+})
+
+test('thread and uncertainty exact responses replay across runs without another provider request', () => {
+  const f = fixture('threads:0', 'threads')
+  const input = { task_key: 'threads:0', prompt: 'thread replay', contract: { name: 'threads-v1', schema: { threads: 'array' } } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, input)
+  const lease = ledger.acquireAnalysisTaskLease(f.taskId, 'threads:first')!
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'threads-v1' })
+  const payload = JSON.stringify({ threads: [{ setup: '失落信物', payoff: null, section_ids: [0] }] })
+  const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload, complete: true })
+  const report = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'threads-v1', passed: true })
+  ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: report, artifactType: 'threads', value: JSON.parse(payload), provenance: [{ section_id: 0 }], expectedLeaseVersion: lease, workerId: 'threads:first' })
+  const nextRun = ledger.createAnalysisRun({ projectId: f.projectId, sourceRevisionId: f.sourceRevisionId, config: { replay: true }, parserVersion: 'v1', promptVersion: 'v1', schemaVersion: 'v1', validatorVersion: 'threads-v2' })
+  const nextTask = ledger.ensureAnalysisTask({ runId: nextRun, taskKey: 'threads:0', kind: 'threads', input })
+  const replay = ledger.findReplayableAttempt(f.sourceRevisionId, 'threads:0', input)!
+  ledger.linkAnalysisTaskAttempt(nextTask, replay.attempt_id)
+  const replayLease = ledger.acquireAnalysisTaskLease(nextTask, 'threads:replay')!
+  const replayReport = ledger.saveValidationReport({ attemptId: replay.attempt_id, responseArtifactId: replay.response_artifact_id, validatorVersion: 'threads-v2', passed: true })
+  ledger.commitAnalysisArtifact({ taskId: nextTask, responseArtifactId: replay.response_artifact_id, validationReportId: replayReport, artifactType: 'threads', value: JSON.parse(payload), provenance: [{ section_id: 0 }], expectedLeaseVersion: replayLease, workerId: 'threads:replay' })
+  assert.equal(ledger.analysisReadiness(nextRun).readyAll, true)
+})
+
+test('thread and uncertainty unknown dispatches issue one POST and partial output cannot commit', async () => {
+  for (const [kind, key] of [['threads', 'threads:0'], ['uncertainties', 'uncertainties:0']] as const) {
+    const f = fixture(key, kind), taskInput = { task_key: key, prompt: `${kind} unknown prompt` }
+    ledger.updateAnalysisTaskInputVersion(f.taskId, taskInput)
+    const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: taskInput, modelId: 'synthetic', contractVersion: `${kind}-v1` })
+    const { initSourceModelRecovery, sourceModelRecovery } = await import('../src/modules/script/source-model-recovery.js')
+    const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+    initSourceModelRecovery()
+    let posts = 0
+    const generate = sourceModelRecovery(f.projectId, f.runId, { source: `d3-${kind}`, model: 'synthetic' }, async () => {
+      posts++
+      notifyTextRequest('dispatch', { request_id: `${kind}-unknown-request`, delivery: 'unknown' })
+      throw new Error(`${kind} connection lost after dispatch`)
+    }, {
+      onLedgerDispatch: details => ledger.recordModelAttemptDispatch(attempt.id, { sourceScope: details.scope,
+        sourceRequestKey: details.requestKey, providerRequestId: details.providerRequestId, delivery: 'unknown' }),
+      onLedgerSettled: details => ledger.recordModelAttemptState(attempt.id, details.unknown ? 'unknown' : 'settled', { delivery: details.delivery }),
+    })
+    await assert.rejects(ledger.withAnalysisAttempt(attempt.id, () => generate(f.projectId, 'synthetic', taskInput.prompt,
+      { name: `script_source_story_${kind}`, schema: {} }, new AbortController().signal)), /connection lost after dispatch/)
+    assert.equal(posts, 1)
+    assert.throws(() => ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { ...taskInput, prompt: 'retry' }, modelId: 'synthetic', contractVersion: `${kind}-v1` }), /未知派发结果/)
+    ledger.recordModelAttemptState(attempt.id, 'completed', { reconciled: true, provider_request_id: `${kind}-unknown-request` })
+    const partial = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: `{"${kind}":[`, complete: false, reconciled: true })
+    assert.throws(() => ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: partial.id, validatorVersion: `${kind}-v1`, passed: true }), /部分响应/)
+    assert.equal(ledger.committedAnalysisArtifact(f.taskId), undefined)
+  }
+})

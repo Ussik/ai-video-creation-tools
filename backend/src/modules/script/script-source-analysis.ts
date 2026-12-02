@@ -802,7 +802,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
     if (analysisRunExists(state.id)) {
       updateAnalysisRunStatus(state.id, state.status)
       for (const task of state.story_work?.tasks || []) {
-        if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:') && !task.key.startsWith('timeline:')) continue
+        if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:') && !task.key.startsWith('timeline:') && !task.key.startsWith('threads:') && !task.key.startsWith('uncertainties:')) continue
         if (!analysisTaskId(state.id, task.key)) ensureAnalysisTask({ runId: state.id, taskKey: task.key, kind: task.key.split(':')[0] || 'story',
           input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
         const hasSavedResponse = typeof task.output_candidate?.checkpoint.raw === 'string' || typeof task.output_candidate?.checkpoint.correction?.raw === 'string'
@@ -1381,7 +1381,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       validatorVersion: String(sourceAnalysisPipelineVersion), traceContext: { analysis_run_id: state.id } })
     for (const [index, work] of (state.work || []).entries()) ensureAnalysisTask({ runId: state.id, taskKey: `directory:${index}`, kind: 'directory', input: work, priority: index })
     for (const task of state.story_work?.tasks || []) {
-      if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:') && !task.key.startsWith('timeline:')) continue
+      if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:') && !task.key.startsWith('timeline:') && !task.key.startsWith('threads:') && !task.key.startsWith('uncertainties:')) continue
       ensureAnalysisTask({ runId: state.id, taskKey: task.key,
         kind: task.key.split(':')[0] || 'story', input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
     }

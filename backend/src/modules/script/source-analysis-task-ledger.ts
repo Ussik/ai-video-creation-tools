@@ -322,6 +322,13 @@ export function analysisSourceRevisionId(runId: string) {
   return (db.prepare('SELECT source_revision_id FROM analysis_runs WHERE id=?').get(runId) as { source_revision_id: string } | undefined)?.source_revision_id
 }
 
+export function analysisRunMatchesSource(runId: string, sourceVersion: string) {
+  ensureTaskTables()
+  const row = db.prepare(`SELECT r.source_ref FROM analysis_runs a JOIN source_revisions r ON r.id=a.source_revision_id WHERE a.id=?`).get(runId) as { source_ref: string } | undefined
+  if (!row) return false
+  try { return (JSON.parse(row.source_ref) as { source_version?: string }).source_version === sourceVersion } catch { return false }
+}
+
 export function findReplayableAttempt(sourceRevisionId: string, taskKey: string, normalizedInput: unknown) {
   ensureTaskTables()
   const inputHash = hash(normalizedInput)
