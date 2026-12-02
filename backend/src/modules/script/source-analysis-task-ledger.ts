@@ -40,6 +40,7 @@ export type AnalysisTaskInput = {
 }
 
 export type ModelAttemptInput = {
+  attemptId?: string
   taskId: string
   normalizedInput: unknown
   modelId: string
@@ -300,7 +301,7 @@ export function createModelAttempt(input: ModelAttemptInput) {
     if (task.status === 'unknown') throw new Error('analysis task 有未知派发结果，不能创建新 attempt')
     const row = db.prepare('SELECT max(attempt_no) AS attempt_no FROM model_attempts WHERE task_id=?').get(input.taskId) as { attempt_no: number | null }
     const attemptNo = (row.attempt_no ?? 0) + 1
-    const id = randomUUID(), stamp = now()
+    const id = input.attemptId || randomUUID(), stamp = now()
     db.prepare(`INSERT INTO model_attempts
       (id,task_id,attempt_no,normalized_input,normalized_input_hash,task_input_version,model_id,contract_version,provider_request_id,status,trace_context,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.taskId, attemptNo, json(input.normalizedInput), hash(input.normalizedInput), task.input_version, input.modelId,

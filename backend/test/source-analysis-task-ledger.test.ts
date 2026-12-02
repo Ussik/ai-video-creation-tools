@@ -385,6 +385,43 @@ test('thread and uncertainty exact responses replay across runs without another 
   assert.equal(ledger.analysisReadiness(nextRun).readyAll, true)
 })
 
+test('fact verification and supplement tasks preserve evidence-gated artifacts and sibling isolation', () => {
+  const f = fixture('fact_verify:batch-0', 'fact_verify')
+  const supplementId = ledger.ensureAnalysisTask({ runId: f.runId, taskKey: 'fact_supplement:gap-0', kind: 'fact_supplement', input: { gap: 'event-1' } })
+  const complete = (taskId: string, key: string, value: unknown, artifactType: string, provenance: unknown) => {
+    const input = { task_key: key, prompt: `${key} prompt`, contract: { name: `${artifactType}-v1`, schema: { verdicts: 'array' } } }
+    ledger.updateAnalysisTaskInputVersion(taskId, input)
+    const worker = `source-facts:${key}`, lease = ledger.acquireAnalysisTaskLease(taskId, worker)!
+    const attempt = ledger.createModelAttempt({ taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: `${artifactType}-v1`,
+      traceContext: { analysis_run_id: f.runId, task_key: key } })
+    const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: JSON.stringify(value), complete: true, delivery: 'completed' })
+    const rejected = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: `${artifactType}-v1`,
+      syntax: { passed: true }, evidence: { passed: false, reason: 'source span missing' }, domain: { passed: false }, passed: false })
+    assert.ok(rejected)
+    const report = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: `${artifactType}-v2`,
+      syntax: { passed: true }, evidence: { passed: true, spans: provenance }, domain: { passed: true, admissible: true }, passed: true })
+    ledger.commitAnalysisArtifact({ taskId, responseArtifactId: response.id, validationReportId: report, artifactType, value, provenance,
+      expectedLeaseVersion: lease, workerId: worker })
+  }
+  complete(f.taskId, 'fact_verify:batch-0', { verdicts: [{ id: 'fact-1', verdict: 'supported', units: [0] }] }, 'fact_verify', [{ unit_id: 0, offset: 0, length: 5 }])
+  complete(supplementId, 'fact_supplement:gap-0', { events: [{ id: 'event-1', summary: '林舟回家。', units: [0] }] }, 'fact_supplement', [{ unit_id: 0, offset: 0, length: 5 }])
+  assert.equal(ledger.analysisReadiness(f.runId).ready, 2)
+  assert.equal(ledger.analysisReadiness(f.runId).readyAll, true)
+})
+
+test('fact supplement partial and unknown responses never create a second attempt', () => {
+  const f = fixture('fact_supplement:gap-1', 'fact_supplement')
+  const input = { task_key: 'fact_supplement:gap-1', prompt: 'supplement', contract: { name: 'supplement-v1' } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, input)
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'supplement-v1' })
+  ledger.recordModelAttemptState(attempt.id, 'unknown', { provider_request_id: 'fact-provider-1', source_scope: 'scope', source_request_key: 'fact-key' })
+  assert.throws(() => ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { ...input, prompt: 'retry' }, modelId: 'synthetic', contractVersion: 'supplement-v1' }), /未知派发结果/)
+  ledger.recordModelAttemptState(attempt.id, 'completed', { reconciled: true, provider_request_id: 'fact-provider-1' })
+  const partial = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: '{"events":', complete: false, delivery: 'completed', reconciled: true })
+  assert.throws(() => ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: partial.id, validatorVersion: 'supplement-v1', passed: true }), /部分响应/)
+  assert.equal(ledger.committedAnalysisArtifact(f.taskId), undefined)
+})
+
 test('thread and uncertainty unknown dispatches issue one POST and partial output cannot commit', async () => {
   for (const [kind, key] of [['threads', 'threads:0'], ['uncertainties', 'uncertainties:0']] as const) {
     const f = fixture(key, kind), taskInput = { task_key: key, prompt: `${kind} unknown prompt` }
