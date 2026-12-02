@@ -46,8 +46,10 @@ import { sourceAnalysisConfigurationHash, sourceRevisionMapReuse } from './scrip
 import { persistScriptSourceProposalBase, planScriptSourceProposalReuse } from './script-source-proposal-reuse.js'
 import { validScriptSourceMapReuseState } from './script-source-map-reuse.js'
 import { analysisRunExists, analysisTaskId, createAnalysisRun, createSourceRevision, ensureAnalysisTask, initSourceAnalysisTaskLedger,
-  currentAnalysisAttempt, recordModelAttemptDispatch, recordModelAttemptState, saveResponseArtifact,
-  bindModelAttemptResponseKey,
+  currentAnalysisAttempt, analysisSourceRevisionId, recordModelAttemptDispatch, recordModelAttemptState, saveResponseArtifact,
+  bindModelAttemptResponseKey, updateAnalysisTaskInputVersion, acquireAnalysisTaskLease, createModelAttempt,
+  findReplayableAttempt, findAttemptForInput, linkAnalysisTaskAttempt, withAnalysisAttempt,
+  responseArtifactForAttempt, saveValidationReport, commitAnalysisArtifact,
   updateAnalysisRunStatus, updateAnalysisTaskStatus } from './source-analysis-task-ledger.js'
 export { scriptSourceVersion } from './script-source-identity.js'
 import { synthesizeSourceStory, validateSourceStory } from './script-source-story.js'
@@ -345,8 +347,70 @@ async function processSource(document: Source, state: ScriptSourceAnalysis, gene
         continue
       }
       progress('reading', `正在生成${page}，已保存 ${state.sections.length} 段；${state.map_input_policy ? '读取当前及相邻原文证据' : '每页均结合完整剧本理解'}`)
+      const taskKey = `directory:${state.completed_chunks}`
+      const taskId = analysisTaskId(state.id, taskKey)
+      const workerId = `source-directory:${state.id}:${state.completed_chunks}:${newId()}`
+      let leaseVersion: number | undefined
+      let activeDirectoryAttempt: string | undefined
       if (!work.result) {
-        work.result = await generateSourceMapOutput(sourceMapPrompt(document, passages, state), selected, request('reading'), {
+        const directoryGenerate: StructuredGenerator = async (prompt, contract, context) => {
+          if (!taskId || !contract) return request('reading')(prompt, contract, context)
+          const normalizedInput = { task_key: taskKey, source_version: state.source_version,
+            prompt, contract: { name: contract.name, schema: contract.schema } }
+          const revisionId = analysisSourceRevisionId(state.id) || createHash('sha256').update(document.content).digest('hex')
+          const replay = findReplayableAttempt(revisionId, taskKey, normalizedInput)
+          const previous = findAttemptForInput(revisionId, taskKey, normalizedInput)
+          if (replay) {
+            activeDirectoryAttempt = replay.attempt_id
+            linkAnalysisTaskAttempt(taskId, replay.attempt_id)
+            const acquired = acquireAnalysisTaskLease(taskId, workerId)
+            if (acquired === undefined) throw new Error(`${page} 正由其他 worker 校验`)
+            leaseVersion = acquired
+            return replay.payload
+          }
+          const recoveredUnknown = previous?.status === 'unknown'
+          if (recoveredUnknown) {
+            if (!previous.provider_request_id || !previous.source_scope || !previous.source_request_key) throw Object.assign(
+              new Error(`${page} 的未知请求缺少精确 provider identity，不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
+            leaseVersion = acquireAnalysisTaskLease(taskId, workerId, 60_000, { providerRequestId: previous.provider_request_id,
+              sourceScope: previous.source_scope, sourceRequestKey: previous.source_request_key })
+            if (leaseVersion === undefined) throw new Error(`${page} 正由其他 worker 校验`)
+            activeDirectoryAttempt = previous.attempt_id
+            return withAnalysisAttempt(previous.attempt_id, () => request('reading')(prompt, contract, context))
+          }
+          updateAnalysisTaskInputVersion(taskId, normalizedInput)
+          leaseVersion = acquireAnalysisTaskLease(taskId, workerId)
+          if (leaseVersion === undefined) throw new Error(`${page} 正由其他 worker 校验`)
+          const attempt = createModelAttempt({ taskId, normalizedInput, modelId: state.model_id,
+            contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
+            traceContext: { analysis_run_id: state.id, task_key: taskKey, page: state.completed_chunks } })
+          activeDirectoryAttempt = attempt.id
+          return withAnalysisAttempt(attempt.id, () => request('reading')(prompt, contract, context))
+        }
+        if (request('reading').readCompleted) directoryGenerate.readCompleted = async (prompt, contract) => {
+          if (!taskId || !contract) return request('reading').readCompleted!(prompt, contract)
+          const normalizedInput = { task_key: taskKey, source_version: state.source_version,
+            prompt, contract: { name: contract.name, schema: contract.schema } }
+          const revisionId = analysisSourceRevisionId(state.id) || createHash('sha256').update(document.content).digest('hex')
+          const replay = findReplayableAttempt(revisionId, taskKey, normalizedInput)
+          if (replay) {
+            activeDirectoryAttempt = replay.attempt_id
+            linkAnalysisTaskAttempt(taskId, replay.attempt_id)
+            return replay.payload
+          }
+          const attempt = createModelAttempt({ taskId, normalizedInput, modelId: state.model_id,
+            contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
+            traceContext: { analysis_run_id: state.id, task_key: taskKey, local_replay: true } })
+          activeDirectoryAttempt = attempt.id
+          const result = await withAnalysisAttempt(attempt.id, () => request('reading').readCompleted!(prompt, contract))
+          if (result && !responseArtifactForAttempt(attempt.id)) {
+            recordModelAttemptState(attempt.id, 'completed', { reconciled: true, legacy_request_replay: true })
+            saveResponseArtifact({ attemptId: attempt.id, payload: result, complete: true, delivery: 'completed', reconciled: true })
+          }
+          return result
+        }
+        const directoryPrompt = sourceMapPrompt(document, passages, state)
+        work.result = await generateSourceMapOutput(directoryPrompt, selected, directoryGenerate, {
           signal, budgetMs: limits.reading, allPassages: passages, localRepairOnly: !!state.map_input_policy,
           checkpoint: work.output_checkpoint ??= {}, persist: () => { persist(); onProgress?.(structuredClone(state)) },
           onAttempt: attempt => { if (attempt > 1) progress('reading', `正在修正${page}的输出格式；此前已保存的目录保持有效`) },
@@ -441,6 +505,17 @@ async function processSource(document: Source, state: ScriptSourceAnalysis, gene
         }
       }
       appendSourceSections(state, resolved.sections)
+      const directoryTaskId = analysisTaskId(state.id, `directory:${state.completed_chunks}`)
+      const currentDirectoryResponse = activeDirectoryAttempt ? responseArtifactForAttempt(activeDirectoryAttempt) : undefined
+      if (directoryTaskId && leaseVersion !== undefined && currentDirectoryResponse?.complete) {
+        const report = saveValidationReport({ attemptId: currentDirectoryResponse.attempt_id, responseArtifactId: currentDirectoryResponse.id,
+          validatorVersion: 'source-directory-evidence-v1', syntax: { passed: true }, evidence: { passed: true },
+          domain: { passed: true, covered_offset: work.offset, covered_length: work.length }, passed: true })
+        const provenance = resolved.sections.map(section => ({ offset: section.offset, length: section.length,
+          evidence: [...section.characters.map(character => character.evidence), ...section.events.map(event => event.evidence)] }))
+        commitAnalysisArtifact({ taskId: directoryTaskId, responseArtifactId: currentDirectoryResponse.id, validationReportId: report,
+          artifactType: 'directory', value: resolved.sections, provenance, expectedLeaseVersion: leaseVersion, workerId })
+      }
       state.completed_chunks++
       state.completed_characters = work.offset + work.length
       // Finished results exist once as source sections, never twice in a work log.
@@ -727,15 +802,24 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
     if (analysisRunExists(state.id)) {
       updateAnalysisRunStatus(state.id, state.status)
       for (const task of state.story_work?.tasks || []) {
-        if (!task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
+        if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
         if (!analysisTaskId(state.id, task.key)) ensureAnalysisTask({ runId: state.id, taskKey: task.key, kind: task.key.split(':')[0] || 'story',
           input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
         const hasSavedResponse = typeof task.output_candidate?.checkpoint.raw === 'string' || typeof task.output_candidate?.checkpoint.correction?.raw === 'string'
-        const unknownResponse = task.failure?.code === 'source_request_unknown' || task.output_candidate?.checkpoint.initial_started !== undefined && !hasSavedResponse
+        const unknownResponse = task.failure?.code === 'source_request_unknown'
         const status = task.result !== undefined ? 'ready' : unknownResponse ? 'unknown' : hasSavedResponse ? 'response_ready' : task.execution?.status === 'running' ? 'running'
           : task.execution?.status === 'blocked' ? 'blocked' : task.failure?.code === 'source_request_unknown' ? 'unknown'
             : task.failure ? 'retryable' : 'pending'
         updateAnalysisTaskStatus(state.id, task.key, status)
+      }
+      for (const [index, work] of (state.work || []).entries()) {
+        const taskKey = `directory:${index}`
+        const hasResponse = typeof work.output_checkpoint?.raw === 'string'
+        const taskId = analysisTaskId(state.id, taskKey)
+        const unknown = !hasResponse && !!taskId && (db.prepare('SELECT status FROM analysis_tasks WHERE id=?').get(taskId) as { status: string } | undefined)?.status === 'unknown'
+        const status = unknown ? 'unknown' : work.result ? 'response_ready' : hasResponse ? 'response_ready'
+          : work.boundary_repair ? 'validating' : 'pending'
+        updateAnalysisTaskStatus(state.id, taskKey, status)
       }
     }
     run('UPDATE script_source_analyses SET status=?, snapshot=?, updated_at=? WHERE project_id=? AND id=?', state.status, JSON.stringify(state), state.updated_at, projectId, state.id)
@@ -1297,7 +1381,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       validatorVersion: String(sourceAnalysisPipelineVersion), traceContext: { analysis_run_id: state.id } })
     for (const [index, work] of (state.work || []).entries()) ensureAnalysisTask({ runId: state.id, taskKey: `directory:${index}`, kind: 'directory', input: work, priority: index })
     for (const task of state.story_work?.tasks || []) {
-      if (!task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
+      if (task.key !== 'overview' && !task.key.startsWith('characters:') && !task.key.startsWith('characters_merge:')) continue
       ensureAnalysisTask({ runId: state.id, taskKey: task.key,
         kind: task.key.split(':')[0] || 'story', input: { key: task.key, dependencies: task.execution?.depends_on || [] } })
     }

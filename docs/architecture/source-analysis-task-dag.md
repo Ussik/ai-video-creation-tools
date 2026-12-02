@@ -24,45 +24,51 @@ the `script_source_analyses` snapshot, `script_step_checkpoints`, or
   with provenance and a lease/version check in one transaction.
 
 The analyzer creates a source revision and a run before queueing. Directory
-pages and character discovery/merge tasks are mirrored from the existing
-analysis state into `analysis_tasks`. Character tasks now keep versioned task
-inputs, create a ledger attempt before their model call, and carry the attempt through the
-existing `sourceModelRecovery` dispatch callback. Provider request identity,
-source scope/request key, delivery, and response key remain owned by
-`source_model_requests`. Complete bytes become response artifacts and pass
-through syntax, evidence, and domain reports before a lease-checked artifact
-commit. A completed response with an exact source revision, task key, and
-normalized request hash is linked to a continuation task and replayed locally.
+pages are mirrored from the existing analysis state into `analysis_tasks` and
+are now the Phase D-1 vertical slice together with the `overview` story task.
+Both task kinds keep versioned task inputs, create a ledger attempt before a
+model call, and carry the attempt through the existing `sourceModelRecovery`
+dispatch callback. Provider request identity, source scope/request key,
+delivery, and response key remain owned by `source_model_requests`; the
+checkpoint remains the compatibility snapshot and recovery boundary. Complete
+bytes become response artifacts and pass through syntax, evidence, and domain
+reports before a lease-checked artifact commit. A completed response with an
+exact source revision, task key, and normalized request hash is linked to a
+continuation task and replayed locally.
 
 ## Known boundaries
 
 The current source workflow still stores its active task execution and
-validation state in the legacy analysis snapshot. This Phase C slice only
-closes the loop for `characters:*` and `characters_merge:*`. Directory,
-event, thread, uncertainty, and fact-verification tasks remain on the old
-execution path. Legacy snapshots remain readable and are not deleted during
-this migration.
+validation state in the legacy analysis snapshot. This Phase D-1 slice closes
+the durable loop for `overview` and `directory:*` tasks. `characters:*` and
+`characters_merge:*` retain the Phase C implementation and behavior. Event,
+thread, uncertainty, fact-verification, and fact-supplement tasks remain on the
+old execution path. Legacy snapshots remain readable and are not deleted
+during this migration.
 
 ## Rollout and rollback
 
 Phase A keeps the request/checkpoint recovery tests unchanged and adds ledger
 unit tests with synthetic responses and a temporary SQLite database. Phase B
-backfills revisions and runs from existing snapshots. Phase C is this
-character-task vertical slice. It connects model attempts, provider identity,
-replayable responses, layered validation, and per-task artifact commits while
-leaving the old snapshot as the fallback. Later phases migrate the remaining
-task kinds. Removing the legacy path requires an explicit consistency
-observation period and is outside this PR.
+backfills revisions and runs from existing snapshots. Phase C migrated the
+character-task vertical slice. Phase D-1 migrates overview and directory pages
+using the same ledger and keeps the old snapshot as the fallback. Later phases
+migrate events, threads, uncertainties, and fact verification. Removing the
+legacy path requires an explicit consistency observation period and is outside
+this PR.
 
 ## Verification
 
-Synthetic temporary-SQLite ledger tests cover task input versions, attempt
-numbering, provider identity linkage, complete and partial responses, validation
-failure followed by a new validator version, cross-run response replay, unknown
-dispatch protection, and expired lease rejection. The focused ledger, source
-story-parts, and source request recovery workflow suites pass, along with the
-backend TypeScript build and `git diff --check`.
+Synthetic temporary-SQLite ledger tests cover overview task completion, task
+input versions, attempt numbering, provider identity linkage, complete and
+partial responses, validation failure followed by a new validator version,
+cross-run response replay, unknown dispatch protection, and expired lease
+rejection. The focused ledger, source-story, and source request recovery
+workflow suites, backend TypeScript build, and `git diff --check` are the
+verification targets for this PR.
 
 The existing `source-model-recovery` suite has three failures and
-`source-story-dispatch` has two failures. Both sets reproduce on a clean
-worktree at main commit `7a51de0`.
+`source-story-dispatch` has two failures. Both sets reproduce on the Phase C
+baseline `416ffbf1cdafac8b72a8cf3cde2ff54dbc55eb60` and are retained as
+baseline failures. The broader source-analysis control and extraction suites
+also retain their pre-existing failures on that same baseline.

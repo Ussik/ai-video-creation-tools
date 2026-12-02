@@ -255,11 +255,11 @@ export function updateAnalysisTaskInputVersion(taskId: string, input: unknown) {
   ensureTaskTables()
   const serialized = json(input), inputHash = hash(input), stamp = now()
   return db.transaction(() => {
-    const row = db.prepare('SELECT input_hash,input_version,status FROM analysis_tasks WHERE id=?').get(taskId) as
-      { input_hash: string; input_version: number; status: AnalysisTaskStatus } | undefined
+    const row = db.prepare('SELECT input_hash,input_version,status,task_key FROM analysis_tasks WHERE id=?').get(taskId) as
+      { input_hash: string; input_version: number; status: AnalysisTaskStatus; task_key: string } | undefined
     if (!row) throw new Error('analysis task 不存在')
     if (row.input_hash === inputHash) return row.input_version
-    if (row.status === 'unknown') throw new Error('未知派发任务不允许更改输入版本')
+    if (row.status === 'unknown') throw new Error(`未知派发任务不允许更改输入版本: ${row.task_key}`)
     const version = row.input_version + 1
     db.prepare('INSERT INTO analysis_task_input_versions(task_id,version,input,input_hash,created_at) VALUES (?,?,?,?,?)')
       .run(taskId, version, serialized, inputHash, stamp)
