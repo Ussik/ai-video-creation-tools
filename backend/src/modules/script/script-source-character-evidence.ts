@@ -1,6 +1,7 @@
 import type { ScriptSourceAnalysis, ScriptSourceCharacterEvidenceIssue, ScriptSourceStory } from '@video-studio/shared/script/script-source-document'
 
 import { scriptSourcePassages } from './script-source-map.js'
+import { sourceRoleTableDeclarations } from './script-source-role-table.js'
 
 const nameKey = (name: string) => name.normalize('NFKC').trim()
 // Only a pair of complete name-shaped labels can be represented as name + alias.
@@ -42,11 +43,13 @@ export function createSourceCharacterEvidence(state: Pick<ScriptSourceAnalysis, 
     const candidates = new Set(sectionsFor(name))
     return sectionIds.some(id => candidates.has(id))
   }
-  let roleUnits: Array<{ id: number; offset: number; text: string; line: string; heading: string; sectionId: number }> | undefined
+  let roleUnits: Array<{ id: number; offset: number; text: string; line: string; heading: string; sectionId: number;
+    table: boolean; declarations: Array<{ name: string; text: string }> }> | undefined
   const indexedRoleUnits = () => {
     if (roleUnits) return roleUnits
     roleUnits = []
-    let sectionId = 0, heading = ''
+    const { declarations, ranges } = sourceRoleTableDeclarations(source.content)
+    let sectionId = 0, heading = '', rangeIndex = 0, declarationIndex = 0
     for (const unit of scriptSourcePassages(source.content).flatMap(passage => passage.units)) {
       while (state.sections[sectionId] && unit.offset >= state.sections[sectionId]!.offset + state.sections[sectionId]!.length) {
         sectionId++
@@ -56,7 +59,16 @@ export function createSourceCharacterEvidence(state: Pick<ScriptSourceAnalysis, 
       if (!section || unit.offset < section.offset || unit.offset + unit.text.length > section.offset + section.length) continue
       const line = nameKey(unit.text)
       if (/^#{1,6}\s/.test(line)) heading = line
-      roleUnits.push({ ...unit, line, heading, sectionId })
+      const end = unit.offset + unit.text.length
+      while (ranges[rangeIndex] && ranges[rangeIndex]!.end <= unit.offset) rangeIndex++
+      while (declarations[declarationIndex] && declarations[declarationIndex]!.start < unit.offset) declarationIndex++
+      const contained = []
+      for (let index = declarationIndex; declarations[index] && declarations[index]!.start < end; index++) {
+        const item = declarations[index]!
+        if (item.end <= end) contained.push(item)
+      }
+      roleUnits.push({ ...unit, line, heading, sectionId, declarations: contained,
+        table: !!ranges[rangeIndex] && ranges[rangeIndex]!.start < end })
     }
     return roleUnits
   }
@@ -65,18 +77,20 @@ export function createSourceCharacterEvidence(state: Pick<ScriptSourceAnalysis, 
     const label = nameKey(role.text)
     const names = [character.name, ...character.aliases].map(nameKey).filter(Boolean)
     if (label.length < 2) return
+    const matchesRoleValue = (text: string) => text.split(/[、,。;；]/u).some(part => {
+      const value = part.trim()
+      return value === label || /^([^()]+)\(([^()]+)\)([^()]+)$/u.exec(value)?.slice(2).join('') === label
+    })
     const candidates = indexedRoleUnits().filter(unit => {
       if (allowedSections && !allowedSections.has(unit.sectionId)) return false
+      if (unit.table) return unit.declarations.some(declaration => names.includes(declaration.name) && matchesRoleValue(declaration.text))
       const { line, heading } = unit
       // Quotes that deny, speculate about or impersonate a role need review.
       if (/(?:并非|不再是|不是|假扮|冒充|自称|疑似|可能是|假如|如果)/u.test(line)) return false
       const roleLine = /^(?:[-*]\s*)?\*{0,2}(?:身份|职业|职位)\*{0,2}\s*:\s*/u.test(line)
       const declaredUnderName = roleLine && names.some(name => heading.includes(name))
       if (declaredUnderName) {
-        const values = line.replace(/^(?:[-*]\s*)?\*{0,2}(?:身份|职业|职位)\*{0,2}\s*:\s*/u, '')
-          .split(/[、,。;；]/u).map(value => value.trim())
-        return values.some(value => value === label ||
-          /^([^()]+)\(([^()]+)\)([^()]+)$/u.exec(value)?.slice(2).join('') === label)
+        return matchesRoleValue(line.replace(/^(?:[-*]\s*)?\*{0,2}(?:身份|职业|职位)\*{0,2}\s*:\s*/u, ''))
       }
       // Bind a role in prose to the named person, or to an explicitly named
       // member of a list. A matching job title elsewhere in the scene is insufficient.

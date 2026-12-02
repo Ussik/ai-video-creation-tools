@@ -4,6 +4,8 @@ import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/sh
 import { CompletedOutputReplayMiss, generateStructuredOutput, type StructuredGenerator } from '../src/modules/generation/model-output.js'
 import { sourceStorySchema, synthesizeSourceStoryParts } from '../src/modules/script/script-source-story-parts.js'
 import { z } from 'zod'
+import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
+import { sourceAnalysisRecoveryCheckpoints } from '../src/modules/script/script-source-checkpoints.js'
 
 function fixture() {
   const source = { filename: 'original.txt', content: '甲辰和乙巳一起回来。' }
@@ -169,4 +171,97 @@ test('an unknown initial part remains guarded across continuation instead of bec
   assert.ok(part.output_candidate!.checkpoint.initial_started)
   await assert.rejects(run(f, async () => assert.fail('unknown request cannot be resent')), error => (error as any).code === 'structured_initial_delivery_pending')
   assert.equal(calls, 1)
+})
+
+test('an evidence-first character page resumes its exact saved response and verifies roles from both pages', async () => {
+  const f = fixture()
+  Object.assign(f.state, { analysis_mode: 'extract', story_fact_policy: 'evidence-first' })
+  f.source.content = '|姓名|身份|\n|---|---|\n|甲辰|守灯人|\n|乙巳|领航员|\n两人回来。'
+  const section = f.state.sections[0]!
+  section.length = f.source.content.length
+  section.characters.forEach(person => { person.evidence = { offset: 0, quote: f.source.content } })
+  section.events = []
+  const person = (name: string, text: string) => ({ name, roles: [{ text, section_ids: [0] }], aliases: [], description: '原稿人物', section_ids: [0] })
+  const first = person('甲辰', '守灯人'), last = person('乙巳', '领航员')
+  let initialCalls = 0, pageCalls = 0
+  let pageKey: string | undefined
+  const initial: StructuredGenerator = async (prompt, contract) => {
+    if (contract?.name === 'script_source_story_characters_page') {
+      pageCalls++
+      pageKey = JSON.stringify([prompt, contract])
+      throw new Error('interrupted after saving the first character')
+    }
+    if (contract?.name === 'script_source_story_characters') {
+      initialCalls++
+      throw new TextOutputLimitError('{"characters":[' + JSON.stringify(first) + ',{"name":"cut', 'length')
+    }
+    return JSON.stringify(reply(prompt))
+  }
+  const journal = () => f.state.story_work!.tasks.find(task => task.key === 'characters:0')!
+  await assert.rejects(run(f, initial), /interrupted after saving/)
+  assert.ok(journal().output_checkpoint)
+
+  const resume: StructuredGenerator = async (prompt, contract) => {
+    assert.ok(!contract?.name.startsWith('script_source_story_characters'), 'character part and exact page must be reused')
+    return JSON.stringify(reply(prompt))
+  }
+  resume.readCompleted = async (prompt, contract) => {
+    if (JSON.stringify([prompt, contract]) !== pageKey) return
+    throw Object.assign(new Error('pending page delivery'), { code: 'source_request_unknown', delivery: 'unknown', statusCode: 409 })
+  }
+  await assert.rejects(run(f, resume), /pending page delivery/)
+  assert.ok(journal().output_checkpoint)
+
+  resume.readCompleted = async (prompt, contract) => JSON.stringify([prompt, contract]) === pageKey
+    ? JSON.stringify({ items: [last], complete: true }) : undefined
+  const story = await run(f, resume)
+  assert.deepEqual(story.characters, [first, last])
+  assert.equal(initialCalls, 1)
+  assert.equal(pageCalls, 1)
+})
+
+test('a saved character page repairs only its unsupported roles and replays the frozen correction', async () => {
+  const f = fixture()
+  f.source.content = '甲辰是守灯人。乙巳是领航员。'
+  const section = f.state.sections[0]!
+  section.length = f.source.content.length
+  section.events = []
+  const person = (name: string, text: string) => ({ name, roles: [{ text, section_ids: [0] }], aliases: [], description: '原稿人物', section_ids: [0] })
+  const first = person('甲辰', '守灯人'), last = person('乙巳', '领航员')
+  let correctionKey: string | undefined, pageCalls = 0, correctionCalls = 0
+  const runPart = () => f.state.story_work!.tasks.find(task => task.key === 'characters:0')!
+  const replies = new Map<string, string>()
+  const generate: StructuredGenerator = async (prompt, contract) => {
+    if (contract?.name === 'script_source_story_characters') {
+      throw new TextOutputLimitError('{"characters":[' + JSON.stringify(first) + ',{"name":"cut', 'length')
+    }
+    if (contract?.name === 'script_source_story_characters_page') {
+      pageCalls++
+      return JSON.stringify({ items: [person(last.name, '图书管理员')], complete: true })
+    }
+    if (contract?.name === 'script_source_story_characters_page_local_repair') {
+      correctionCalls++
+      correctionKey = JSON.stringify([prompt, contract])
+      assert.deepEqual(Object.keys((contract.schema.properties as { repairs: { properties: object } }).repairs.properties), ['characters_0_roles'])
+      throw Object.assign(new Error('correction delivery unknown'), { delivery: 'unknown', statusCode: 409 })
+    }
+    return JSON.stringify(contract?.name === 'script_source_story_timeline' ? { timeline: [], covered_section_ids: [0] } : reply(prompt))
+  }
+  await assert.rejects(run(f, generate), /correction delivery unknown/)
+  const pending = sourceAnalysisRecoveryCheckpoints(f.state).find(entry => entry.story_task_key === 'characters:0' && entry.phase === 'correction')
+  assert.ok(pending?.checkpoint?.correction_started?.intent_id)
+  assert.equal(runPart().result, undefined)
+
+  const resume: StructuredGenerator = async (prompt, contract) => {
+    assert.ok(!contract?.name.startsWith('script_source_story_characters'), 'the unknown correction must never be resent')
+    return JSON.stringify(contract?.name === 'script_source_story_timeline' ? { timeline: [], covered_section_ids: [0] } : reply(prompt))
+  }
+  resume.readCompleted = async (prompt, contract) => replies.get(JSON.stringify([prompt, contract]))
+  await assert.rejects(run(f, resume), /尚无完整响应/)
+  assert.deepEqual(sourceAnalysisRecoveryCheckpoints(f.state).find(entry => entry.phase === 'correction')?.checkpoint, pending.checkpoint)
+  replies.set(correctionKey!, JSON.stringify({ repairs: { characters_0_roles: last.roles } }))
+  const story = await run(f, resume)
+  assert.deepEqual(story.characters, [first, last])
+  assert.equal(pageCalls, 1)
+  assert.equal(correctionCalls, 1)
 })

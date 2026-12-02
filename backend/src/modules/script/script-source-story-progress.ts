@@ -1,6 +1,6 @@
 import { independentOutputFailure } from '../generation/automatic-output-recovery.js'
 import { isStructuredOutputError } from '../generation/model-output.js'
-import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
+import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 export const sourceStoryReplayVersion = 5
@@ -9,6 +9,23 @@ const labels: Record<string, string> = { overview: '全剧概览与结局', char
   timeline: '事件与因果', threads: '伏笔与回收', uncertainties: '不确定事项', fact_verify: '原文核对', fact_supplement: '缺失事件补录' }
 
 type StoryTask = NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]
+export const sourceStoryPageResponsePrefix = 'source-story-page-response:'
+export function sourceStoryTaskCheckpoints(task: StoryTask) {
+  const pages = Object.entries(task.output_checkpoint?.steps || {})
+    .flatMap(([key, entry]) => key.startsWith(sourceStoryPageResponsePrefix)
+      ? [{ checkpoint: sourceCheckpointLeaf(entry.value as ScriptSourcePartOutputCheckpoint), binding: entry.input_hash }] : [])
+  return [{ checkpoint: sourceCheckpointLeaf(task.output_candidate?.checkpoint), binding: task.output_candidate?.context_hash }, ...pages]
+}
+
+export function sourceStoryTaskResponseFact(task: StoryTask) {
+  const responses = sourceStoryTaskCheckpoints(task).map(({ checkpoint }) => sourceCheckpointResponseFact(checkpoint))
+  const saved = responses.some(fact => fact.saved)
+  const initial_unknown = responses.some(fact => fact.initial_unknown)
+  const correction_unknown = responses.some(fact => fact.correction_unknown)
+  return { saved, initial_unknown, correction_unknown,
+    response: initial_unknown || correction_unknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const }
+}
+
 export function rejectedSourceStoryResponse(task: StoryTask, issue: unknown): { rejected_response?: true } {
   const response = sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response
   return response === 'saved_response' && isStructuredOutputError(issue) && independentOutputFailure(issue)
@@ -40,10 +57,10 @@ export function sourceEvidenceSelectionRetry(state: ScriptSourceAnalysis, task: 
 export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAnalysis['story_progress'] {
   if (state.story || !state.story_work?.tasks.length) return
   const tasks = state.story_work.tasks
-  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => task.output_candidate?.checkpoint.correction_started && !task.output_candidate.checkpoint.correction).map(task => task.key),
+  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => sourceStoryTaskResponseFact(task).correction_unknown).map(task => task.key),
     pending: tasks.filter(task => task.result === undefined).map(task => {
       const cp = sourceCheckpointLeaf(task.output_candidate?.checkpoint)
-      const fact = sourceCheckpointResponseFact(cp)
+      const fact = sourceStoryTaskResponseFact(task)
       const status = fact.response === 'unknown_response' ? 'unknown_response' : cp?.correction ? 'correction_exhausted'
         : fact.saved ? 'saved_response' : 'pending'
       const batch = /^\w+:(\d+)$/.exec(task.key)
@@ -96,7 +113,7 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     available: true, action: 'continue', message: '重试会重新请求失败批次，已完成结果直接复用。',
   }
   if (state.story_fact_policy === 'evidence-first' &&
-    !pending.some(task => sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response') &&
+    !pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response') &&
     pending.some(task => task.key.startsWith('timeline:') && task.event_batches !== undefined)) {
     return { available: true, action: 'continue', message: '已核对的事件有独立记录，重试会从剩余事件继续。' }
   }
@@ -123,7 +140,7 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   }
   if (pending.some(task => task.failure?.code === 'source_request_sibling_pending' && !hasSourceStoryCorrectionContinuation(state, task))) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '其他子任务的请求仍待核对；已保存回答可复用，但其恢复许可不能用于当前子任务。' }
-  if (pending.some(task => sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
+  if (pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '有请求已开始但尚无完整回答，请核对对应请求；其他子任务不能使用它的恢复许可。' }
   if (pending.some(task => task.failure && task.output_candidate?.replay_version !== sourceStoryReplayVersion)) return {
     available: true, action: 'revalidate', message: prefix + '可先重新校验已保存回答并查找精确完成记录；不会刷新纠正额度或转用其他任务的恢复许可。',

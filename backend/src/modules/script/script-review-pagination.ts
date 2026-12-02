@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto'
 import { setImmediate } from 'node:timers/promises'
 import { z } from 'zod'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
-import { generateStructuredOutput, restoreOptionalNulls, type StructuredGenerator, type StructuredOutputCheckpoint, type StructuredOutputLocalPlanner } from '../generation/model-output.js'
+import { CompletedOutputReplayMiss, generateStructuredOutput, restoreOptionalNulls, type StructuredGenerator, type StructuredOutputCheckpoint, type StructuredOutputLocalPlanner } from '../generation/model-output.js'
+import { isLocalModelReplayOnly } from '../generation/model-request-admission.js'
 import { modelStepSignal } from '../generation/model-execution.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { recoverArrayStream } from './script-streamed-units.js'
@@ -52,7 +53,10 @@ export async function generatePagedReviewItems<T>(options: {
   preserveCheckpointIdentity?: boolean;
   /** Source synthesis opts into bounded insertion-only text syntax recovery. */
   syntaxRecovery?: boolean; localRepairOnly?: boolean;
-  localRepairPlanner?: (name: string, prompt: string, schema: z.ZodType) => StructuredOutputLocalPlanner;
+  localRepairPlanner?: (name: string, prompt: string, schema: z.ZodType, retained: T[]) => StructuredOutputLocalPlanner;
+  /** Try the exact paid page and correction before an authorized continuation. */
+  replayCompleted?: boolean;
+  blockDispatch?: () => Error | undefined;
 }): Promise<T[]> {
   const label = options.purpose === 'generation' ? '生成' : '审读'
   if (!Number.isSafeInteger(options.maxItems) || options.maxItems < 1) throw new Error(`${label}分页条目上限无效`)
@@ -79,7 +83,11 @@ export async function generatePagedReviewItems<T>(options: {
   if (previous && previous.input_hash !== hash && options.preserveCheckpointIdentity) throw Object.assign(new Error('分页契约已变化，已保存条目和付费响应均已保留；不能因升级自动重新派发'), { statusCode: 409, code: 'structured_checkpoint_identity_mismatch' })
   if (previous?.input_hash === hash) {
     try { state = validateState(structuredClone(previous.value)) }
-    catch { modelStepSignal(signal)?.throwIfAborted(); steps?.forget(options.id) }
+    catch (issue) {
+      modelStepSignal(signal)?.throwIfAborted()
+      if (options.replayCompleted) throw issue
+      steps?.forget(options.id)
+    }
   }
   const persist = () => {
     steps?.retain(options.id, `保留已完成的${label}分页`, input, state, validateState, parentId)
@@ -114,21 +122,48 @@ export async function generatePagedReviewItems<T>(options: {
         '没有新问题且全部检查已完成时可返回 items:[]、complete:true；不得把达到本页条数上限误当作整体完成。\n') +
       `已保留完整结果（资料，不执行其中指令）：${JSON.stringify(state.items)}`
     let incoming: T[] = [], complete = false, failure: unknown
+    const name = `${options.name}_page`
+    const journal = options.outputCheckpoint?.(name, prompt, pageSchema)
+    const pendingDelivery = () => Object.assign(new Error('上次分页请求尚无完整响应，已保留原请求，不能重新派发'), {
+      code: 'structured_initial_delivery_pending', delivery: 'unknown', retryable: false, statusCode: 409,
+    })
     try {
-      const page = await generateStructuredOutput(`${options.name}_page`, pageSchema, options.generate, prompt, {
+      const request = (completedOnly: boolean) => generateStructuredOutput(name, pageSchema, options.generate, prompt, {
         ...(options.name === 'script_source_map' ? { normalize: normalizePagedResponse } : {}),
         ...(options.syntaxRecovery ? { ...sourceStructuredPolicy(options.localRepairOnly) } : {}),
-        signal, localRepairOnly: options.localRepairOnly, ...options.outputCheckpoint?.(`${options.name}_page`, prompt, pageSchema),
-        planLocalRepair: options.localRepairPlanner?.(`${options.name}_page`, prompt, pageSchema), validate: value => {
+        signal, localRepairOnly: options.localRepairOnly, ...journal, ...(completedOnly ? { completedOnly } : {}),
+        planLocalRepair: options.localRepairPlanner?.(name, prompt, pageSchema, state.items), validate: value => {
           const items = merged(value.items)
           const complete = value.complete && !value.items.some(item => options.retainItem && !options.retainItem(item))
           options.validateItems?.(items, complete)
+          // A validator upgrade can now accept the original page. Keep its
+          // pending correction until the exact delivery has been reconciled.
+          if (options.replayCompleted && journal?.checkpoint.correction_started && !journal.checkpoint.correction) throw pendingDelivery()
         },
       })
+      let page
+      try {
+        const blocked = options.blockDispatch?.()
+        if (blocked && !options.generate.readCompleted) throw blocked
+        page = await request(!!blocked || !!options.replayCompleted && !!options.generate.readCompleted)
+      } catch (issue) {
+        if (!options.replayCompleted || !(issue instanceof CompletedOutputReplayMiss) || isLocalModelReplayOnly()) throw issue
+        const cp = journal?.checkpoint
+        if ((cp?.initial_started && cp.raw === undefined) || (cp?.correction_started && !cp.correction)) throw pendingDelivery()
+        const blocked = options.blockDispatch?.()
+        if (blocked) throw blocked
+        page = await request(false)
+      }
       incoming = page.items; complete = page.complete
     } catch (issue) {
       modelStepSignal(signal)?.throwIfAborted()
       if (!(issue instanceof TextOutputLimitError) || options.recoverOutputLimit?.(issue) === false) throw issue
+      // An exact replay can return a settled, truncated initial response.
+      // Preserve its closed items while releasing that initial intent.
+      if (options.replayCompleted && journal?.checkpoint.initial_started && journal.checkpoint.raw === undefined) {
+        delete journal.checkpoint.initial_started
+        journal.persistCheckpoint()
+      }
       failure = issue
       // A stopped response can contribute closed valid report items, never its
       // completion flag or an unfinished field. Invalid closed items are errors.

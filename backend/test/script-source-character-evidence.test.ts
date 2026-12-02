@@ -159,3 +159,30 @@ test('a profile naming the same character twice can repair missing alias evidenc
   assert.equal(evidence.explicitAliasSection('九门尸魁', '沈国栋'), undefined)
   assert.equal(evidence.explicitAliasSection('九门尸魁', '黑水龙王', new Set([1])), undefined)
 })
+
+test('a Markdown identity comparison binds the declaration to its own project and source unit', () => {
+  const row = '| **主角身份** | **前任港务长“顾川”**。旧稿说明。 | **末代巡灯使兼守钟人“顾川”**。他刚接任，旁人可能是帮手。 |\n'
+  const { source, evidence } = fixture([{ title: '项目设定', text:
+    '| 要素 | 原参考剧本 | 本剧原创设计 |\n| :--- | :--- | :--- |\n' + row }])
+  const character = { name: '顾川', aliases: [] }
+  const role = { text: '末代巡灯使兼守钟人', section_ids: [0] }
+  const match = evidence.locateRole(character, role)
+  assert.ok(match)
+  assert.equal(match.quote, source.content.slice(match.offset, match.offset + match.quote.length))
+  assert.match(match.quote, /末代巡灯使兼守钟人“顾川”/)
+  assert.deepEqual(evidence.locateRole(character, role, new Set([0]), match.unit_id), match)
+  assert.equal(evidence.locateRole(character, role, new Set([0]), match.unit_id - 1), undefined)
+  assert.equal(evidence.locateRole(character, { text: '前任港务长', section_ids: [0] }), undefined)
+  assert.equal(evidence.locateRole(character, { text: '守钟人', section_ids: [0] }), undefined)
+})
+
+test('only explicit role columns and complete name cells bind table identities', () => {
+  const text = '姓名 | 身份 | 备注\n--- | --- | ---\n' +
+    '| 顾川 | **守灯人** | 桑宁是守灯人 |\n| 桑宁 | 可能是守灯人 | |\n' +
+    '| 小川 | 引路人 | |\n| 顾川、桑宁 | 巡河官 | |\n'
+  const { evidence } = fixture([{ title: '人物表', text }])
+  assert.ok(evidence.locateRole({ name: '顾川', aliases: [] }, { text: '守灯人', section_ids: [0] }))
+  assert.ok(evidence.locateRole({ name: '顾川', aliases: ['小川'] }, { text: '引路人', section_ids: [0] }))
+  assert.equal(evidence.locateRole({ name: '桑宁', aliases: [] }, { text: '守灯人', section_ids: [0] }), undefined)
+  assert.equal(evidence.locateRole({ name: '顾川', aliases: [] }, { text: '巡河官', section_ids: [0] }), undefined)
+})

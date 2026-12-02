@@ -8,7 +8,7 @@ import { sourceStructuredPolicy } from '../generation/source-structured-policy.j
 import { scriptSourcePassages } from './script-source-map.js'
 import { sourceCharacterMergeContext } from './script-source-character-merge-context.js'
 import { reportModelResult } from '../generation/model-result-observation.js'
-import { currentModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
+import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext } from '../generation/model-task-policy.js'
 import { knowledgeInstructions, knowledgeContext } from './script-source-knowledge.js'
 import { sourceTimelineItemSchema, validateTimelineScope, planTimelineLocalRepair } from './script-source-timeline-scope.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -28,7 +28,7 @@ import { groups, sourceStoryTasks, type SourceStoryTask } from './script-source-
 import { independentOutputFailure } from '../generation/automatic-output-recovery.js'
 import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
-import { rejectedSourceStoryResponse, sourceStoryReplayVersion } from './script-source-story-progress.js'
+import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStoryReplayVersion, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
@@ -372,12 +372,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   // has an unknown delivery. Do not dispatch queued siblings during this pass.
   const localValidationOnly = isLocalModelReplayOnly()
   const deliveryUnknown = (task: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]) =>
-    task.result === undefined && sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response'
+    task.result === undefined && sourceStoryTaskResponseFact(task).response === 'unknown_response'
   const interruptedTasks = checkpoint.tasks.filter(deliveryUnknown)
   const hasUnknownDelivery = () => interruptedTasks.some(deliveryUnknown)
   const pendingRequest = () => {
-    const unknown = checkpoint.tasks.some(task => task.result === undefined &&
-      sourceCheckpointResponseFact(task.output_candidate?.checkpoint).response === 'unknown_response')
+    const unknown = checkpoint.tasks.some(deliveryUnknown)
     return Object.assign(new Error(unknown ? '有子任务请求结果尚未确认；本次仅校验完整已保存回答，不发送未完成项'
       : '已在本地校验保存回答；其余任务尚未派发，本次不发送新的模型请求'), {
       code: unknown ? 'structured_initial_delivery_pending' : 'source_local_model_required',
@@ -410,8 +409,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       ? { ...task, recovery_round: retryRound }
       : task
     if (hasUnknownDelivery() && saved.result === undefined && !generate.readCompleted &&
-      (!sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).saved ||
-        sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response === 'unknown_response')) throw pendingRequest()
+      (!sourceStoryTaskResponseFact(saved).saved || deliveryUnknown(saved))) throw pendingRequest()
     // Scoped tasks can request distant evidence through the global locator index.
     const localThreadEvidence = (scopedThreads || state.story_work?.policy === 'source-story-v7' && saved.scoped_retry === true) &&
       (task.kind === 'threads' || task.kind === 'uncertainties')
@@ -639,8 +637,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     // A previous bounded retry may have saved a complete candidate before a
     // later retry replaced the active checkpoint with malformed bytes. Replay
     // those immutable bytes locally before buying another model request.
-    if (!value && saved.retry_history?.length && characterTask &&
-      sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response !== 'unknown_response') {
+    if (!value && saved.retry_history?.length && characterTask && !deliveryUnknown(saved)) {
       for (const history of [...saved.retry_history].reverse()) {
         const raw = history.candidate?.raw
         if (!raw) continue
@@ -746,7 +743,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         return result
       }
     }
-    if (!value && (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
+    const resumingCharacterPages = evidenceMode && characterTask && !!saved.output_checkpoint &&
+      sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response !== 'unknown_response'
+    if (!value && !resumingCharacterPages &&
+      (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
       if (retained?.checkpoint.input_hash) {
         const input = requestInput(useScoped, retained)
@@ -949,7 +949,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
     }
     if (!value) {
-      if (hasUnknownDelivery()) throw pendingRequest()
+      if (hasUnknownDelivery() && !(generate.readCompleted && resumingCharacterPages)) throw pendingRequest()
       // A legacy full result that fails validation can adopt the current
       // package; a recorded fallback always resumes directly with full source.
       if (!saved.context) { saved.context = desiredContext; useScoped = !!scoped; persist() }
@@ -999,15 +999,44 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             const steps = createGenerationSteps({ checkpoint: saved!.output_checkpoint, signal: stepSignal, save: checkpoint => {
               saved!.output_checkpoint = checkpoint; persist()
             } })
+            const characterPages = evidenceMode && listKey === 'characters'
+            const pageContext = currentModelRequestContext()
             const envelope = (items: unknown[]) => ({ [listKey]: items, ...(task.kind === 'timeline' ? { covered_section_ids: task.section_ids } : {}) })
-            const items = await generatePagedReviewItems({ id: `source-story:${task.key}:pages`, name: `script_source_story_${task.kind}`, itemSchema,
-            prompt: partPrompt(requestTask, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source) + '\n【列表输出分页】只将本任务的完整条目分批返回；完整原稿和跨章规则仍有效，最终覆盖校验保持不变。',
+            const validatePage = (items: unknown[]) => validatePart(task, envelope(items), state, evidence, tasks,
+              { sections: characterPages ? roleSections(false) : undefined, deferFacts: !!facts })
+            const items = await withModelRequestContext({ ...pageContext, policy: pageContext?.policy || modelTaskPolicies.generation,
+              ...(characterPages ? { resultDetails: { ...pageContext?.resultDetails, task_key: task.key, section_ids: task.section_ids || [] } } : {}) },
+            () => generatePagedReviewItems({
+              id: `source-story:${task.key}:pages`, name: `script_source_story_${task.kind}`, itemSchema,
+              prompt: partPrompt(requestTask, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source) + '\n【列表输出分页】只将本任务的完整条目分批返回；完整原稿和跨章规则仍有效，最终覆盖校验保持不变。',
               generate, signal: stepSignal, steps, maxItems, syntaxRecovery: true, localRepairOnly: evidenceMode,
               initialItems: recoverArrayStream(partialText, listKey).map(item => itemSchema.parse(item)),
               validateItem: item => assertIds(state, [item as { section_ids: number[] }]),
-              validateItems: (items, complete) => { if (complete) validatePart(task, envelope(items), state, evidence, tasks) },
-            })
-            return validatePart(task, envelope(items), state, evidence, tasks)
+              validateItems: (items, complete) => { if (complete) validatePage(items) },
+              ...(characterPages ? {
+                replayCompleted: true,
+                preserveCheckpointIdentity: true,
+                blockDispatch: () => hasUnknownDelivery() ? pendingRequest() : undefined,
+                outputCheckpoint: (name, prompt, schema) => {
+                  const request = initialStructuredOutputRequest(name, schema, prompt)
+                  const id = sourceStoryPageResponsePrefix + request.input_hash
+                  const record = steps.checkpoint.steps[id]
+                  if (record && record.input_hash !== request.input_hash) throw Object.assign(new Error('分页回答与原请求身份不一致'), {
+                    code: 'structured_checkpoint_identity_mismatch', statusCode: 409, retryable: false,
+                  })
+                  const cp = structuredClone(record?.value ?? {}) as NonNullable<typeof saved.output_candidate>['checkpoint']
+                  return { checkpoint: cp, guardInitialDispatch: true, preserveInputIdentity: true, persistCheckpoint: () => {
+                    steps.checkpoint.steps[id] = { input_hash: request.input_hash, value: structuredClone(cp) }
+                    saved.output_checkpoint = steps.checkpoint
+                    persist()
+                  } }
+                },
+                localRepairPlanner: (_name, _prompt, schema, retained) => storyPartLocalRepair(schema, state.sections.length,
+                  evidenceInput() || source, { characterField: 'items',
+                    retainedCharacterNames: new Set((retained as ScriptSourceStory['characters']).map(item => nameKey(item.name))) }),
+              } : {}),
+            }))
+            return validatePage(items)
           }
           if (limitedResponse && !useScoped && task.kind !== 'overview') return pageList(limitedResponse.partialText)
           if (limitedResponse && task.kind === 'overview') throw limitedResponse
@@ -1262,7 +1291,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     }
     const previousExecution = saved.execution
     const preserveExecution = saved.result !== undefined && previousExecution?.status === 'completed' ||
-      hasUnknownDelivery() && sourceCheckpointResponseFact(saved.output_candidate?.checkpoint).response === 'unknown_response'
+      hasUnknownDelivery() && deliveryUnknown(saved)
     if (!preserveExecution) { saved.execution = { status: 'running', started_at: Date.now() }; persist(); reportTaskProgress() }
     try {
       const result = await completeTaskImpl(task, index)
@@ -1311,7 +1340,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     if (reconciling || localValidationOnly) {
       const priority = (task: Task) => {
         const saved = checkpoint.tasks.find(t => t.key === task.key)
-        return saved?.result !== undefined ? 3 : sourceCheckpointResponseFact(saved?.output_candidate?.checkpoint).saved ? 2 : saved?.output_candidate ? 1 : 0
+        return saved?.result !== undefined ? 3 : saved && sourceStoryTaskResponseFact(saved).saved ? 2 : saved?.output_candidate ? 1 : 0
       }
       stage.sort((a, b) => priority(b) - priority(a))
     }

@@ -4,7 +4,9 @@ import { fixedLocalRepair, type StructuredOutputLocalPlanner } from '../generati
 /** Only schema-addressed fields and explicitly invalid reference entries are
  * eligible. Coverage omissions/identity ambiguity cannot authorize wholesale
  * replacement of a valid array, silent deletion or a new semantic review. */
-export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, evidence: unknown, options?: { legacyRoleRepair?: boolean; rejectLegacyRoleRepair?: boolean }): StructuredOutputLocalPlanner {
+export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, evidence: unknown, options?: {
+  legacyRoleRepair?: boolean; rejectLegacyRoleRepair?: boolean; characterField?: 'items'; retainedCharacterNames?: ReadonlySet<string>
+}): StructuredOutputLocalPlanner {
   return (candidate, failure) => {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) || !(schema instanceof z.ZodObject)) return
     const input = candidate as Record<string, unknown>, targets = new Map<string, { key: string; path: Array<string | number>; schema: z.ZodType }>()
@@ -48,14 +50,17 @@ export function storyPartLocalRepair(schema: z.ZodType, sectionCount: number, ev
       new Error('旧纠正请求只允许修改别名，实际未通过的是身份描述的原文引用。继续可重新生成人物未完成项，并复用已完成的整合结果。'),
       { code: 'source_story_role_repair_plan_invalid', statusCode: 422, structuredOutputContract: 'script_source_story_characters' })
     const characterIssues = repairingRoles ? roleIssues : evidenceIssue ? [evidenceIssue] : []
-    if (Array.isArray(input.characters) && schema.shape.characters instanceof z.ZodArray) {
-      const characterSchema = schema.shape.characters.element as z.ZodObject<any>
+    const characterField = options?.characterField ?? 'characters'
+    const characters = input[characterField], characterList = schema.shape[characterField]
+    if (Array.isArray(characters) && characterList instanceof z.ZodArray) {
+      const characterSchema = characterList.element as z.ZodObject<any>
       const field = repairingRoles ? 'roles' : 'aliases'
       for (const issue of characterIssues) {
-        const at = input.characters.findIndex(item => item?.name === issue.character_name)
-        if (at < 0) continue
+        if (options?.retainedCharacterNames?.has(issue.character_name.normalize('NFKC').trim())) return
+        const at = characters.findIndex(item => item?.name === issue.character_name)
+        if (at < 0 || options?.characterField && characters.some((item, index) => index > at && item?.name === issue.character_name)) return
         const key = `characters_${at}_${field}`
-        targets.set(key, { key, path: ['characters', at, field], schema: characterSchema.shape[field] as z.ZodType })
+        targets.set(key, { key, path: [characterField, at, field], schema: characterSchema.shape[field] as z.ZodType })
       }
     }
     const rangeIssue = (failure.error as { sourceEvidenceRangeIssue?: { field: string; indices: number[] } } | undefined)?.sourceEvidenceRangeIssue
