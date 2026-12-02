@@ -32,6 +32,7 @@ import { rejectedSourceStoryResponse, sourceStoryReplayVersion } from './script-
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
+  analysisRunMatchesSource,
   findAttemptForInput,
   recordModelAttemptState, responseArtifactForAttempt, saveResponseArtifact, saveValidationReport, commitAnalysisArtifact,
   linkAnalysisTaskAttempt, updateAnalysisTaskInputVersion, updateAnalysisTaskStatus, withAnalysisAttempt } from './source-analysis-task-ledger.js'
@@ -519,7 +520,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       return {}
     }
     const characterTask = task.kind === 'characters' || task.kind === 'characters_merge'
-    const durableStoryTask = characterTask || task.kind === 'overview' || task.kind === 'timeline'
+    const durableRun = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(state.id) && analysisRunMatchesSource(state.id, state.source_version)
+    const durableStoryTask = durableRun && (characterTask || task.kind === 'overview' || task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties')
     const roleSections = (local: boolean) => usesEvidence ? new Set(evidenceInput()!.selected_section_ids)
       : local ? new Set(scoped!.selected_section_ids) : undefined
     const requestInput = (local: boolean, candidate: NonNullable<typeof saved.output_candidate>) => {
@@ -667,6 +669,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       if (!ledgerTaskId) return generate(prompt, contract, context)
       const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
       const revisionId = analysisSourceRevisionId(state.id)
+      if (!revisionId || !analysisRunMatchesSource(state.id, state.source_version)) return generate(prompt, contract, context)
       const replay = revisionId ? findReplayableAttempt(revisionId, task.key, normalizedInput) : undefined
       const previousAttempt = revisionId ? findAttemptForInput(revisionId, task.key, normalizedInput) : undefined
       if (previousAttempt?.status === 'unknown') {
@@ -840,18 +843,18 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     if (responseArtifact) {
                       const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                         validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
-                      const provenance = task.kind === 'overview' || task.kind === 'timeline'
-                        ? (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
-                          const section = state.sections[sectionId]
-                          return section ? { section_id: sectionId, offset: section.offset, length: section.length,
-                            evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
-                        }) || []
-                        : (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character =>
-                          (character.section_ids || []).map(sectionId => {
-                            const section = state.sections[sectionId]
-                            return section ? { section_id: sectionId, offset: section.offset, length: section.length,
-                              evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
-                          })) || []
+                      const sectionIds = task.kind === 'overview' || task.kind === 'timeline'
+                        ? (input as { covered_section_ids?: number[] }).covered_section_ids || []
+                        : task.kind === 'threads'
+                          ? (input as { threads?: Array<{ section_ids?: number[] }> }).threads?.flatMap(item => item.section_ids || []) || []
+                          : task.kind === 'uncertainties'
+                            ? (input as { uncertainties?: Array<{ section_ids?: number[] }> }).uncertainties?.flatMap(item => item.section_ids || []) || []
+                            : (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character => character.section_ids || []) || []
+                      const provenance = [...new Set(sectionIds)].map(sectionId => {
+                        const section = state.sections[sectionId]
+                        return section ? { section_id: sectionId, offset: section.offset, length: section.length,
+                          ...(task.kind === 'timeline' ? { evidence: section.events.map(event => event.evidence) } : {}) } : { section_id: sectionId }
+                      })
                       commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
                         artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
                     }
@@ -1067,12 +1070,17 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                       if (responseArtifact) {
                         const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                           validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
-                        if (task.kind === 'overview' || task.kind === 'timeline') {
-                          const provenance = (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
+                        if (task.kind === 'overview' || task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties') {
+                          const sectionIds = task.kind === 'overview' || task.kind === 'timeline'
+                            ? (input as { covered_section_ids?: number[] }).covered_section_ids || []
+                            : task.kind === 'threads'
+                              ? (input as { threads?: Array<{ section_ids?: number[] }> }).threads?.flatMap(item => item.section_ids || []) || []
+                              : (input as { uncertainties?: Array<{ section_ids?: number[] }> }).uncertainties?.flatMap(item => item.section_ids || []) || []
+                          const provenance = [...new Set(sectionIds)].map(sectionId => {
                             const section = state.sections[sectionId]
                             return section ? { section_id: sectionId, offset: section.offset, length: section.length,
-                              evidence: section.events.map(event => event.evidence) } : { section_id: sectionId }
-                          }) || []
+                              ...(task.kind === 'timeline' ? { evidence: section.events.map(event => event.evidence) } : {}) } : { section_id: sectionId }
+                          })
                           commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
                             artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
                         }
