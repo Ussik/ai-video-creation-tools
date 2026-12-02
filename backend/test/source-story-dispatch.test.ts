@@ -11,6 +11,9 @@ process.env.VIDEO_STUDIO_DATA_DIR = dataDir
 const { db, initDb, now } = await import('../src/infrastructure/database/db.js')
 const { sourceModelRecovery } = await import('../src/modules/script/source-model-recovery.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+const { TextOutputLimitError } = await import('../src/infrastructure/providers/text-errors.js')
+const { generateStructuredOutput } = await import('../src/modules/generation/model-output.js')
+const { z } = await import('zod')
 const { synthesizeSourceStoryParts, sourceStorySchema } = await import('../src/modules/script/script-source-story-parts.js')
 initDb()
 after(async () => { db.close(); await rm(dataDir, { recursive: true, force: true }) })
@@ -156,6 +159,138 @@ test('an initial proof cannot bypass its own dispatched request or frozen identi
     await assert.rejects(() => proofCall(f, wrapped))
     assert.deepEqual(f.oldEvidence(), before)
   })
+})
+
+test('a new run reuses exact completed story bytes and keeps the original ledger owner', async () => {
+  const f = await fixture()
+  const original = sourceModelRecovery(f.id, f.newRun, f.identity, async () => '{"characters":[]}', {
+    completedStoryRunIds: [f.oldRun], ordinaryStoryDispatch: () => true,
+  })
+  await proofCall(f, original)
+  db.prepare('DELETE FROM source_request_recovery_actions WHERE project_id=?').run(f.id)
+  const key = digest(f.args.slice(1, 4)), get = () => db.prepare('SELECT * FROM source_model_requests WHERE project_id=? AND request_key=?').get(f.id, key)
+  const before = get()
+  let posts = 0
+  const resumed = sourceModelRecovery(f.id, f.newRun + '-resume', f.identity, async () => { posts++; return 'unexpected replacement' }, {
+    completedStoryRunIds: [f.newRun], ordinaryStoryDispatch: () => true,
+  })
+  assert.equal(await proofCall(f, resumed), '{"characters":[]}')
+  assert.equal(posts, 0)
+  assert.deepEqual(get(), before)
+})
+
+test('an output-limited story attempt retains its partial bytes and replays the typed outcome locally', async () => {
+  const f = await fixture()
+  const original = sourceModelRecovery(f.id, f.newRun, f.identity, async () => {
+    notifyTextRequest('dispatch', { request_id: f.id + '-limited', delivery: 'unknown' })
+    notifyTextRequest('metrics', { delivery: 'completed' })
+    throw new TextOutputLimitError('{"characters":[', 'max_output_tokens', undefined, 123)
+  }, { completedStoryRunIds: [f.oldRun], ordinaryStoryDispatch: () => true })
+  const limited = (error: unknown) => error instanceof TextOutputLimitError && error.partialText === '{"characters":[' && error.outputLimit === 123
+  await assert.rejects(proofCall(f, original), limited)
+  const resumed = sourceModelRecovery(f.id, f.newRun + '-resume', f.identity, async () => assert.fail('must not dispatch'), {
+    completedStoryRunIds: [f.newRun],
+  })
+  await assert.rejects(resumed.readCompleted!(...f.args), limited)
+})
+
+test('known unsent retry retains the old attempt and prompt or schema changes preserve completed responses', async () => {
+  const f = await fixture()
+  const make = (run: string, generate: Parameters<typeof sourceModelRecovery>[3], inherited: string[] = []) =>
+    sourceModelRecovery(f.id, run, f.identity, generate, { completedStoryRunIds: [...inherited, f.oldRun], ordinaryStoryDispatch: () => true })
+  const invoke = (generate: ReturnType<typeof make>, prompt = f.args[2], output = contract) =>
+    withInitialSourceStoryRequest(binding, 'model', prompt, output, () => generate(f.id, 'model', prompt, output, f.args[4]))
+  const old = make(f.newRun, async () => { throw new Error('local config failure before dispatch') })
+  await assert.rejects(invoke(old), /local config failure/)
+  const before = db.prepare('SELECT * FROM source_model_requests WHERE project_id=? AND request_key=?').get(f.id, digest(f.args.slice(1, 4)))
+  const next = make(f.newRun + '-retry', async (_id, _model, prompt, output) => JSON.stringify([prompt, output]), [f.newRun])
+  const first = await invoke(next)
+  const revised = await invoke(next, 'new prompt version')
+  const revisedSchema = await invoke(next, f.args[2], { ...contract, schema: { type: 'object', properties: { characters: { type: 'array' } } } })
+  assert.equal(new Set([first, revised, revisedSchema]).size, 3)
+  const rows = db.prepare("SELECT * FROM source_model_requests WHERE project_id=? AND state='completed'").all(f.id) as Array<{ result: string }>
+  assert.deepEqual(new Set(rows.map(row => row.result)), new Set([first, revised, revisedSchema]))
+  assert.deepEqual(db.prepare('SELECT * FROM source_model_requests WHERE project_id=? AND request_key=?').get(f.id, digest(f.args.slice(1, 4))), before)
+})
+
+test('an elapsed estimate leaves an unknown story dispatch diagnosable and cannot authorize another POST', async () => {
+  const f = await fixture()
+  const key = digest(f.args.slice(1, 4))
+  const original = sourceModelRecovery(f.id, f.newRun, f.identity, async () => {
+    notifyTextRequest('dispatch', { request_id: f.id + '-unknown-story', delivery: 'unknown' })
+    throw new Error('connection lost after dispatch')
+  }, { completedStoryRunIds: [f.oldRun], ordinaryStoryDispatch: () => true })
+  await assert.rejects(proofCall(f, original), /connection lost/)
+  db.prepare('UPDATE source_model_requests SET dispatched_at=? WHERE project_id=? AND request_key=?').run(Date.now() - 3_600_000, f.id, key)
+  const resumed = sourceModelRecovery(f.id, f.newRun + '-resume', f.identity, async () => assert.fail('must not dispatch'), {
+    completedStoryRunIds: [f.newRun], ordinaryStoryDispatch: () => true,
+  })
+  await assert.rejects(() => proofCall(f, resumed), { code: 'source_request_unknown' })
+  const changed = 'changed prompt while old dispatch remains unknown'
+  await assert.rejects(withInitialSourceStoryRequest(binding, 'model', changed, contract, () =>
+    resumed(f.id, 'model', changed, contract, f.args[4])), { code: 'source_request_unknown' })
+})
+
+test('a locally rejected proposal is revalidated from original provider bytes on resume', async () => {
+  const { id, newRun, identity } = await fixture()
+  db.prepare('DELETE FROM source_request_recovery_actions WHERE project_id=?').run(id)
+  let modelCalls = 0, checked = 0
+  const raw = '{"names":["甲辰"]}'
+  const first = sourceModelRecovery(id, newRun, identity, async () => { modelCalls++; return raw })
+  const resumed = sourceModelRecovery(id, newRun + '-resume', identity, async () => { modelCalls++; return raw }, { completedStoryRunIds: [newRun] })
+  const schema = z.object({ names: z.array(z.string()) })
+  const run = (adapter: typeof first, accept: boolean) => generateStructuredOutput('script_source_story_characters_merge', schema,
+    (prompt, output) => adapter(id, 'model', prompt, output, new AbortController().signal), '根据原文核实人物姓名', {
+      maxAttempts: 1,
+      checkpoint: {},
+      validate(value) {
+        checked++
+        assert.deepEqual(value.names, ['甲辰'])
+        if (!accept) throw new Error('测试的旧本地规则拒绝此结果')
+      },
+    })
+  await assert.rejects(run(first, false), /旧本地规则/)
+  assert.deepEqual(await run(resumed, true), { names: ['甲辰'] })
+  assert.equal(modelCalls, 1)
+  assert.equal(checked, 2)
+})
+
+test('a changed producer prompt advances a checkpoint that has only a marker for the old completed response', async () => {
+  const { id, newRun, identity } = await fixture()
+  db.prepare('DELETE FROM source_request_recovery_actions WHERE project_id=?').run(id)
+  const source = { filename: 'story.txt', content: '第一章：旧钟无人修复。' }
+  const section = { offset: 0, length: source.content.length, title: '第一章', summary: '旧钟无人修复。', characters: [], events: [], open_threads: [] }
+  const { sourceAnalysisFixture } = await import('./fixtures/script-source-analysis.js')
+  const state: any = { id: newRun, source_version: 'source', model_id: 'model', status: 'running', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, sections: [section], error: null, updated_at: 'now',
+    story_work: { policy: 'source-story-v6', input_hash: 'fixture', tasks: [] } }
+  const replies: string[] = []
+  let beforeResponse: typeof state.story_work
+  const synthesize = (summary: string, runId: string, inherited: string[], persist: () => void) => {
+    const adapter = sourceModelRecovery(id, runId, identity, async (_id, _model, prompt, output) => {
+      if (output?.name !== 'script_source_story_overview') return sourceAnalysisFixture(prompt)!
+      const raw = JSON.stringify({ covered_section_ids: [0], summary, ending: { summary, section_ids: [0] } })
+      replies.push(raw)
+      notifyTextRequest('dispatch', { request_id: id + '-overview-' + replies.length, delivery: 'unknown' })
+      return raw
+    }, { completedStoryRunIds: inherited })
+    const signal = new AbortController().signal
+    return synthesizeSourceStoryParts(state, Object.assign((prompt: string, output?: typeof contract) => adapter(id, 'model', prompt, output, signal), {
+      readCompleted: (prompt: string, output?: typeof contract) => adapter.readCompleted!(id, 'model', prompt, output, signal),
+    }), persist, signal, source, [{ covered_section_ids: [0], section: { ...section, id: 0, summary } }], value => sourceStorySchema.parse(value))
+  }
+  await assert.rejects(synthesize('旧提示资料', newRun, [], () => {
+    const cp = state.story_work.tasks[0]?.output_candidate?.checkpoint
+    if (cp?.initial_started && !beforeResponse) beforeResponse = structuredClone(state.story_work)
+    if (cp?.raw) throw new Error('interrupt before adopting overview')
+  }), /检查点保存失败/)
+  assert.ok(beforeResponse?.tasks[0]?.output_candidate?.checkpoint.initial_started)
+  state.story_work = beforeResponse
+  state.id += '-resume'
+  assert.equal((await synthesize('新提示资料', state.id, [newRun], () => {})).summary, '新提示资料')
+  assert.equal(replies.length, 2)
+  const rows = db.prepare("SELECT result FROM source_model_requests WHERE project_id=? AND state='completed'").all(id) as Array<{ result: string }>
+  assert.ok(replies.every(reply => rows.some(row => row.result === reply)))
 })
 
 test('story producers prove only exact initial format requests, never their corrections', async () => {

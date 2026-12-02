@@ -22,8 +22,8 @@ function ledgerSnapshot(projectId: string, scope: string, requestKey: string) {
   const epochs = exists('source_request_recovery_epochs') ? db.prepare('SELECT * FROM source_request_recovery_epochs WHERE project_id=? AND scope=? AND request_key=? ORDER BY sequence').all(projectId, scope, requestKey) : []
   const links = exists('source_request_dispatch_links') ? db.prepare('SELECT * FROM source_request_dispatch_links WHERE project_id=? AND scope=? AND request_key=? ORDER BY local_request_id').all(projectId, scope, requestKey) : []
   const late_events = exists('source_request_late_events') ? db.prepare('SELECT * FROM source_request_late_events WHERE project_id=? AND scope=? AND request_key=? ORDER BY id').all(projectId, scope, requestKey) : []
-  const responses = db.prepare('SELECT scope,response_key,payload FROM source_model_responses WHERE project_id=? AND (scope=? OR scope LIKE ?) ORDER BY scope,response_key')
-    .all(projectId, scope, scope + ':epoch:%')
+  const responses = db.prepare('SELECT scope,response_key,payload FROM source_model_responses WHERE project_id=? AND (scope=? OR scope LIKE ? OR scope=?) ORDER BY scope,response_key')
+    .all(projectId, scope, scope + ':epoch:%', scope + ':story-attempt:' + requestKey)
   return { base: base || null, epochs, links, late_events, responses }
 }
 type Event = {
@@ -85,8 +85,8 @@ export function sourceModelAdmissionFact(projectId: string, query: SourceModelAd
   const dispatched = events.some(item => item.outcome === 'dispatched')
   if (valid && dispatched) {
     const epoch = [...snapshot.epochs].reverse().find(row => (row as { run_id?: string }).run_id === event.run_id)
-    const row = (epoch || snapshot.base) as { run_id: string; state: string; delivery: string } | null
-    const verdict = row?.run_id === event.run_id && row.state === 'completed' && row.delivery === 'completed' ? 'completed'
+    const row = (epoch || snapshot.base) as { run_id: string; state: string; delivery: string; result: string | null } | null
+    const verdict = row?.run_id === event.run_id && row.state === 'completed' && row.delivery === 'completed' && typeof row.result === 'string' ? 'completed'
       : row?.run_id === event.run_id && ['accepted', 'output_started'].includes(row.delivery) ? 'accepted' : 'dispatched'
     return { verdict, version, input_hash: event.input_hash, initial_input_hash: event.initial_input_hash,
       phase: event.phase, intent_id: event.intent_id }

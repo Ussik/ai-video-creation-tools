@@ -1,4 +1,4 @@
-import { isLocalModelReplayOnly } from '../generation/model-request-admission.js'
+import { isLocalModelReplayOnly, withStructuredDispatchIntent } from '../generation/model-request-admission.js'
 import { splitSourceStoryScope, retainSourceScopeTransfers } from './script-source-story-scope-transfer.js'
 import { sourceStoryEvidenceInput } from './script-source-evidence-input.js'
 import { storyPartLocalRepair } from './script-source-story-local-repair.js'
@@ -14,7 +14,7 @@ import { sourceTimelineItemSchema, validateTimelineScope, planTimelineLocalRepai
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ScriptSourceAnalysis, ScriptSourceStory, ScriptSourceCharacterEvidenceIssue } from '@video-studio/shared/script/script-source-document'
-import { CompletedOutputReplayMiss, generateStructuredOutput, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator } from '../generation/model-output.js'
+import { CompletedOutputReplayMiss, SettledOutputReplayMiss, generateStructuredOutput, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator } from '../generation/model-output.js'
 import { completeStructuredRoot } from '../generation/structured-output.js'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 import { createGenerationSteps } from './script-generation-steps.js'
@@ -386,6 +386,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     signal.throwIfAborted()
     let saved = checkpoint.tasks.find(item => item?.key === task.key)
     if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved); persist() }
+    const archiveCandidate = () => {
+      const candidate = saved.output_candidate
+      if (!candidate) return
+      saved.retry_history = [...(saved.retry_history || []), {
+        candidate: structuredClone(candidate.checkpoint), message: saved.failure?.message, code: saved.failure?.code,
+      }].slice(-8)
+    }
     // An explicit extraction recovery must issue a fresh request for pending
     // tasks. Include the round only for tasks without a validated result so
     // completed siblings keep their original replay identity.
@@ -469,7 +476,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       ? !!scoped && saved.context.input_hash === scoped.context_hash
       : saved.context.strategy === 'whole-source-v1' && compatibleFullContext &&
         (saved.result !== undefined || !saved.context.fallback_from_hash || saved.context.fallback_from_hash === scoped?.context_hash))
-    if (!compatible) { delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist() }
+    if (!compatible) {
+      if (deliveryUnknown(saved)) throw pendingRequest()
+      archiveCandidate()
+      delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist()
+    }
     let useScoped = !!scoped && (saved.context?.strategy === 'character-evidence-v1' || !saved.context && saved.result === undefined)
     let value: Result | undefined
     if (saved.result !== undefined) {
@@ -639,8 +650,33 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         } catch { /* Try the next immutable candidate, then use normal recovery. */ }
       }
     }
+    let limitedResponse: TextOutputLimitError | undefined
     if (!value && (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
+      if (retained?.checkpoint.input_hash) {
+        const input = requestInput(useScoped, retained)
+        const request = initialStructuredOutputRequest(`script_source_story_${task.kind}`, input.wireSchema, input.prompt)
+        if (retained.checkpoint.input_hash !== request.input_hash) {
+          const cp = retained.checkpoint
+          const phase = cp.correction_started && !cp.correction ? 'correction' : 'initial'
+          const marker = phase === 'correction' ? cp.correction_started : cp.initial_started
+          if (deliveryUnknown(saved)) {
+            if (!marker?.intent_id || !generate.readCompleted) throw pendingRequest()
+            try {
+              await withStructuredDispatchIntent({
+                intent_id: marker.intent_id, input_hash: marker.input_hash, initial_input_hash: cp.input_hash!, phase,
+              }, () => generate.readCompleted!(request.prompt, request.contract))
+              throw pendingRequest()
+            } catch (issue) {
+              if (!(issue instanceof SettledOutputReplayMiss)) throw issue
+            }
+          }
+          archiveCandidate()
+          retained.checkpoint = {}
+          delete saved.failure
+          persist()
+        }
+      }
       const candidates = retained ? [retained] : []
       // An old buggy continuation could replace a complete candidate with an
       // empty diagnosed request. Probe only the code-owned original prompt,
@@ -699,6 +735,15 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         } catch (issue) {
           signal.throwIfAborted()
           failure = issue
+        }
+        if (failure instanceof TextOutputLimitError) {
+          limitedResponse = failure
+          if (replayAttempt === 1) delete candidate.checkpoint.initial_started
+          else { archiveCandidate(); candidate.checkpoint = {} }
+          saved.output_candidate = candidate
+          persist()
+          if (localValidationOnly) throw pendingRequest()
+          break
         }
         if (candidate.checkpoint.raw !== undefined) {
           candidate.replay_version = sourceStoryReplayVersion
@@ -801,6 +846,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             })
             return validatePart(task, envelope(items), state, evidence, tasks)
           }
+          if (limitedResponse && !useScoped && task.kind !== 'overview') return pageList(limitedResponse.partialText)
+          if (limitedResponse && task.kind === 'overview') throw limitedResponse
           const request = async (local: boolean): Promise<Result> => {
             if (!local && saved!.output_checkpoint && task.kind !== 'overview') return pageList()
             let scopeRequired: CharacterScopeRequired | undefined
@@ -878,7 +925,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                   return request(false)
                 }
                 if (scopeRequired) throw scopeRequired
-                if (error instanceof TextOutputLimitError && task.kind !== 'overview') {
+                if (error instanceof TextOutputLimitError) {
+                  if (retained.checkpoint.correction_started && !retained.checkpoint.correction) {
+                    archiveCandidate()
+                    retained.checkpoint = {}
+                    persist()
+                  }
+                  if (task.kind === 'overview') throw error
                   if (local) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
                   return pageList(error.partialText)
                 }
@@ -888,7 +941,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             return local ? { characters: (output as z.infer<typeof charactersSchema>).characters } : output
           }
           if (!useScoped) return request(false)
-          try { return await request(true) }
+          try {
+            if (limitedResponse) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
+            return await request(true)
+          }
           catch (error) {
             stepSignal.throwIfAborted()
             if (!(error instanceof CharacterScopeRequired)) throw error
@@ -1005,7 +1061,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         saved.execution = { ...saved.execution, status: 'failed', ended_at: Date.now() }
         if (!localValidationOnly && !hasUnknownDelivery() && !saved.failure) saved.failure = {
           message: (error instanceof Error ? error.message : String(error)).slice(0, 3000),
-          ...(error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? { code: error.code } : {}),
+          ...(error instanceof TextOutputLimitError ? { code: 'source_story_output_limit' }
+            : error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? { code: error.code } : {}),
         }
         try { persist(); reportTaskProgress() } catch { /* Preserve the original error. */ }
       }
@@ -1020,16 +1077,17 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const concurrency = sourceStoryConcurrency(taskPlanVersion >= 5)
   const completeStage = async (start: number, end: number) => {
     const stage = tasks.slice(start, end)
-    // With a serial worker too, process complete saved siblings before the
-    // unknown task stops this local-only pass. No new request is authorized.
-    if (hasUnknownDelivery() || localValidationOnly) {
+    // Resolve retained markers before starting work that could be blocked by
+    // those markers. Once resolved, subsequent stages can run concurrently.
+    const reconciling = hasUnknownDelivery()
+    if (reconciling || localValidationOnly) {
       const priority = (task: Task) => {
         const saved = checkpoint.tasks.find(t => t.key === task.key)
         return saved?.result !== undefined ? 3 : sourceCheckpointResponseFact(saved?.output_candidate?.checkpoint).saved ? 2 : saved?.output_candidate ? 1 : 0
       }
       stage.sort((a, b) => priority(b) - priority(a))
     }
-    const settled = await settleBounded(stage, concurrency, signal,
+    const settled = await settleBounded(stage, reconciling ? 1 : concurrency, signal,
       task => completeTask(task, tasks.findIndex(item => item.key === task.key)), continueAfterFailure)
     // Do not close the parent budget while a dispatched sibling is still
     // saving its result. Undispatched tasks remain untouched for continuation.

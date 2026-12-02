@@ -3,7 +3,7 @@ import { isStructuredOutputError } from '../generation/model-output.js'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
-export const sourceStoryReplayVersion = 4
+export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
   timeline: '事件与因果', threads: '伏笔与回收', uncertainties: '不确定事项', fact_verify: '原文核对', fact_supplement: '缺失事件补录' }
@@ -71,7 +71,7 @@ export function retryableSourceStoryKeys(state: ScriptSourceAnalysis): string[] 
     (item.status === 'correction_exhausted' || isCharacterCoverageRetry(item) ||
       item.status === 'saved_response' && rejected.has(item.key) ||
       ['source_auto_recovery_exhausted', 'structured_correction_exhausted', 'model_json_syntax',
-        'model_field_contract', 'source_evidence_selection_invalid', 'source_evidence_out_of_range'].includes(item.failure_code || '')))
+        'model_field_contract', 'source_evidence_selection_invalid', 'source_evidence_out_of_range', 'source_story_output_limit'].includes(item.failure_code || '')))
     .map(item => item.key)
 }
 
