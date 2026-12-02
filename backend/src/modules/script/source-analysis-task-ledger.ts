@@ -205,7 +205,7 @@ export function ensureAnalysisTask(input: AnalysisTaskInput) {
   const existing = db.prepare('SELECT id,input_hash FROM analysis_tasks WHERE run_id=? AND task_key=?').get(input.runId, input.taskKey) as { id: string; input_hash: string } | undefined
   const inputHash = hash(input.input)
   if (existing) {
-    if (existing.input_hash !== inputHash) throw new Error(`task ${input.taskKey} input hash 已变化，请创建新 run 或显式版本`) 
+    if (existing.input_hash !== inputHash) throw new Error(`task ${input.taskKey} input hash 已变化，请创建新 run 或显式版本`)
     return existing.id
   }
   const id = newId(), stamp = now()

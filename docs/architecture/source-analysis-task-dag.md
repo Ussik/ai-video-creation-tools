@@ -49,4 +49,3 @@ artifact commits to the mirrored character tasks, then compares readiness
 summaries with the legacy progress view. Later phases migrate the remaining
 task kinds. Removing the legacy path requires an explicit consistency
 observation period and is outside this PR.
-
