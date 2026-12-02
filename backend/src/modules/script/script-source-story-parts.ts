@@ -519,6 +519,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       return {}
     }
     const characterTask = task.kind === 'characters' || task.kind === 'characters_merge'
+    const durableStoryTask = characterTask || task.kind === 'overview'
     const roleSections = (local: boolean) => usesEvidence ? new Set(evidenceInput()!.selected_section_ids)
       : local ? new Set(scoped!.selected_section_ids) : undefined
     const requestInput = (local: boolean, candidate: NonNullable<typeof saved.output_candidate>) => {
@@ -655,13 +656,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
     }
     let limitedResponse: TextOutputLimitError | undefined
-    const durableTaskId = characterTask ? analysisTaskId(state.id, task.key) : undefined
+    const durableTaskId = durableStoryTask ? analysisTaskId(state.id, task.key) : undefined
     const leaseOwner = `source-story:${state.id}:${task.key}:${randomUUID()}`
     let leaseVersion: number | undefined
     let ledgerTaskId: string | undefined
     let ledgerAttemptId: string | undefined
     const ledgerGenerate: StructuredGenerator = async (prompt, contract, context) => {
-      if (!characterTask || !contract) return generate(prompt, contract, context)
+      if (!durableStoryTask || !contract) return generate(prompt, contract, context)
       ledgerTaskId = durableTaskId
       if (!ledgerTaskId) return generate(prompt, contract, context)
       const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
@@ -709,7 +710,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       return result
     }
-    if (characterTask && generate.readCompleted) {
+    if (durableStoryTask && generate.readCompleted) {
       ledgerGenerate.readCompleted = async (prompt, contract) => {
         if (!contract || !durableTaskId) return generate.readCompleted!(prompt, contract)
         const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
@@ -790,7 +791,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         let replayAttempt = 1
         try {
           const input = requestInput(useScoped, candidate)
-          if (characterTask && durableTaskId && candidate.checkpoint.raw !== undefined) {
+          if (durableStoryTask && durableTaskId && candidate.checkpoint.raw !== undefined) {
             ledgerTaskId = durableTaskId
             if (leaseVersion === undefined) {
               const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
@@ -839,14 +840,18 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     if (responseArtifact) {
                       const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                         validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
-                      const provenance = (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character =>
-                        (character.section_ids || []).map(sectionId => {
+                      const provenance = task.kind === 'overview'
+                        ? (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
                           const section = state.sections[sectionId]
                           return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
-                        })) || []
+                        }) || []
+                        : (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character =>
+                          (character.section_ids || []).map(sectionId => {
+                            const section = state.sections[sectionId]
+                            return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                          })) || []
                       commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
-                        artifactType: task.kind, value: input, provenance,
-                        expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
+                        artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
                     }
                   }
                 } catch (validationError) {
@@ -890,7 +895,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         if (candidate.checkpoint.raw !== undefined) {
           candidate.replay_version = sourceStoryReplayVersion
           saved.output_candidate = candidate
-          if (characterTask && ledgerAttemptId && isStructuredOutputError(failure)) {
+          if (durableStoryTask && ledgerAttemptId && isStructuredOutputError(failure)) {
             const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
             if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
               validatorVersion: 'source-story-schema-v1',
@@ -1054,14 +1059,24 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     expansion = parseExpansion(input)
                     if (expansion) throw new EvidenceExpansionRequested(expansion)
                     validateResponse(input, local, false, !!retained.checkpoint.correction && formatRound > 1)
-                    if (characterTask && ledgerTaskId && ledgerAttemptId) {
+                    if (durableStoryTask && ledgerTaskId && ledgerAttemptId) {
                       updateAnalysisTaskStatus(state.id, task.key, 'validating')
                       const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
-                      if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
-                        validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+                      if (responseArtifact) {
+                        const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+                          validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+                        if (task.kind === 'overview') {
+                          const provenance = (input as { covered_section_ids?: number[] }).covered_section_ids?.map(sectionId => {
+                            const section = state.sections[sectionId]
+                            return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                          }) || []
+                          commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
+                            artifactType: task.kind, value: input, provenance, expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
+                        }
+                      }
                     }
                   } catch (error) {
-                    if (characterTask && ledgerAttemptId && retained.checkpoint.raw) {
+                    if (ledgerAttemptId && (task.kind === 'overview' || retained.checkpoint.raw)) {
                       const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
                       if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
                         validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: false },

@@ -18,11 +18,11 @@ function project() {
   return id
 }
 
-function fixture() {
+function fixture(taskKey = 'characters:0', kind = 'characters') {
   const projectId = project()
   const sourceRevisionId = ledger.createSourceRevision({ projectId, sourceRef: { filename: 'script.txt' }, extractedText: '林舟回家。', parserVersion: 'extract-v1' })
   const runId = ledger.createAnalysisRun({ projectId, sourceRevisionId, config: { model: 'synthetic' }, parserVersion: 'extract-v1', promptVersion: 'prompt-v1', schemaVersion: 'schema-v1', validatorVersion: 'validator-v1' })
-  const taskId = ledger.ensureAnalysisTask({ runId, taskKey: 'characters:0', kind: 'characters', input: { section_ids: [0], names: ['林舟'] }, dependencies: ['directory'] })
+  const taskId = ledger.ensureAnalysisTask({ runId, taskKey, kind, input: { section_ids: [0], names: ['林舟'] }, dependencies: ['directory'] })
   return { projectId, sourceRevisionId, runId, taskId }
 }
 
@@ -80,7 +80,7 @@ test('character task attempts increase monotonically and incomplete output canno
 })
 
 test('stale worker cannot commit after another worker takes the expired lease', async () => {
-  const f = fixture()
+  const f = fixture('overview', 'overview')
   const firstLease = ledger.acquireAnalysisTaskLease(f.taskId, 'worker-a', 1)!
   const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { source: 'text' }, modelId: 'synthetic', contractVersion: 'v1' })
   const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: '{"ok":true}', complete: true })
@@ -89,7 +89,7 @@ test('stale worker cannot commit after another worker takes the expired lease', 
   const secondLease = ledger.acquireAnalysisTaskLease(f.taskId, 'worker-b', 60_000)!
   assert.ok(secondLease > firstLease)
   assert.throws(() => ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: report,
-    artifactType: 'characters', value: { ok: true }, provenance: [], expectedLeaseVersion: firstLease, workerId: 'worker-a' }), /lease/)
+    artifactType: 'overview', value: { ok: true }, provenance: [], expectedLeaseVersion: firstLease, workerId: 'worker-a' }), /lease/)
   assert.equal(ledger.analysisReadiness(f.runId).readyAll, false)
 })
 
@@ -148,4 +148,112 @@ test('unknown character dispatch keeps one provider POST and blocks a new attemp
   assert.equal((db.prepare('SELECT status FROM model_attempts WHERE id=?').get(attempt.id) as { status: string }).status, 'unknown')
   assert.throws(() => ledger.acquireAnalysisTaskLease(f.taskId, 'source-story:new'), /未知派发结果/)
   assert.ok(leaseVersion)
+})
+
+test('overview response completes a durable task, replays across runs, and revalidates locally', async () => {
+  const f = fixture('overview', 'overview'), { initSourceModelRecovery, sourceModelRecovery } = await import('../src/modules/script/source-model-recovery.js')
+  const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+  initSourceModelRecovery()
+  const workerId = 'source-overview:first'
+  const input = { task_key: 'overview', prompt: 'synthetic overview prompt', contract: { name: 'overview-v1', schema: { summary: 'string' } } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, input)
+  const leaseVersion = ledger.acquireAnalysisTaskLease(f.taskId, workerId)!
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'overview-v1',
+    traceContext: { analysis_run_id: f.runId, task_key: 'overview', attempt_no: 1 } })
+  let posts = 0
+  const payload = JSON.stringify({ summary: '林舟回家。', covered_section_ids: [0] })
+  const generate = sourceModelRecovery(f.projectId, f.runId, { source: 'overview-ledger-test', model: 'synthetic' }, async () => {
+    posts++
+    notifyTextRequest('dispatch', { request_id: 'overview-dispatch-1', delivery: 'unknown' })
+    notifyTextRequest('metrics', { request_id: 'overview-dispatch-1', delivery: 'completed' })
+    return payload
+  }, {
+    onLedgerDispatch: details => ledger.recordModelAttemptDispatch(attempt.id, { sourceScope: details.scope, sourceRequestKey: details.requestKey,
+      providerRequestId: details.providerRequestId, delivery: 'unknown' }),
+    onLedgerComplete: response => ledger.saveResponseArtifact({ attemptId: attempt.id, payload: response, complete: true, delivery: 'completed' }),
+  })
+  const output = await ledger.withAnalysisAttempt(attempt.id, () => generate(f.projectId, 'synthetic', input.prompt,
+    { name: 'script_source_story_overview', schema: input.contract.schema }, new AbortController().signal))
+  assert.equal(output, payload)
+  assert.equal(posts, 1)
+  const response = ledger.responseArtifactForAttempt(attempt.id)!
+  const failedReport = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'overview-v1',
+    syntax: { passed: true }, evidence: { passed: false, error: '目录章节覆盖不完整' }, domain: { passed: false }, passed: false })
+  assert.ok(failedReport)
+  const passingReport = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'overview-v2',
+    syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+  ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: passingReport,
+    artifactType: 'overview', value: JSON.parse(payload), provenance: [{ section_id: 0, source_offset: 0, source_length: 5 }],
+    expectedLeaseVersion: leaseVersion, workerId })
+  assert.equal(ledger.analysisReadiness(f.runId).readyAll, true)
+
+  const nextRun = ledger.createAnalysisRun({ projectId: f.projectId, sourceRevisionId: f.sourceRevisionId, config: { model: 'synthetic', continuation: true },
+    parserVersion: 'extract-v1', promptVersion: 'prompt-v1', schemaVersion: 'schema-v1', validatorVersion: 'overview-v2' })
+  const nextTaskId = ledger.ensureAnalysisTask({ runId: nextRun, taskKey: 'overview', kind: 'overview', input })
+  const replay = ledger.findReplayableAttempt(f.sourceRevisionId, 'overview', input)!
+  ledger.linkAnalysisTaskAttempt(nextTaskId, replay.attempt_id)
+  const replayLease = ledger.acquireAnalysisTaskLease(nextTaskId, 'source-overview:replay')!
+  const replayReport = ledger.saveValidationReport({ attemptId: replay.attempt_id, responseArtifactId: replay.response_artifact_id,
+    validatorVersion: 'overview-v3', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+  ledger.commitAnalysisArtifact({ taskId: nextTaskId, responseArtifactId: replay.response_artifact_id, validationReportId: replayReport,
+    artifactType: 'overview', value: JSON.parse(replay.payload), provenance: [{ section_id: 0, source_offset: 0, source_length: 5 }],
+    expectedLeaseVersion: replayLease, workerId: 'source-overview:replay' })
+  assert.equal(replay.payload, payload)
+  assert.equal(posts, 1, 'a complete matching overview is replayed locally across runs')
+  assert.equal(ledger.analysisReadiness(nextRun).readyAll, true)
+})
+
+test('overview partial and unknown responses remain non-committable and unknown blocks another attempt', () => {
+  const f = fixture('overview', 'overview'), taskInput = { task_key: 'overview', prompt: 'overview' }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, taskInput)
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: taskInput, modelId: 'synthetic', contractVersion: 'v1' })
+  ledger.recordModelAttemptState(attempt.id, 'unknown', { provider_request_id: 'overview-unknown', source_scope: 'scope', source_request_key: 'key' })
+  assert.throws(() => ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { prompt: 'overview retry' }, modelId: 'synthetic', contractVersion: 'v1' }), /未知派发结果/)
+  ledger.recordModelAttemptState(attempt.id, 'completed', { reconciled: true, provider_request_id: 'overview-unknown' })
+  const partial = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: '{"summary":', complete: false, delivery: 'completed', reconciled: true })
+  assert.throws(() => ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: partial.id, validatorVersion: 'v1', passed: true }), /部分响应/)
+  assert.equal(ledger.committedAnalysisArtifact(f.taskId), undefined)
+})
+
+test('unknown overview dispatch makes one provider POST and blocks automatic redispatch', async () => {
+  const f = fixture('overview', 'overview'), leaseVersion = ledger.acquireAnalysisTaskLease(f.taskId, 'overview:unknown')!
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { task_key: 'overview', prompt: 'uncertain overview' },
+    modelId: 'synthetic', contractVersion: 'overview-v1' })
+  const { initSourceModelRecovery, sourceModelRecovery } = await import('../src/modules/script/source-model-recovery.js')
+  const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+  initSourceModelRecovery()
+  let posts = 0
+  const generate = sourceModelRecovery(f.projectId, f.runId, { source: 'overview-unknown-test', model: 'synthetic' }, async () => {
+    posts++
+    notifyTextRequest('dispatch', { request_id: 'overview-unknown-request', delivery: 'unknown' })
+    throw new Error('connection lost after provider dispatch')
+  }, {
+    onLedgerDispatch: details => ledger.recordModelAttemptDispatch(attempt.id, { sourceScope: details.scope,
+      sourceRequestKey: details.requestKey, providerRequestId: details.providerRequestId, delivery: 'unknown' }),
+    onLedgerSettled: details => ledger.recordModelAttemptState(attempt.id, details.unknown ? 'unknown' : 'settled', { delivery: details.delivery }),
+  })
+  await assert.rejects(ledger.withAnalysisAttempt(attempt.id, () => generate(f.projectId, 'synthetic', 'uncertain overview',
+    { name: 'script_source_story_overview', schema: {} }, new AbortController().signal)), /connection lost/)
+  assert.equal(posts, 1)
+  assert.throws(() => ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { prompt: 'retry overview' },
+    modelId: 'synthetic', contractVersion: 'overview-v1' }), /未知派发结果/)
+  assert.throws(() => ledger.acquireAnalysisTaskLease(f.taskId, 'overview:retry'), /未知派发结果/)
+  assert.equal(ledger.analysisReadiness(f.runId).needsRecovery, true)
+  assert.ok(leaseVersion)
+})
+
+test('overview prompt and contract changes preserve the old attempt and advance task input version', () => {
+  const f = fixture('overview', 'overview')
+  const initialInput = { task_key: 'overview', prompt: 'prompt v1', schema: { summary: 'string' } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, initialInput)
+  const first = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: initialInput, modelId: 'synthetic', contractVersion: 'schema-v1' })
+  ledger.recordModelAttemptState(first.id, 'failed', { delivery: 'not_sent' })
+  const changedInput = { task_key: 'overview', prompt: 'prompt v2', schema: { summary: 'string', ending: 'string' } }
+  assert.equal(ledger.updateAnalysisTaskInputVersion(f.taskId, changedInput), 3)
+  const second = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: changedInput, modelId: 'synthetic', contractVersion: 'schema-v2' })
+  assert.equal(second.attemptNo, first.attemptNo + 1)
+  assert.equal((db.prepare('SELECT status FROM model_attempts WHERE id=?').get(first.id) as { status: string }).status, 'failed')
+  const firstHash = (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(first.id) as { normalized_input_hash: string }).normalized_input_hash
+  const secondHash = (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(second.id) as { normalized_input_hash: string }).normalized_input_hash
+  assert.notEqual(firstHash, secondHash)
 })

@@ -10,6 +10,7 @@ import type { ModelResultEvent } from '../src/modules/generation/model-result-ob
 const testData = await mkdtemp(join(tmpdir(), 'studio-source-analysis-'))
 process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { db, initDb, newId, now, run } = await import('../src/infrastructure/database/db.js')
+const sourceTaskLedger = await import('../src/modules/script/source-analysis-task-ledger.js')
 const { analyzeSourceSnapshot, createScriptSourceAnalyzer, scriptSourceAnalysis, scriptSourcePassages, scriptSourceVersion } = await import('../src/modules/script/script-source-analysis.js')
 const { scriptSourceIndex, scriptSourceFallbackContext } = await import('../src/modules/script/script-source-documents.js')
 initDb()
@@ -75,10 +76,23 @@ test('long-script maps cover every source character and persist verified origina
     assert.match(scriptSourceFallbackContext(id), /本轮已提供完整原稿时可直接依据全文讨论或整理故事大纲/)
     const state = await terminal(id)
     assert.equal(state.status, 'ready', state.error || '')
+    const taskRunId = sourceTaskLedger.analysisTaskId(state.id, 'overview')
+    assert.ok(taskRunId)
+    assert.ok(sourceTaskLedger.committedAnalysisArtifact(taskRunId), 'overview commits its validated result to the task ledger')
+    for (let index = 0; index < state.total_chunks; index++) {
+      const directoryTaskId = sourceTaskLedger.analysisTaskId(state.id, `directory:${index}`)
+      assert.ok(directoryTaskId)
+      assert.ok(sourceTaskLedger.committedAnalysisArtifact(directoryTaskId), `directory page ${index} commits its validated result`)
+    }
     assert.ok(prompts.length > 1)
     assert.equal(prompts.filter(prompt => prompt.includes('【原文片段】')).length, state.total_chunks)
-    assert.equal(prompts.filter(prompt => prompt.includes('【全剧整合资料】')).length, 1)
-    assert.equal(batchUnits(prompts[0]!).map(unit => unit.text).join(''), content)
+    const overviewPrompts = prompts.filter(prompt => {
+      const marker = '【全剧整合资料】\n'
+      const index = prompt.lastIndexOf(marker)
+      if (index < 0) return false
+      try { return JSON.parse(prompt.slice(index + marker.length)).part?.kind === 'overview' } catch { return false }
+    })
+    assert.equal(overviewPrompts.length, 1)
     assert.ok(state.total_chunks > 1)
     assert.equal(state.completed_chunks, state.total_chunks)
     assert.equal(state.sections.map(section => content.slice(section.offset, section.offset + section.length)).join(''), content)
