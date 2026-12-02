@@ -25,27 +25,31 @@ the `script_source_analyses` snapshot, `script_step_checkpoints`, or
 
 The analyzer creates a source revision and a run before queueing. Directory
 pages and character discovery/merge tasks are mirrored from the existing
-analysis state into `analysis_tasks`. The existing request ledger remains
-responsible for provider dispatch and its unknown-result barrier. No paid
-provider is called by this slice.
+analysis state into `analysis_tasks`. Character tasks now keep versioned task
+inputs, create a ledger attempt before their model call, and carry the attempt through the
+existing `sourceModelRecovery` dispatch callback. Provider request identity,
+source scope/request key, delivery, and response key remain owned by
+`source_model_requests`. Complete bytes become response artifacts and pass
+through syntax, evidence, and domain reports before a lease-checked artifact
+commit. A completed response with an exact source revision, task key, and
+normalized request hash is linked to a continuation task and replayed locally.
 
 ## Known boundaries
 
 The current source workflow still stores its active task execution and
-validation state in the legacy analysis snapshot. Event, thread, uncertainty,
-and quality tasks are not yet mirrored. `model_attempts`, `response_artifacts`,
-`validation_reports`, and `analysis_artifacts` have durable APIs and synthetic
-tests, but existing `source_model_requests` are not yet automatically linked
-to them, and UI readiness still reads the legacy snapshot. Legacy snapshots
-remain readable and are not deleted during this migration.
+validation state in the legacy analysis snapshot. This Phase C slice only
+closes the loop for `characters:*` and `characters_merge:*`. Directory,
+event, thread, uncertainty, and fact-verification tasks remain on the old
+execution path. Legacy snapshots remain readable and are not deleted during
+this migration.
 
 ## Rollout and rollback
 
 Phase A keeps the request/checkpoint recovery tests unchanged and adds ledger
 unit tests with synthetic responses and a temporary SQLite database. Phase B
-backfills revisions and runs from existing snapshots. Phase C connects
-character model attempts, replayable responses, validation, and per-task
-artifact commits to the mirrored character tasks, then compares readiness
-summaries with the legacy progress view. Later phases migrate the remaining
+backfills revisions and runs from existing snapshots. Phase C is this
+character-task vertical slice. It connects model attempts, provider identity,
+replayable responses, layered validation, and per-task artifact commits while
+leaving the old snapshot as the fallback. Later phases migrate the remaining
 task kinds. Removing the legacy path requires an explicit consistency
 observation period and is outside this PR.

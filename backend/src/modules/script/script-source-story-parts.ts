@@ -11,7 +11,7 @@ import { reportModelResult } from '../generation/model-result-observation.js'
 import { currentModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
 import { knowledgeInstructions, knowledgeContext } from './script-source-knowledge.js'
 import { sourceTimelineItemSchema, validateTimelineScope, planTimelineLocalRepair } from './script-source-timeline-scope.js'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { ScriptSourceAnalysis, ScriptSourceStory, ScriptSourceCharacterEvidenceIssue } from '@video-studio/shared/script/script-source-document'
 import { CompletedOutputReplayMiss, SettledOutputReplayMiss, generateStructuredOutput, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator } from '../generation/model-output.js'
@@ -31,6 +31,10 @@ import { normalizeSourceUncertainties } from './script-source-uncertainty-output
 import { rejectedSourceStoryResponse, sourceStoryReplayVersion } from './script-source-story-progress.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
+import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
+  findAttemptForInput,
+  recordModelAttemptState, responseArtifactForAttempt, saveResponseArtifact, saveValidationReport, commitAnalysisArtifact,
+  linkAnalysisTaskAttempt, updateAnalysisTaskInputVersion, updateAnalysisTaskStatus, withAnalysisAttempt } from './source-analysis-task-ledger.js'
 
 const ids = z.array(z.number().int().min(0)).min(1).max(1000)
 export const sourceStorySchema = z.object({
@@ -651,6 +655,89 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
     }
     let limitedResponse: TextOutputLimitError | undefined
+    const durableTaskId = characterTask ? analysisTaskId(state.id, task.key) : undefined
+    const leaseOwner = `source-story:${state.id}:${task.key}:${randomUUID()}`
+    let leaseVersion: number | undefined
+    let ledgerTaskId: string | undefined
+    let ledgerAttemptId: string | undefined
+    const ledgerGenerate: StructuredGenerator = async (prompt, contract, context) => {
+      if (!characterTask || !contract) return generate(prompt, contract, context)
+      ledgerTaskId = durableTaskId
+      if (!ledgerTaskId) return generate(prompt, contract, context)
+      const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
+      const revisionId = analysisSourceRevisionId(state.id)
+      const replay = revisionId ? findReplayableAttempt(revisionId, task.key, normalizedInput) : undefined
+      const previousAttempt = revisionId ? findAttemptForInput(revisionId, task.key, normalizedInput) : undefined
+      if (previousAttempt?.status === 'unknown') {
+        if (!previousAttempt.provider_request_id || !previousAttempt.source_scope || !previousAttempt.source_request_key) {
+          throw Object.assign(new Error('人物任务的未知请求缺少精确 provider identity，不能恢复或重发'), { code: 'source_request_unknown', delivery: 'unknown' })
+        }
+        const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner, 60_000, {
+          providerRequestId: previousAttempt.provider_request_id, sourceScope: previousAttempt.source_scope,
+          sourceRequestKey: previousAttempt.source_request_key,
+        })
+        if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+        leaseVersion = acquired
+        ledgerAttemptId = previousAttempt.attempt_id
+        const result = await withAnalysisAttempt(previousAttempt.attempt_id, () => generate(prompt, contract, context))
+        if (!responseArtifactForAttempt(previousAttempt.attempt_id)) {
+          recordModelAttemptState(previousAttempt.attempt_id, 'completed', { reconciled: true,
+            provider_request_id: previousAttempt.provider_request_id || undefined,
+            source_scope: previousAttempt.source_scope || undefined, source_request_key: previousAttempt.source_request_key || undefined,
+            response_key: previousAttempt.response_key || undefined })
+          saveResponseArtifact({ attemptId: previousAttempt.attempt_id, payload: result, complete: true, delivery: 'completed' })
+        }
+        return result
+      }
+      if (replay) {
+        ledgerAttemptId = replay.attempt_id
+        linkAnalysisTaskAttempt(ledgerTaskId, replay.attempt_id)
+        return replay.payload
+      }
+      updateAnalysisTaskInputVersion(ledgerTaskId, normalizedInput)
+      const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner)
+      if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+      leaseVersion = acquired
+      const attempt = createModelAttempt({ taskId: ledgerTaskId, normalizedInput, modelId: state.model_id,
+        contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
+        traceContext: { analysis_run_id: state.id, task_key: task.key } })
+      ledgerAttemptId = attempt.id
+      const result = await withAnalysisAttempt(attempt.id, () => generate(prompt, contract, context))
+      if (!responseArtifactForAttempt(attempt.id)) {
+        recordModelAttemptState(attempt.id, 'completed', { reconciled: true, replayed_from_legacy_request: !!replay })
+        saveResponseArtifact({ attemptId: attempt.id, payload: result, complete: true, delivery: 'completed' })
+      }
+      return result
+    }
+    if (characterTask && generate.readCompleted) {
+      ledgerGenerate.readCompleted = async (prompt, contract) => {
+        if (!contract || !durableTaskId) return generate.readCompleted!(prompt, contract)
+        const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
+        const replay = findReplayableAttempt(analysisSourceRevisionId(state.id) || '', task.key, normalizedInput)
+        if (replay) {
+          ledgerAttemptId = replay.attempt_id
+          linkAnalysisTaskAttempt(durableTaskId, replay.attempt_id)
+          const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
+          if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+          leaseVersion = acquired
+          return replay.payload
+        }
+        updateAnalysisTaskInputVersion(durableTaskId, normalizedInput)
+        const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
+        if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+        leaseVersion = acquired
+        const attempt = createModelAttempt({ taskId: durableTaskId, normalizedInput, modelId: state.model_id,
+          contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
+          traceContext: { analysis_run_id: state.id, task_key: task.key, replay: true } })
+        ledgerAttemptId = attempt.id
+        const result = await withAnalysisAttempt(attempt.id, () => generate.readCompleted!(prompt, contract))
+        if (result && !responseArtifactForAttempt(attempt.id)) {
+          recordModelAttemptState(attempt.id, 'completed', { reconciled: true, replayed_from_legacy_request: true })
+          saveResponseArtifact({ attemptId: attempt.id, payload: result, complete: true, delivery: 'completed' })
+        }
+        return result
+      }
+    }
     if (!value && (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
       if (retained?.checkpoint.input_hash) {
@@ -698,11 +785,34 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         candidates.push({ context_hash: candidateHash(useScoped), checkpoint: {} })
       }
       for (const candidate of candidates) {
+        ledgerAttemptId = undefined
         let failure: unknown
         let replayAttempt = 1
         try {
           const input = requestInput(useScoped, candidate)
-          value = await generateStructuredOutput(`script_source_story_${task.kind}`, input.responseSchema, generate, input.prompt, {
+          if (characterTask && durableTaskId && candidate.checkpoint.raw !== undefined) {
+            ledgerTaskId = durableTaskId
+            if (leaseVersion === undefined) {
+              const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
+              if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+              leaseVersion = acquired
+            }
+            const normalizedInput = { task_key: task.key, prompt: input.prompt, contract: { name: `script_source_story_${task.kind}`, schema: input.wireSchema } }
+            const replay = findReplayableAttempt(analysisSourceRevisionId(state.id) || '', task.key, normalizedInput)
+            if (replay) {
+              ledgerAttemptId = replay.attempt_id
+              linkAnalysisTaskAttempt(durableTaskId, replay.attempt_id)
+            }
+            else {
+              const attempt = createModelAttempt({ taskId: durableTaskId, normalizedInput, modelId: state.model_id,
+                contractVersion: createHash('sha256').update(JSON.stringify(input.wireSchema)).digest('hex'),
+                traceContext: { analysis_run_id: state.id, task_key: task.key, legacy_checkpoint_replay: true } })
+              ledgerAttemptId = attempt.id
+              recordModelAttemptState(attempt.id, 'completed', { reconciled: true, legacy_checkpoint_replay: true })
+              saveResponseArtifact({ attemptId: attempt.id, payload: candidate.checkpoint.raw, complete: true, delivery: 'completed' })
+            }
+          }
+          const response = await generateStructuredOutput(`script_source_story_${task.kind}`, input.responseSchema, ledgerGenerate, input.prompt, {
               signal, completedOnly: true, checkpoint: candidate.checkpoint, preserveInputIdentity: true, localRepairOnly: evidenceMode,
               context: { ...currentModelRequestContext(), policy: currentModelRequestContext()?.policy || modelTaskPolicies.generation, resultDetails: { task_key: task.key, section_ids: task.section_ids || [], request_category: 'local_reuse' } },
               ...sourceStructuredPolicy(evidenceMode), ...localRepairOptions(candidate), requestSchema: input.wireSchema, normalize: input.normalize,
@@ -716,9 +826,41 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                 const expansion = parseExpansion(input); if (expansion) throw new EvidenceExpansionRequested(expansion)
                 const spent = !!candidate.checkpoint.correction
                 const original = candidate.checkpoint.raw === candidate.checkpoint.original_raw
-                validateResponse(input, useScoped, spent && original && !candidate.role_reference_input && replayAttempt === 1, spent && replayAttempt > 1)
+                try {
+                  if (ledgerTaskId && leaseVersion === undefined) {
+                    const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner)
+                    if (acquired === undefined) throw new Error(`人物任务「${task.key}」已由其他 worker 持有`)
+                    leaseVersion = acquired
+                  }
+                  if (ledgerTaskId) updateAnalysisTaskStatus(state.id, task.key, 'validating')
+                  validateResponse(input, useScoped, spent && original && !candidate.role_reference_input && replayAttempt === 1, spent && replayAttempt > 1)
+                  if (ledgerTaskId && ledgerAttemptId && candidate.checkpoint.raw) {
+                    const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
+                    if (responseArtifact) {
+                      const report = saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+                        validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+                      const provenance = (input as { characters?: Array<{ section_ids?: number[] }> }).characters?.flatMap(character =>
+                        (character.section_ids || []).map(sectionId => {
+                          const section = state.sections[sectionId]
+                          return section ? { section_id: sectionId, offset: section.offset, length: section.length } : { section_id: sectionId }
+                        })) || []
+                      commitAnalysisArtifact({ taskId: ledgerTaskId, responseArtifactId: responseArtifact.id, validationReportId: report,
+                        artifactType: task.kind, value: input, provenance,
+                        expectedLeaseVersion: leaseVersion, workerId: leaseOwner })
+                    }
+                  }
+                } catch (validationError) {
+                  if (ledgerTaskId && ledgerAttemptId && candidate.checkpoint.raw) {
+                    const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
+                    if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+                      validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true },
+                      domain: { passed: false, error: validationError instanceof Error ? validationError.message : String(validationError) }, passed: false })
+                  }
+                  throw validationError
+                }
               },
             })
+          value = response
           if (useScoped) value = { characters: (value as z.infer<typeof charactersSchema>).characters }
           if (referencesByTask.has(task.key)) saved.fact_role_units = [...referencesByTask.get(task.key)!]
           archiveStorySyntax(state, task.key, candidate.checkpoint)
@@ -748,6 +890,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         if (candidate.checkpoint.raw !== undefined) {
           candidate.replay_version = sourceStoryReplayVersion
           saved.output_candidate = candidate
+          if (characterTask && ledgerAttemptId && isStructuredOutputError(failure)) {
+            const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
+            if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+              validatorVersion: 'source-story-schema-v1',
+              syntax: { passed: !('code' in failure) || failure.code !== 'model_json_syntax', error: 'code' in failure ? failure.code : undefined },
+              evidence: { passed: false }, domain: { passed: false }, passed: false })
+          }
           persist()
         }
         // A crash may leave the complete expansion directive before its domain
@@ -870,7 +1019,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             const initialGenerate: StructuredGenerator = (prompt, contract, context) => {
               if (formatRound === 1 && contract?.name === `script_source_story_${task.kind}`)
                 return withInitialSourceStoryRequest({ task_key: task.key, candidate_hash: binding }, state.model_id, prompt, contract,
-                  () => generate(prompt, contract, context))
+                  () => ledgerGenerate(prompt, contract, context))
               const cp = retained.checkpoint, frozen = cp.correction_request
               if (state.ordinary_story_dispatch && correctionAvailable && formatRound === 2 && [`script_source_story_${task.kind}`, `script_source_story_${task.kind}_local_repair`].includes(contract?.name || '') &&
                 cp.raw !== undefined && cp.original_raw === cp.raw && !cp.initial_started && !cp.correction && frozen &&
@@ -881,11 +1030,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                   return withDerivedSourceCorrectionRequest({ task_key: task.key, candidate_hash: binding,
                     base_input_hash: initial.input_hash, initial_request_key: sourceDispatchRequestKey(state.model_id, initial.prompt, initial.contract),
                     initial_response_hash: createHash('sha256').update(cp.original_raw).digest('hex'), correction_input_hash: frozen.input_hash },
-                  state.model_id, prompt, contract!, () => generate(prompt, contract, context))
+                  state.model_id, prompt, contract!, () => ledgerGenerate(prompt, contract, context))
               }
-              return generate(prompt, contract, context)
+              return ledgerGenerate(prompt, contract, context)
             }
-            if (generate.readCompleted) initialGenerate.readCompleted = (...args) => generate.readCompleted!(...args)
+            if (ledgerGenerate.readCompleted) initialGenerate.readCompleted = (...args) => ledgerGenerate.readCompleted!(...args)
             const output = await generateStructuredOutput(`script_source_story_${task.kind}`,
               requestSchema, initialGenerate, requestPrompt, {
                 signal: stepSignal, checkpoint: retained.checkpoint, persistCheckpoint: persist, preserveInputIdentity: true,
@@ -905,7 +1054,19 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     expansion = parseExpansion(input)
                     if (expansion) throw new EvidenceExpansionRequested(expansion)
                     validateResponse(input, local, false, !!retained.checkpoint.correction && formatRound > 1)
+                    if (characterTask && ledgerTaskId && ledgerAttemptId) {
+                      updateAnalysisTaskStatus(state.id, task.key, 'validating')
+                      const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
+                      if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+                        validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+                    }
                   } catch (error) {
+                    if (characterTask && ledgerAttemptId && retained.checkpoint.raw) {
+                      const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
+                      if (responseArtifact) saveValidationReport({ attemptId: responseArtifact.attempt_id, responseArtifactId: responseArtifact.id,
+                        validatorVersion: 'source-story-domain-v1', syntax: { passed: true }, evidence: { passed: false },
+                        domain: { passed: false, error: error instanceof Error ? error.message : String(error) }, passed: false })
+                    }
                     const issue = (error as { sourceEvidenceIssue?: ScriptSourceCharacterEvidenceIssue })?.sourceEvidenceIssue
                     if (issue) lastEvidenceIssue = issue
                     if (local && (!evidenceMode || error instanceof CharacterScopeRequired)) {

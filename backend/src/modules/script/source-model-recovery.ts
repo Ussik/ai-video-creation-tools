@@ -198,7 +198,13 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     ordinaryQualityDispatch?: (request: InitialSourceQualityRequest) => boolean;
     ordinaryCorrectionDispatch?: (request: DerivedSourceCorrectionRequest, initialRunId: string) => boolean;
     ordinaryRepairDispatch?: (request: InitialSourceRepairRequest) => boolean;
-    ordinaryRepairCorrectionDispatch?: (request: DerivedSourceRepairCorrectionRequest, initialRunId: string) => boolean } = {}) {
+    ordinaryRepairCorrectionDispatch?: (request: DerivedSourceRepairCorrectionRequest, initialRunId: string) => boolean;
+    onLedgerDispatch?: (details: { scope: string; requestKey: string; responseKey?: string; providerRequestId?: string }) => void;
+    onLedgerResponseKey?: (responseKey: string) => void;
+    onLedgerMetrics?: (details: { providerRequestId?: string; delivery?: string; outputStarted?: boolean }) => void;
+    onLedgerSettled?: (details: { delivery: string; unknown: boolean; sent: boolean }) => void;
+    onLedgerPartial?: (payload: string, delivery: string) => void;
+    onLedgerComplete?: (payload: string, identity: { scope: string; requestKey: string; responseKey?: string; providerRequestId?: string }) => void } = {}) {
   markSourceModelRun(projectId, runId)
   const scope = requestScope(identity, options.requestNamespace)
   const completedStoryRuns = new Set([...(options.completedStoryRunIds || []),
@@ -216,6 +222,16 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       db.prepare(`INSERT INTO source_model_responses (project_id,scope,response_key,payload) VALUES (?,?,?,?)
         ON CONFLICT(project_id,scope,response_key) DO UPDATE SET payload=excluded.payload`).run(projectId, responseScope, key, JSON.stringify(value))
     },
+  }
+  const linkedProviderRequestId = (requestScopeValue: string, requestKey: string, requestRunIds: string[]) => {
+    const rows = db.prepare(`SELECT local_request_id FROM source_request_dispatch_links
+      WHERE project_id=? AND scope=? AND request_key=? ORDER BY rowid DESC LIMIT 2`).all(projectId, requestScopeValue, requestKey) as Array<{ local_request_id: string }>
+    const matching = rows.filter(item => requestRunIds.some(candidate => {
+      const row = db.prepare('SELECT 1 FROM source_request_dispatch_links WHERE project_id=? AND scope=? AND request_key=? AND run_id=? AND local_request_id=?')
+        .get(projectId, requestScopeValue, requestKey, candidate, item.local_request_id)
+      return !!row
+    }))
+    return matching.length === 1 ? matching[0]!.local_request_id : undefined
   }
   // A process reconstruction may consume the last complete upstream reply once.
   // Repeated semantic work inside the same live run remains intentional new work.
@@ -302,6 +318,9 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           WHERE project_id=? AND scope=? AND request_key=? AND run_id=? AND state='completed'`)
           .run(runId, now(), projectId, scope, key, row.run_id)
       }
+      options.onLedgerComplete?.(row.result, { scope, requestKey: key,
+        ...(row.response_key ? { responseKey: row.response_key } : {}),
+        ...(linkedProviderRequestId(scope, key, runs) ? { providerRequestId: linkedProviderRequestId(scope, key, runs) } : {}) })
       delivered.add(key)
       return row.result
     }
@@ -502,6 +521,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           backgroundKey = responseKey
           if (epoch && sourceRecoveryEpochCurrent({ ...epoch, run_id: runId })) db.prepare('UPDATE source_request_recovery_epochs SET response_key=? WHERE id=? AND run_id=?').run(responseKey, epoch.id, runId)
           else if (!frozenSourceRequest(projectId, scope, key)) db.prepare('UPDATE source_model_requests SET response_key=? WHERE project_id=? AND scope=? AND request_key=?').run(responseKey, projectId, scope, key)
+          options.onLedgerResponseKey?.(responseKey)
         }
         return value
       },
@@ -519,6 +539,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           backgroundKey = responseKey
           if (epoch && sourceRecoveryEpochCurrent({ ...epoch, run_id: runId })) db.prepare('UPDATE source_request_recovery_epochs SET response_key=? WHERE id=? AND run_id=?').run(responseKey, epoch.id, runId)
           else if (!frozenSourceRequest(projectId, scope, key)) db.prepare('UPDATE source_model_requests SET response_key=? WHERE project_id=? AND scope=? AND request_key=?').run(responseKey, projectId, scope, key)
+          options.onLedgerResponseKey?.(responseKey)
         }
         if (value?.state === 'creating' && !previous) createdBackgrounds.set(responseKey, { scope: responseScope, payload: JSON.stringify(value) })
         else if (!value || value.state === 'accepted') createdBackgrounds.delete(responseKey)
@@ -572,6 +593,9 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
                 recordSourceDispatch(projectId, scope, key, runId, stamp, metric.request_id)
               }
               parent?.onDispatch?.(value)
+              options.onLedgerDispatch?.({ scope, requestKey: key,
+                ...(typeof backgroundKey === 'string' ? { responseKey: backgroundKey } : {}),
+                ...(typeof metric.request_id === 'string' ? { providerRequestId: metric.request_id } : {}) })
               recordSourceModelAdmission(projectId, runId, scope, key, intent, 'dispatched')
               if (options.requestNamespace) {
                 if (typeof metric.request_id !== 'string' || !metric.request_id) sourceRecoveryConflict('受控恢复请求缺少精确派发身份')
@@ -594,6 +618,10 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         const metric = value && typeof value === 'object' ? value as Record<string, unknown> : {}
         if (metric.kind !== 'transport') recordSourceUpstream(metric.request_id, metric.upstream_request_id, epoch?.id)
         if (!blockedDispatch && metric.kind !== 'transport' && typeof metric.delivery === 'string') delivery = metric.delivery
+        options.onLedgerMetrics?.({
+          ...(typeof metric.request_id === 'string' ? { providerRequestId: metric.request_id } : {}),
+          ...(typeof metric.delivery === 'string' ? { delivery: metric.delivery } : {}), outputStarted: metric.output_started === true,
+        })
         parent?.onMetrics?.(value)
       },
     }, async () => {
@@ -604,9 +632,11 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           issue instanceof TextProviderError && (storyPart || issue.retryable) && issue.responseTerminated
         if (storyPart && issue instanceof TextOutputLimitError && !blockedDispatch) {
           if (!upsert('settled', 'completed', sourceStoryOutputLimit(issue))) sourceRecoveryConflict('当前请求的输出上限结果保存失败')
+          options.onLedgerPartial?.(issue.partialText, delivery)
         } else if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
         else if (terminated) upsert('failed', delivery)
         else if (!blockedDispatch && (!dispatched || delivery === 'not_sent' || delivery === 'rejected' || delivery === 'completed')) upsert('settled', delivery)
+        options.onLedgerSettled?.({ delivery, unknown: delivery === 'unknown' || delivery === 'accepted', sent: completedDispatch })
         // Unknown/accepted dispatch identity remains durable across automatic
         // startup recovery and an explicit retry with a new analyzer run ID.
         throw issue
@@ -614,6 +644,9 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       // Completion persistence is outside the provider-failure catch. A failed
       // write must preserve the dispatch barrier even if upstream completed.
       if (!upsert('completed', 'completed', result)) sourceRecoveryConflict('原执行结果晚于新的恢复决定，已隔离保存而未采用')
+      options.onLedgerComplete?.(result, { scope, requestKey: key,
+        ...(typeof backgroundKey === 'string' ? { responseKey: backgroundKey } : {}),
+        ...(linkedProviderRequestId(scope, key, runs) ? { providerRequestId: linkedProviderRequestId(scope, key, runs) } : {}) })
       delivered.add(key)
       args[4].throwIfAborted()
       return result
