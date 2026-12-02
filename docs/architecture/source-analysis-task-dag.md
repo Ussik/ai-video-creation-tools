@@ -70,6 +70,57 @@ snapshots and source request recovery. Removing the
 legacy path requires an explicit consistency observation period and is outside
 this PR.
 
+## Phase E observation and consistency audit
+
+The internal `readSourceAnalysisConsistency(projectId, runId)` helper reads
+SQLite in a single transaction. It reports task and artifact counts alongside
+the snapshot for the exact run. The active legacy snapshot, checkpoints, and
+`source_model_requests` still drive execution and recovery.
+
+| Legacy observation | Ledger comparison |
+| --- | --- |
+| Directory index below `completed_chunks` | Compare to `ready` with a current committed artifact |
+| Directory candidate or saved response | Candidate bytes are visible before artifact commit |
+| Story task result, including fact batches | Compare to `ready` with a current committed artifact |
+| Unknown delivery checkpoint | Compare to task and attempt state and count request blockers separately |
+| Saved response, running, failure, or blocked story task | Report the checkpoint and execution status alongside the ledger status |
+| Final story with compacted task checkpoints | Compare run status and directory progress. Per-task story comparison is unavailable |
+
+Current artifact counts follow `result_artifact_id`. Historical artifact counts
+include superseded results. Readiness applies to registered tasks. A finalized
+snapshot can contain work that never registered a task, and optional task kinds
+can be absent. Legacy snapshots can also be replaced by newer runs. A missing
+counterpart is reported explicitly. Payload equivalence, validation decisions,
+lease ownership, normalization, and quality-review progress have no complete
+cross-store mapping. Legacy and ledger writes can become visible at different
+points in an active run.
+
+The helper reports unresolved ledger attempts and legacy request blockers
+independently because the same dispatch can appear in both stores. The request
+blocker reader excludes accepted background responses with a recoverable
+provider identity. Use the existing recovery APIs to decide what can resume.
+
+The synthetic extraction retry finishes with a ready legacy snapshot while
+the continued directory and event fact verification tasks lack current
+artifacts. It exposes the directory mismatch and missing ledger readiness
+without changing the published story. Ready status mirrored from a snapshot
+can also lack a committed artifact. The audit flags that condition per task.
+The lease test confirms a superseded worker cannot commit once a successor
+takes over. The current commit check compares owner and lease version.
+Elapsed wall-clock expiry before takeover appears as an audit diagnostic on
+running or validating tasks.
+
+`readSourceAnalysisAttemptTrace(projectId, attemptId)` resolves the origin
+run and task through SQLite relations and exposes persisted source scope,
+request key, dispatch request ID, and response key when available. The
+`provider_request_id` column carries the dispatch callback's local request
+identity in the synthetic transport. Local and
+replayed responses can lack a dispatch identity. Langfuse records an opaque
+task and request reference with sampling and delivery handled separately.
+Phase E verifies local correlation with synthetic dispatches. Live Langfuse
+export, process restarts against real providers, and sustained parity on
+production snapshots still need operational observation before a cutover.
+
 ## Verification
 
 Synthetic temporary-SQLite ledger tests cover fact verification and supplement
@@ -81,6 +132,12 @@ validator version, unknown dispatch protection, sibling isolation, and expired
 lease rejection. The focused ledger, source-story, and source request recovery
 workflow suites, backend TypeScript build, and `git diff --check` are the
 verification targets for this PR.
+
+Phase E's focused run covers 249 tests, with 232 passing and 17 failing.
+The same set on base `5669567e3b8b762112407e80383e4ba51405ab98` has 227
+passes and the same 17 failures across 244 tests. All five new
+consistency tests pass. The backend TypeScript build and `git diff --check`
+also pass.
 
 The existing `source-model-recovery` suite has three failures and
 `source-story-dispatch` has two failures. Both sets reproduce on the Phase C
