@@ -53,3 +53,16 @@ replayable responses, layered validation, and per-task artifact commits while
 leaving the old snapshot as the fallback. Later phases migrate the remaining
 task kinds. Removing the legacy path requires an explicit consistency
 observation period and is outside this PR.
+
+## Verification
+
+Synthetic temporary-SQLite ledger tests cover task input versions, attempt
+numbering, provider identity linkage, complete and partial responses, validation
+failure followed by a new validator version, cross-run response replay, unknown
+dispatch protection, and expired lease rejection. The focused ledger, source
+story-parts, and source request recovery workflow suites pass, along with the
+backend TypeScript build and `git diff --check`.
+
+The existing `source-model-recovery` suite has three failures and
+`source-story-dispatch` has two failures. Both sets reproduce on a clean
+worktree at main commit `7a51de0`.
