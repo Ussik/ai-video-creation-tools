@@ -255,7 +255,7 @@ test('a locally rejected proposal is revalidated from original provider bytes on
   assert.equal(checked, 2)
 })
 
-test('a changed producer prompt advances the story checkpoint to a fresh attempt with old bytes retained', async () => {
+test('a changed producer prompt advances a checkpoint that has only a marker for the old completed response', async () => {
   const { id, newRun, identity } = await fixture()
   db.prepare('DELETE FROM source_request_recovery_actions WHERE project_id=?').run(id)
   const source = { filename: 'story.txt', content: '第一章：旧钟无人修复。' }
@@ -265,11 +265,13 @@ test('a changed producer prompt advances the story checkpoint to a fresh attempt
     completed_chunks: 1, total_chunks: 1, sections: [section], error: null, updated_at: 'now',
     story_work: { policy: 'source-story-v6', input_hash: 'fixture', tasks: [] } }
   const replies: string[] = []
+  let beforeResponse: typeof state.story_work
   const synthesize = (summary: string, runId: string, inherited: string[], persist: () => void) => {
     const adapter = sourceModelRecovery(id, runId, identity, async (_id, _model, prompt, output) => {
       if (output?.name !== 'script_source_story_overview') return sourceAnalysisFixture(prompt)!
       const raw = JSON.stringify({ covered_section_ids: [0], summary, ending: { summary, section_ids: [0] } })
       replies.push(raw)
+      notifyTextRequest('dispatch', { request_id: id + '-overview-' + replies.length, delivery: 'unknown' })
       return raw
     }, { completedStoryRunIds: inherited })
     const signal = new AbortController().signal
@@ -278,8 +280,12 @@ test('a changed producer prompt advances the story checkpoint to a fresh attempt
     }), persist, signal, source, [{ covered_section_ids: [0], section: { ...section, id: 0, summary } }], value => sourceStorySchema.parse(value))
   }
   await assert.rejects(synthesize('旧提示资料', newRun, [], () => {
-    if (state.story_work.tasks[0]?.output_candidate?.checkpoint.raw) throw new Error('interrupt before adopting overview')
+    const cp = state.story_work.tasks[0]?.output_candidate?.checkpoint
+    if (cp?.initial_started && !beforeResponse) beforeResponse = structuredClone(state.story_work)
+    if (cp?.raw) throw new Error('interrupt before adopting overview')
   }), /检查点保存失败/)
+  assert.ok(beforeResponse?.tasks[0]?.output_candidate?.checkpoint.initial_started)
+  state.story_work = beforeResponse
   state.id += '-resume'
   assert.equal((await synthesize('新提示资料', state.id, [newRun], () => {})).summary, '新提示资料')
   assert.equal(replies.length, 2)

@@ -97,7 +97,7 @@ function sourceQualityReviewCheckpoint(state: ScriptSourceAnalysis): ScriptSourc
 /** The recovery dialog and resume label inspect the same current checkpoint.
  * Selection proves a location, never a remote delivery outcome or permission. */
 export function sourceAnalysisRecoveryCheckpoints(state: ScriptSourceAnalysis): Array<{
-  checkpoint?: ScriptSourcePartOutputCheckpoint; binding?: string; phase: 'initial' | 'correction'
+  checkpoint?: ScriptSourcePartOutputCheckpoint; binding?: string; phase: 'initial' | 'correction'; story_task_key?: string
 }> {
   let checkpoint: ScriptSourcePartOutputCheckpoint | undefined, binding: string | undefined
   if (state.story) {
@@ -115,7 +115,7 @@ export function sourceAnalysisRecoveryCheckpoints(state: ScriptSourceAnalysis): 
     if (!candidate && pending.length) return pending.map(task => {
       const value = task.output_candidate?.checkpoint || task.output_checkpoint
       const checkpoint = sourceCheckpointLeaf(value && !('steps' in value) ? value : undefined)
-      return { checkpoint, binding: task.output_candidate?.context_hash,
+      return { checkpoint, binding: task.output_candidate?.context_hash, story_task_key: task.key,
         phase: sourceCheckpointResponseFact(checkpoint).correction_unknown ? 'correction' as const : 'initial' as const }
     })
     checkpoint = candidate && !('steps' in candidate) ? candidate : undefined

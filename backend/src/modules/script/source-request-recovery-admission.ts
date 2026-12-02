@@ -31,22 +31,27 @@ function binding(context: Context) {
     source_digest: sourceRecoveryDigest(context.document.content), feedback_digest: sourceRecoveryDigest(sourceFeedbackIdentity(context.state) ?? null) }
 }
 function reconciliation(projectId: string, context: Context, blockers: ReturnType<typeof sourceRequestBlockers>) {
-  const selected = sourceAnalysisRecoveryCheckpoint(context.state), checkpoint = selected.checkpoint
-  const responses = sourceAnalysisRecoveryCheckpoints(context.state).map(item => sourceCheckpointResponseFact(item.checkpoint))
+  const selected = sourceAnalysisRecoveryCheckpoint(context.state), checkpoints = sourceAnalysisRecoveryCheckpoints(context.state)
+  const responses = checkpoints.map(item => sourceCheckpointResponseFact(item.checkpoint))
   const saved = responses.some(item => item.saved), safeSaved = responses.some(item => item.response === 'saved_response')
-  const marker = selected.phase === 'correction' ? checkpoint?.correction_started : checkpoint?.initial_started
-  const admission = marker ? sourceModelAdmissionFact(projectId, { run_ids: [context.state.id, ...(context.state.story_response_run_ids || [])],
-    input_hash: marker.input_hash, phase: selected.phase, ...('intent_id' in marker ? { intent_id: marker.intent_id as string } : {}),
-    ...(selected.binding ? { checkpoint_binding: selected.binding } : {}) }) : undefined
+  const admissionFor = ({ checkpoint, phase, binding }: typeof selected) => {
+    const marker = phase === 'correction' ? checkpoint?.correction_started : checkpoint?.initial_started
+    return marker ? sourceModelAdmissionFact(projectId, { run_ids: [context.state.id, ...(context.state.story_response_run_ids || [])],
+      input_hash: marker.input_hash, phase, intent_id: marker.intent_id, checkpoint_binding: binding }) : undefined
+  }
+  const admission = admissionFor(selected)
+  const completedStoryAttempt = checkpoints.some(item => item.story_task_key && admissionFor(item)?.verdict === 'completed')
   const unknown = responses.some(item => item.initial_unknown || item.correction_unknown) ||
     !saved && sourceAnalysisResume(context.state).action === 'reconcile_request'
-  const base = { version: 1 as const, saved_response: saved, checkpoint_unknown: unknown, ledger_unknown: blockers.length,
+  const base = { version: 1 as const, saved_response: saved || completedStoryAttempt, checkpoint_unknown: unknown, ledger_unknown: blockers.length,
     can_reconcile: !context.local_active && ['failed', 'paused'].includes(context.state.status) &&
       context.state.configuration_hash === context.configuration_hash }
   let facts: SourceRequestReconciliation
   if (unknown && admission?.verdict === 'trusted_not_sent') facts = { ...base, status: 'trusted_not_sent',
-    next: saved ? 'local_revalidate' : 'explicit_continue',
+    next: saved || completedStoryAttempt ? 'local_revalidate' : 'explicit_continue',
     message: '有精确绑定本次尝试的派发前拒绝证据，可在本地纠正未发送标记；本次操作不会调用模型或授予新的生成许可。' }
+  else if (completedStoryAttempt) facts = { ...base, status: 'saved_response', next: 'local_revalidate',
+    message: '请求台账已有与子任务派发记录对应的完整回答。可以读取原回答并重新执行本地校验。' }
   else if (safeSaved) facts = { ...base, status: 'saved_response', next: 'local_revalidate',
     message: unknown || blockers.length
       ? '部分任务有完整回答，可先在本地校验这些保存字节。其他任务仍有未确认请求；未知标记与防重复保护继续保留，不会因本地复用而重新发送。'

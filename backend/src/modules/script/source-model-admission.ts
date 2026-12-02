@@ -85,8 +85,8 @@ export function sourceModelAdmissionFact(projectId: string, query: SourceModelAd
   const dispatched = events.some(item => item.outcome === 'dispatched')
   if (valid && dispatched) {
     const epoch = [...snapshot.epochs].reverse().find(row => (row as { run_id?: string }).run_id === event.run_id)
-    const row = (epoch || snapshot.base) as { run_id: string; state: string; delivery: string } | null
-    const verdict = row?.run_id === event.run_id && row.state === 'completed' && row.delivery === 'completed' ? 'completed'
+    const row = (epoch || snapshot.base) as { run_id: string; state: string; delivery: string; result: string | null } | null
+    const verdict = row?.run_id === event.run_id && row.state === 'completed' && row.delivery === 'completed' && typeof row.result === 'string' ? 'completed'
       : row?.run_id === event.run_id && ['accepted', 'output_started'].includes(row.delivery) ? 'accepted' : 'dispatched'
     return { verdict, version, input_hash: event.input_hash, initial_input_hash: event.initial_input_hash,
       phase: event.phase, intent_id: event.intent_id }

@@ -38,6 +38,17 @@ function storyAttemptForRun(projectId: string, scope: string, wireKey: string, r
   const links = intent ? db.prepare(`SELECT DISTINCT request_key FROM source_model_admission_events
     WHERE project_id=? AND scope=? AND intent_id=? AND input_hash=? AND phase=? AND outcome='dispatched'`)
     .all(projectId, scope, intent.intent_id, intent.input_hash, intent.phase) as Array<{ request_key: string }> : []
+  // A deployed prompt change may leave a marker for different wire bytes.
+  // Prove termination from the old intent, without reading it as a new answer.
+  if (links.length === 1 && !keys.includes(links[0]!.request_key)) {
+    const oldKey = links[0]!.request_key
+    const prior = latestSourceRecoveryEpoch(projectId, scope, oldKey, runs) ?? readRequest(projectId, scope, oldKey)
+    if (prior && runs.includes(prior.run_id) && sourceStoryAttemptMatchesTask(projectId, scope, oldKey, storyTaskKey()) &&
+      (prior.state === 'completed' && typeof prior.result === 'string' || prior.state === 'failed' ||
+        prior.state === 'settled' && ['not_sent', 'rejected', 'completed'].includes(prior.delivery))) {
+      throw new SettledOutputReplayMiss('原契约对应的请求已结束，完整响应已按原身份保留')
+    }
+  }
   for (const key of keys) {
     if (links.length && !links.some(link => link.request_key === key)) continue
     if (!sourceStoryAttemptMatchesTask(projectId, scope, key, storyTaskKey())) continue
@@ -586,7 +597,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       try { result = await generate(...args) } catch (issue) {
         const terminated = !args[4].aborted && !blockedDispatch && parent?.policy.readOnly !== false &&
           !['tool', 'paid'].includes(parent?.policy.recovery || '') && isSourceAnalysisContract(args[3]?.name) &&
-          issue instanceof TextProviderError && issue.retryable && issue.responseTerminated
+          issue instanceof TextProviderError && (storyPart || issue.retryable) && issue.responseTerminated
         if (storyPart && issue instanceof TextOutputLimitError && !blockedDispatch) {
           if (!upsert('settled', 'completed', sourceStoryOutputLimit(issue))) sourceRecoveryConflict('当前请求的输出上限结果保存失败')
         } else if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
@@ -604,6 +615,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       return result
     }))
     } catch (issue) {
+      if (issue instanceof TextOutputLimitError && !enteredProvider) throw issue
       // Only these code-owned synchronous windows prove this exact attempt
       // could not reach the provider. Existing accepted/unknown work and any
       // post-response failure retain their original durable barrier.

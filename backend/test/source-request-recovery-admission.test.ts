@@ -318,6 +318,24 @@ test('exact dispatched or native accepted facts remain remote-pending even when 
   }
 })
 
+test('a story checkpoint with an exact completed dispatch is offered local replay without clearing its marker', () => {
+  const f = localFixture('unknown'), state = f.load().state
+  delete state.story; delete state.quality; delete state.quality_repair_output
+  const hash = 'a'.repeat(64), intent = 'story-checkpoint-completion-' + f.id
+  state.story_work = { input_hash: 'current-story', tasks: [{ key: 'overview', output_candidate: {
+    context_hash: 'overview-binding', checkpoint: { input_hash: hash, initial_started: { input_hash: hash, intent_id: intent } },
+  } }] }
+  db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), f.id)
+  const scope = 'story-scope', key = 'story-request'
+  db.prepare(`INSERT INTO source_model_requests
+    (project_id,scope,request_key,run_id,state,delivery,result,updated_at) VALUES (?,?,?,?,'completed','completed',?,?)`)
+    .run(f.id, scope, key, state.id, '{"summary":"完整回答"}', state.updated_at)
+  recordSourceModelAdmission(f.id, state.id, scope, key, { intent_id: intent, input_hash: hash, initial_input_hash: hash, phase: 'initial' }, 'dispatched')
+  assert.equal(f.details().reconciliation.next, 'local_revalidate')
+  assert.equal(reconcileSourceRequestRecovery(f.id, f.localInput(), f.load).local_revalidate, true)
+  assert.deepEqual(f.load().state, state, 'permission to read locally does not clear the marker before replay')
+})
+
 test('saved local responses and unknown sibling delivery remain independent facts instead of one hiding the other', () => {
   const f = localFixture('unknown'), state = f.load().state
   delete state.story; delete state.quality; delete state.quality_repair_output
