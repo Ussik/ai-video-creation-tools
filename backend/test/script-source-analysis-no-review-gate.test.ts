@@ -14,6 +14,7 @@ const { db, initDb, newId, now, run } = await import('../src/infrastructure/data
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { analyzeSourceSnapshot, createScriptSourceAnalyzer, scriptSourceAnalysis } = await import('../src/modules/script/script-source-analysis.js')
+const { readSourceAnalysisConsistency } = await import('../src/modules/script/source-analysis-consistency.js')
 const { registerScriptSourceRoutes, scriptSourceDocument, scriptSourceIndex, readScriptSource } = await import('../src/modules/script/script-source-documents.js')
 initDb()
 after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -114,6 +115,14 @@ test('a terminal event verification failure automatically resumes from saved che
     assert.equal(ready.automatic_retry_attempt, 1)
     assert.equal(directoryCalls, 1)
     assert.equal(eventCalls, 2)
+    const audit = readSourceAnalysisConsistency(source.project_id, ready.id)!
+    assert.equal(audit.legacy?.status, 'ready')
+    assert.equal(audit.legacy?.storyTasksAvailable, false)
+    assert.equal(audit.readiness.readyAll, false)
+    assert.equal(audit.byKind.fact_verify?.total, 1)
+    assert.equal(audit.byKind.fact_verify?.currentArtifacts, 0)
+    assert.ok(audit.diagnostics.some(issue => issue.code === 'task_readiness_mismatch' && issue.taskKey === 'directory:0'))
+    assert.ok(audit.diagnostics.some(issue => issue.code === 'legacy_ready_with_incomplete_ledger'))
   } finally { await app.close() }
 })
 
