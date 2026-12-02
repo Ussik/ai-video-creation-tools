@@ -80,7 +80,7 @@ test('character task attempts increase monotonically and incomplete output canno
 })
 
 test('stale worker cannot commit after another worker takes the expired lease', async () => {
-  const f = fixture('overview', 'overview')
+  const f = fixture('timeline:0', 'timeline')
   const firstLease = ledger.acquireAnalysisTaskLease(f.taskId, 'worker-a', 1)!
   const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { source: 'text' }, modelId: 'synthetic', contractVersion: 'v1' })
   const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: '{"ok":true}', complete: true })
@@ -89,7 +89,7 @@ test('stale worker cannot commit after another worker takes the expired lease', 
   const secondLease = ledger.acquireAnalysisTaskLease(f.taskId, 'worker-b', 60_000)!
   assert.ok(secondLease > firstLease)
   assert.throws(() => ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: report,
-    artifactType: 'overview', value: { ok: true }, provenance: [], expectedLeaseVersion: firstLease, workerId: 'worker-a' }), /lease/)
+    artifactType: 'timeline', value: { ok: true }, provenance: [], expectedLeaseVersion: firstLease, workerId: 'worker-a' }), /lease/)
   assert.equal(ledger.analysisReadiness(f.runId).readyAll, false)
 })
 
@@ -256,4 +256,86 @@ test('overview prompt and contract changes preserve the old attempt and advance 
   const firstHash = (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(first.id) as { normalized_input_hash: string }).normalized_input_hash
   const secondHash = (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(second.id) as { normalized_input_hash: string }).normalized_input_hash
   assert.notEqual(firstHash, secondHash)
+})
+
+test('timeline task closes the durable loop and preserves completed siblings after one task fails', () => {
+  const f = fixture('timeline:0', 'timeline')
+  const siblingId = ledger.ensureAnalysisTask({ runId: f.runId, taskKey: 'timeline:1', kind: 'timeline', input: { section_ids: [1] } })
+  const timelineInput = { task_key: 'timeline:0', prompt: 'timeline prompt', contract: { name: 'timeline-v1', schema: { timeline: 'array' } } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, timelineInput)
+  const lease = ledger.acquireAnalysisTaskLease(f.taskId, 'timeline-worker')!
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: timelineInput, modelId: 'synthetic', contractVersion: 'timeline-v1',
+    traceContext: { analysis_run_id: f.runId, task_key: 'timeline:0' } })
+  const payload = JSON.stringify({ covered_section_ids: [0], timeline: [{ summary: '林舟回家。', section_ids: [0] }] })
+  const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload, complete: true, delivery: 'completed' })
+  const rejected = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'timeline-v1',
+    syntax: { passed: true }, evidence: { passed: false, error: 'section 0 evidence missing' }, domain: { passed: false }, passed: false })
+  assert.ok(rejected)
+  const accepted = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'timeline-v2',
+    syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true, causal_order: 'consistent' }, passed: true })
+  ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: accepted,
+    artifactType: 'timeline', value: JSON.parse(payload), provenance: [{ section_id: 0, offset: 0, length: 5, event: '林舟回家。' }],
+    expectedLeaseVersion: lease, workerId: 'timeline-worker' })
+  ledger.updateAnalysisTaskStatus(f.runId, 'timeline:1', 'retryable')
+  const readiness = ledger.analysisReadiness(f.runId)
+  assert.equal(readiness.ready, 1)
+  assert.equal(readiness.partial, true)
+  assert.equal((db.prepare('SELECT status FROM analysis_tasks WHERE id=?').get(siblingId) as { status: string }).status, 'retryable')
+  assert.equal(ledger.committedAnalysisArtifact(f.taskId)?.artifact_type, 'timeline')
+})
+
+test('timeline complete response replays across runs without another POST and accepts a newer validator', () => {
+  const f = fixture('timeline:0', 'timeline')
+  const input = { task_key: 'timeline:0', prompt: 'timeline replay prompt', contract: { name: 'timeline-v1', schema: { timeline: 'array' } } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, input)
+  const lease = ledger.acquireAnalysisTaskLease(f.taskId, 'timeline:first')!
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'timeline-v1' })
+  const payload = JSON.stringify({ covered_section_ids: [0], timeline: [{ summary: '林舟回家。', section_ids: [0] }] })
+  const response = ledger.saveResponseArtifact({ attemptId: attempt.id, payload, complete: true, delivery: 'completed' })
+  const report = ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: response.id, validatorVersion: 'timeline-v1',
+    syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+  ledger.commitAnalysisArtifact({ taskId: f.taskId, responseArtifactId: response.id, validationReportId: report, artifactType: 'timeline',
+    value: JSON.parse(payload), provenance: [{ section_id: 0, offset: 0, length: 5 }], expectedLeaseVersion: lease, workerId: 'timeline:first' })
+  const nextRun = ledger.createAnalysisRun({ projectId: f.projectId, sourceRevisionId: f.sourceRevisionId, config: { model: 'synthetic', retry: true },
+    parserVersion: 'extract-v1', promptVersion: 'prompt-v1', schemaVersion: 'schema-v1', validatorVersion: 'timeline-v2' })
+  const nextTaskId = ledger.ensureAnalysisTask({ runId: nextRun, taskKey: 'timeline:0', kind: 'timeline', input })
+  const replay = ledger.findReplayableAttempt(f.sourceRevisionId, 'timeline:0', input)!
+  assert.equal(replay.payload, payload)
+  ledger.linkAnalysisTaskAttempt(nextTaskId, replay.attempt_id)
+  const replayLease = ledger.acquireAnalysisTaskLease(nextTaskId, 'timeline:replay')!
+  const replayReport = ledger.saveValidationReport({ attemptId: replay.attempt_id, responseArtifactId: replay.response_artifact_id, validatorVersion: 'timeline-v2',
+    syntax: { passed: true }, evidence: { passed: true }, domain: { passed: true }, passed: true })
+  ledger.commitAnalysisArtifact({ taskId: nextTaskId, responseArtifactId: replay.response_artifact_id, validationReportId: replayReport,
+    artifactType: 'timeline', value: JSON.parse(payload), provenance: [{ section_id: 0, offset: 0, length: 5 }], expectedLeaseVersion: replayLease, workerId: 'timeline:replay' })
+  assert.equal(ledger.analysisReadiness(nextRun).readyAll, true)
+})
+
+test('timeline partial and unknown dispatches stay blocked and never create a second attempt', () => {
+  const f = fixture('timeline:0', 'timeline')
+  const input = { task_key: 'timeline:0', prompt: 'timeline uncertain prompt' }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, input)
+  const attempt = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'timeline-v1' })
+  ledger.recordModelAttemptState(attempt.id, 'unknown', { provider_request_id: 'timeline-unknown', source_scope: 'scope', source_request_key: 'key' })
+  assert.throws(() => ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: { ...input, prompt: 'retry' }, modelId: 'synthetic', contractVersion: 'timeline-v1' }), /未知派发结果/)
+  ledger.recordModelAttemptState(attempt.id, 'completed', { reconciled: true, provider_request_id: 'timeline-unknown' })
+  const partial = ledger.saveResponseArtifact({ attemptId: attempt.id, payload: '{"timeline":', complete: false, delivery: 'completed', reconciled: true })
+  assert.throws(() => ledger.saveValidationReport({ attemptId: attempt.id, responseArtifactId: partial.id, validatorVersion: 'timeline-v1', passed: true }), /部分响应/)
+  assert.equal(ledger.committedAnalysisArtifact(f.taskId), undefined)
+})
+
+test('timeline prompt or contract changes create a new attempt while retaining the old one', () => {
+  const f = fixture('timeline:0', 'timeline')
+  const firstInput = { task_key: 'timeline:0', prompt: 'timeline v1', schema: { timeline: 'array' } }
+  ledger.updateAnalysisTaskInputVersion(f.taskId, firstInput)
+  const first = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: firstInput, modelId: 'synthetic', contractVersion: 'timeline-v1' })
+  ledger.recordModelAttemptState(first.id, 'failed', { delivery: 'not_sent' })
+  const changedInput = { task_key: 'timeline:0', prompt: 'timeline v2', schema: { timeline: 'array', causal_order: 'string' } }
+  assert.equal(ledger.updateAnalysisTaskInputVersion(f.taskId, changedInput), 3)
+  const second = ledger.createModelAttempt({ taskId: f.taskId, normalizedInput: changedInput, modelId: 'synthetic', contractVersion: 'timeline-v2' })
+  assert.equal(second.attemptNo, first.attemptNo + 1)
+  assert.equal((db.prepare('SELECT status FROM model_attempts WHERE id=?').get(first.id) as { status: string }).status, 'failed')
+  assert.notEqual(
+    (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(first.id) as { normalized_input_hash: string }).normalized_input_hash,
+    (db.prepare('SELECT normalized_input_hash FROM model_attempts WHERE id=?').get(second.id) as { normalized_input_hash: string }).normalized_input_hash,
+  )
 })

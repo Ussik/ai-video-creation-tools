@@ -26,8 +26,9 @@ the `script_source_analyses` snapshot, `script_step_checkpoints`, or
 The analyzer creates a source revision and a run before queueing. Directory
 pages are mirrored from the existing analysis state into `analysis_tasks` and
 are now the Phase D-1 vertical slice together with the `overview` story task.
-Both task kinds keep versioned task inputs, create a ledger attempt before a
-model call, and carry the attempt through the existing `sourceModelRecovery`
+Timeline/event tasks are the Phase D-2 vertical slice. These task kinds keep
+versioned task inputs, create a ledger attempt before a model call, and carry
+the attempt through the existing `sourceModelRecovery`
 dispatch callback. Provider request identity, source scope/request key,
 delivery, and response key remain owned by `source_model_requests`; the
 checkpoint remains the compatibility snapshot and recovery boundary. Complete
@@ -39,36 +40,39 @@ continuation task and replayed locally.
 ## Known boundaries
 
 The current source workflow still stores its active task execution and
-validation state in the legacy analysis snapshot. This Phase D-1 slice closes
-the durable loop for `overview` and `directory:*` tasks. `characters:*` and
-`characters_merge:*` retain the Phase C implementation and behavior. Event,
-thread, uncertainty, fact-verification, and fact-supplement tasks remain on the
-old execution path. Legacy snapshots remain readable and are not deleted
-during this migration.
+validation state in the legacy analysis snapshot. Phase D-1 closes the durable
+loop for `overview` and `directory:*` tasks. Phase D-2 closes it for
+`timeline:*` event tasks, including the evidence-first local event projection
+path. `characters:*` and `characters_merge:*` retain the Phase C
+implementation and behavior. Thread, uncertainty, fact-verification, and
+fact-supplement tasks remain on the old execution path. Legacy snapshots remain
+readable and are not deleted during this migration.
 
 ## Rollout and rollback
 
 Phase A keeps the request/checkpoint recovery tests unchanged and adds ledger
 unit tests with synthetic responses and a temporary SQLite database. Phase B
 backfills revisions and runs from existing snapshots. Phase C migrated the
-character-task vertical slice. Phase D-1 migrates overview and directory pages
-using the same ledger and keeps the old snapshot as the fallback. Later phases
-migrate events, threads, uncertainties, and fact verification. Removing the
+character-task vertical slice. Phase D-1 migrated overview and directory pages
+using the same ledger and kept the old snapshot as the fallback. Phase D-2
+migrates timeline/event tasks using the same ledger and keeps the old snapshot
+as the fallback. Later phases migrate threads, uncertainties, and fact
+verification. Removing the
 legacy path requires an explicit consistency observation period and is outside
 this PR.
 
 ## Verification
 
-Synthetic temporary-SQLite ledger tests cover overview task completion, task
-input versions, attempt numbering, provider identity linkage, complete and
-partial responses, validation failure followed by a new validator version,
-cross-run response replay, unknown dispatch protection, and expired lease
-rejection. The focused ledger, source-story, and source request recovery
+Synthetic temporary-SQLite ledger tests cover timeline task completion,
+cross-run replay, task input versions, attempt numbering, provider identity
+linkage, complete and partial responses, validation failure followed by a new
+validator version, unknown dispatch protection, sibling isolation, and expired
+lease rejection. The focused ledger, source-story, and source request recovery
 workflow suites, backend TypeScript build, and `git diff --check` are the
 verification targets for this PR.
 
 The existing `source-model-recovery` suite has three failures and
 `source-story-dispatch` has two failures. Both sets reproduce on the Phase C
-baseline `416ffbf1cdafac8b72a8cf3cde2ff54dbc55eb60` and are retained as
+baseline `b212622c646c2aba6f43cc540fab806233652b80` and are retained as
 baseline failures. The broader source-analysis control and extraction suites
 also retain their pre-existing failures on that same baseline.
