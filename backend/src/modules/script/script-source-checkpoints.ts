@@ -2,7 +2,7 @@ import { sourceTransferredPlan } from './script-source-page-transfer.js'
 import { createHash } from 'node:crypto'
 import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
-import { sourceStoryResume } from './script-source-story-progress.js'
+import { sourceStoryResume, sourceStoryTaskCheckpoints } from './script-source-story-progress.js'
 import { hasUsableSourceQuality, sourceQualitySummary, sourceQualityInputHash } from './script-source-quality.js'
 import { sourceQualityRepairProgress } from './script-source-quality-repair.js'
 import { validateSourceStory } from './script-source-story.js'
@@ -112,12 +112,10 @@ export function sourceAnalysisRecoveryCheckpoints(state: ScriptSourceAnalysis): 
     const pending = state.story_work?.tasks.filter(task => task.result === undefined) || []
     const normalization = state.normalized_source?.find(chunk => !chunk.spans)?.checkpoint
     const candidate = normalization || state.work?.[state.completed_chunks]?.output_checkpoint || state.story_candidate?.output_checkpoint
-    if (!candidate && pending.length) return pending.map(task => {
-      const value = task.output_candidate?.checkpoint || task.output_checkpoint
-      const checkpoint = sourceCheckpointLeaf(value && !('steps' in value) ? value : undefined)
-      return { checkpoint, binding: task.output_candidate?.context_hash, story_task_key: task.key,
-        phase: sourceCheckpointResponseFact(checkpoint).correction_unknown ? 'correction' as const : 'initial' as const }
-    })
+    if (!candidate && pending.length) return pending.flatMap(task => sourceStoryTaskCheckpoints(task).map(({ checkpoint, binding }) => ({
+      checkpoint, binding, story_task_key: task.key,
+      phase: sourceCheckpointResponseFact(checkpoint).correction_unknown ? 'correction' as const : 'initial' as const,
+    })))
     checkpoint = candidate && !('steps' in candidate) ? candidate : undefined
   }
   checkpoint = sourceCheckpointLeaf(checkpoint)
