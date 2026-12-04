@@ -361,7 +361,7 @@ test('bounded quality continuation stops both unknown and explicitly terminated 
       const done = await until(f.id, s => ['failed', 'ready'].includes(s.status))
       assert.equal(done.status, 'failed'); assert.equal(calls, 1)
       assert.deepEqual(done.sections, f.state.sections); assert.deepEqual(done.story, f.state.story)
-      assert.equal(!!done.quality_repair_output!.checkpoint.initial_started, !terminated)
+      assert.ok(done.quality_repair_output!.checkpoint.initial_started, 'output that already started stays fenced, including an explicit terminal disconnect')
       const rows = db.prepare('SELECT state,delivery FROM source_model_requests WHERE project_id=? AND run_id=?').all(f.id, done.id)
       assert.equal(rows.length, 1)
     } finally { await analyzer.close() }

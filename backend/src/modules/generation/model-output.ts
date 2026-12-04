@@ -18,6 +18,7 @@ import { retryReadOnlyGeneration } from './read-only-retry.js'
 import { isSourceAnalysisContract } from './source-analysis-contracts.js'
 import type { StructuredOutputLocalPlanner, StructuredOutputLocalRepair } from './model-output-local-repair.js'
 export type { StructuredOutputLocalPlanner, StructuredOutputLocalRepair } from './model-output-local-repair.js'
+import { modelCallProducedText } from './ai-execution-state.js'
 import { allowsModelAnnotations, currentModelRequestContext, modelContextFor, requiresCompleteModelResult, withModelRequestContext, type ModelRequestContext } from './model-task-policy.js'
 import { isModelAnnotation, projectExtraRootFields, projectModelAnnotations, applyStructuralRepair, planStructuralRepair, preservesOutsideStructuralTargets, structuralRepairInstructions, structuralRepairChanges, unexpectedStructuralNormalization,
   type StructuralRepairPlan, type StructuralRepairLocalContext } from './model-output-repair.js'
@@ -350,7 +351,7 @@ export function applyOutputContract(body: unknown, protocol: string | undefined,
 /** Fixed read-only model tasks get one bounded format correction and at most
  * one transport retry, sharing a deadline and three-attempt budget. */
 export async function generateStructuredOutput<T>(name: string, schema: z.ZodType<T>, generate: StructuredGenerator, prompt: string,
-  options: { context?: ModelRequestContext; recoveryContext?: AutomaticOutputRecoveryContext; signal?: AbortSignal; validate?: (value: T) => void; diagnoseInvalid?: (value: unknown) => readonly string[]; onAttempt?: (attempt: number, diagnostics?: string) => void; onRetry?: (attempt: number, delayMs: number) => void; retryTransport?: boolean; budgetMs?: number; correctionInstructions?: string; correctionContext?: 'response_only'; minimalCorrectionContext?: boolean; businessCorrectionContext?: (error: unknown) => string; projectExtraFields?: readonly string[]; structuralRepair?: boolean; structuralRepairContext?: (plan: StructuralRepairPlan) => StructuralRepairLocalContext | undefined; stopOnBusinessError?: boolean; maxAttempts?: 1 | 2; requestSchema?: z.ZodType; planLocalRepair?: StructuredOutputLocalPlanner; planLocalRepairOnUnmatchedRoot?: boolean; planSyntaxRepair?: (raw: string) => StructuredOutputLocalRepair | undefined; recoverContentSyntax?: boolean; recoverUniqueSyntax?: boolean; recoverCompletedSyntax?: boolean; localSyntaxOnly?: boolean; localRepairOnly?: boolean; completedOnly?: boolean } & OutputPersistence = {}): Promise<T> {
+  options: { context?: ModelRequestContext; recoveryContext?: AutomaticOutputRecoveryContext; signal?: AbortSignal; validate?: (value: T) => void; diagnoseInvalid?: (value: unknown) => readonly string[]; onAttempt?: (attempt: number, diagnostics?: string) => void; onRetry?: (attempt: number, delayMs: number) => void; retryWait?: (ms: number, signal?: AbortSignal) => Promise<void>; retryTransport?: boolean; budgetMs?: number; correctionInstructions?: string; correctionContext?: 'response_only'; minimalCorrectionContext?: boolean; businessCorrectionContext?: (error: unknown) => string; projectExtraFields?: readonly string[]; structuralRepair?: boolean; structuralRepairContext?: (plan: StructuralRepairPlan) => StructuralRepairLocalContext | undefined; stopOnBusinessError?: boolean; maxAttempts?: 1 | 2; requestSchema?: z.ZodType; planLocalRepair?: StructuredOutputLocalPlanner; planLocalRepairOnUnmatchedRoot?: boolean; planSyntaxRepair?: (raw: string) => StructuredOutputLocalRepair | undefined; recoverContentSyntax?: boolean; recoverUniqueSyntax?: boolean; recoverCompletedSyntax?: boolean; localSyntaxOnly?: boolean; localRepairOnly?: boolean; completedOnly?: boolean } & OutputPersistence = {}): Promise<T> {
   if (automaticOutputRecoveryActive() && isSourceAnalysisContract(name)) options = { ...sourceStructuredPolicy(), structuralRepair: true, ...options, localRepairOnly: true }
   if (!options.checkpoint) {
     const factory = currentStructuredOutputCheckpointFactory()
@@ -371,7 +372,7 @@ export async function generateStructuredOutput<T>(name: string, schema: z.ZodTyp
     if (value === undefined) throw new CompletedOutputReplayMiss('没有精确匹配的已完成结构化响应')
     return value
   } : generate
-  const request = context.policy.readOnly && options.maxAttempts !== 1 && options.retryTransport !== false ? retryReadOnlyGeneration(generator, { signal: options.signal, onRetry: options.onRetry, discardIncompleteOutput,
+  const request = context.policy.readOnly && options.maxAttempts !== 1 && options.retryTransport !== false ? retryReadOnlyGeneration(generator, { signal: options.signal, onRetry: options.onRetry, wait: options.retryWait, discardIncompleteOutput,
     retryTerminatedOutput: (isSourceAnalysisContract(name) || ['script_draft_workset_decisions', 'script_draft_workset_candidate', 'script_draft_workset_source'].includes(name)) && !['tool', 'paid'].includes(context.policy.recovery) }) : generator
   let formatRound = 1, correctionKind: 'format' | 'business' = 'format'
   const scoped: StructuredGenerator = (text, contract) => {
@@ -383,6 +384,7 @@ export async function generateStructuredOutput<T>(name: string, schema: z.ZodTyp
       ...(formatRound > 1 ? { operationStage: 'format_correction' as const, correctionKind } : {}) }
     return withModelRequestContext(requestContext, () => request(text, contract, requestContext))
   }
+  if (generator.readCompleted) scoped.readCompleted = (text, contract, requestContext) => generator.readCompleted!(text, contract, requestContext)
   try { return await withModelRequestContext(context, () => runModelStep(name, options.signal, () => structuredOutput(name, schema, scoped, prompt, { ...options,
     onCorrectionKind: kind => { correctionKind = kind },
     onAttempt: (attempt, diagnostics) => { formatRound = attempt; options.onAttempt?.(attempt, diagnostics) },
@@ -415,6 +417,27 @@ export async function generateStructuredOutput<T>(name: string, schema: z.ZodTyp
     throw error
   }
 }
+/** Exact completed-response lookup. A miss or a lookup error never dispatches. */
+async function readSettledStructuredOutput(generate: StructuredGenerator, text: string, contract: OutputContract): Promise<string | undefined> {
+  if (!generate.readCompleted) return undefined
+  try { return await generate.readCompleted(text, contract) }
+  catch (error) {
+    if (error instanceof CompletedOutputReplayMiss) return undefined
+    throw error
+  }
+}
+function pendingInitialDelivery(): Error {
+  return Object.assign(new Error('上次初始请求已开始且没有完整响应；现场已保留，不能在续接时自动重新提交'), {
+    statusCode: 409, code: 'structured_initial_delivery_pending', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
+  })
+}
+/** Unknown, accepted, or already-started output can be settled from a stored body. Known not-sent and rejection stay on the retry path. */
+function unknownStructuredDelivery(error: unknown): boolean {
+  if (!(error instanceof TextProviderError) || error.delivery === 'not_sent' || error.delivery === 'rejected') return false
+  if (error.delivery === 'completed' && !modelCallProducedText(error)) return false
+  return error.delivery === 'unknown' || error.delivery === 'accepted' || error.delivery === 'output_started' || error.responseTerminated
+}
+
 async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate: StructuredGenerator, prompt: string,
   options: { recoveryContext?: AutomaticOutputRecoveryContext; onCorrectionKind?: (kind: 'format' | 'business') => void; signal?: AbortSignal; validate?: (value: T) => void; diagnoseInvalid?: (value: unknown) => readonly string[]; onAttempt?: (attempt: number, diagnostics?: string) => void; correctionInstructions?: string; correctionContext?: 'response_only'; minimalCorrectionContext?: boolean; businessCorrectionContext?: (error: unknown) => string; projectExtraFields?: readonly string[]; structuralRepair?: boolean; structuralRepairContext?: (plan: StructuralRepairPlan) => StructuralRepairLocalContext | undefined; stopOnBusinessError?: boolean; maxAttempts?: 1 | 2; requestSchema?: z.ZodType; planLocalRepair?: StructuredOutputLocalPlanner; planLocalRepairOnUnmatchedRoot?: boolean; planSyntaxRepair?: (raw: string) => StructuredOutputLocalRepair | undefined; recoverContentSyntax?: boolean; recoverUniqueSyntax?: boolean; recoverCompletedSyntax?: boolean; localSyntaxOnly?: boolean; localRepairOnly?: boolean; completedOnly?: boolean } & OutputPersistence): Promise<T> {
   const original = z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' }) as JsonSchema
@@ -465,9 +488,15 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       ? reserveAutomaticOutputRecovery(recoveryTask, text, requestContract, failureStatus === 'invalid_business' || /evidence|boundary/.test(name),
         options.recoveryContext && { ...options.recoveryContext, reuseUndispatchedReservation: !!frozen && options.recoveryContext.reuseUndispatchedReservation }) : undefined
     if (checkpoint && !correction && options.guardInitialDispatch && !options.completedOnly) {
-      if (checkpoint.initial_started) throw Object.assign(new Error('上次初始请求已开始且没有完整响应；现场已保留，不能在续接时自动重新提交'), {
-        statusCode: 409, code: 'structured_initial_delivery_pending', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
-      })
+      if (checkpoint.initial_started) {
+        // Unknown delivery is not a fresh purchase. Replay a stored completion first.
+        const replayed = await readSettledStructuredOutput(generate, text, requestContract)
+        if (replayed !== undefined) {
+          checkpoint.raw = replayed; checkpoint.original_raw ??= replayed; delete checkpoint.initial_started
+          persistCheckpoint(); reusedOutput = true; return replayed
+        }
+        throw pendingInitialDelivery()
+      }
       checkpoint.initial_started = { input_hash: key!, intent_id: randomUUID() }; persistCheckpoint()
     }
     if (checkpoint && correction && !options.completedOnly) {
@@ -489,10 +518,9 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     let value: string
     try { value = await withStructuredDispatchIntent(intent, () => generate(text, requestContract)) }
     catch (error) {
-      finishRecovery?.()
       // Only trusted provider facts release dispatch intent. A known terminal
-      // initial failure can be continued explicitly; an uncertain request and
-      // a consumed correction remain protected from automatic resubmission.
+      // initial failure can be continued explicitly; text already produced, an
+      // uncertain request, and a consumed correction stay protected from resubmission.
       const provider = error instanceof TextProviderError || error instanceof TextRequestBudgetError
       const delivery = provider && 'delivery' in error ? error.delivery : undefined
       const localDenied = isLocalModelAdmissionDenied(error, intent)
@@ -506,15 +534,29 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       }
       const sameAttempt = !options.completedOnly && (!intent || checkpoint?.input_hash === intent.initial_input_hash &&
         activeMarker?.intent_id === intent.intent_id && activeMarker.input_hash === intent.input_hash)
-      const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&
-        error.responseTerminated && error.retryable && !error.outputStarted
-      if (checkpoint && sameAttempt && correction && (localDenied || providerNotSent || delivery === 'rejected' || terminatedCorrection)) {
-        delete checkpoint.correction_started; persistCheckpoint()
+      let replayed: string | undefined
+      if (!options.completedOnly && !correction && unknownStructuredDelivery(error)) {
+        try { replayed = await readSettledStructuredOutput(generate, text, requestContract) }
+        catch (replayError) {
+          finishRecovery?.()
+          throw replayError
+        }
       }
-      if (checkpoint && sameAttempt && !correction && (localDenied || providerNotSent || delivery === 'rejected' || error instanceof TextProviderError && (error.responseTerminated || error.delivery === 'completed'))) {
-        delete checkpoint.initial_started; persistCheckpoint()
+      if (replayed !== undefined) value = replayed
+      else {
+        finishRecovery?.()
+        const producedText = error instanceof TextProviderError && modelCallProducedText(error)
+        const terminatedBeforeText = error instanceof TextProviderError && (error.responseTerminated || error.delivery === 'completed') && !producedText
+        const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&
+          error.responseTerminated && error.retryable && !error.outputStarted && !error.partialText
+        if (checkpoint && sameAttempt && correction && (localDenied || providerNotSent || delivery === 'rejected' || terminatedCorrection)) {
+          delete checkpoint.correction_started; persistCheckpoint()
+        }
+        if (checkpoint && sameAttempt && !correction && !producedText && (localDenied || providerNotSent || delivery === 'rejected' || terminatedBeforeText)) {
+          delete checkpoint.initial_started; persistCheckpoint()
+        }
+        throw error
       }
-      throw error
     }
     if (checkpoint) {
       if (correction) {
