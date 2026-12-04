@@ -132,8 +132,8 @@ test('storyboard planning requests streams and validates the collected result fo
     const response = await f.plan()
     assert.equal(response.statusCode, 200, response.body)
     assertCompiledStoryboardSources(response.json().scenes, [{ ...f.draft.scenes[0], scene_heading: f.scene.heading }])
-    assert.equal(calls, 1, 'one outline request precedes two independent expansions')
-    assert.deepEqual(fetches.calls, { outline: 1, outline_review: 1, expansion: 2, review: 1, legacy: 0 })
+    assert.equal(calls, 1, 'one outline request precedes one expansion for the scene')
+    assert.deepEqual(fetches.calls, { outline: 1, outline_review: 1, expansion: 1, review: 0, legacy: 0 })
     assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
   })
 })
@@ -164,7 +164,7 @@ test('a failed first expansion resumes the real planning task without requesting
     calls.push(contract.name)
     if (contract.name === 'storyboard_scene_plan') return planningStream(storyboardOutlineFixture(withStoryboardDirecting(f.draft)), 'responses', true, false)
     if (contract.name === 'storyboard_shot_batch') {
-      assert.equal(body.max_output_tokens, 8192)
+      assert.equal(body.max_output_tokens, 16384)
       if (failExpansion) return new Response(null, { status: 502 })
       return planningStream(storyboardBatchFixture(withStoryboardDirecting(f.draft), contract), 'responses', true, false)
     }
@@ -193,7 +193,7 @@ test('a failed first expansion resumes the real planning task without requesting
   const completed = await settle(task.id)
   assert.equal(completed.status, 'succeeded')
   assert.equal(completed.result.scenes[0].shots.length, 2)
-  assert.deepEqual(calls.slice(3), ['storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review'])
+  assert.deepEqual(calls.slice(3), ['storyboard_shot_batch'])
   assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
 })
 
@@ -504,6 +504,9 @@ test('generated speech restores a unique source punctuation variant before revie
   assert.equal(f.expansionCalls(), 1); assert.equal(f.calls(), 2)
   assert.equal(planned.scenes[0].shots[0].audio_plan.speech[0].text, original)
   assert.equal(planned.scenes[0].shots[0].audio_plan.speech[0].source_text, source)
+  assert.equal(f.reviewPrompts.length, 0, 'default planning does not call the director')
+  const scenesForReview = planned.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene)
+  await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', scenes: scenesForReview })
   assert.ok(f.reviewPrompts[0]!.includes(original))
   assert.ok(!f.reviewPrompts[0]!.includes(generated), 'the director reviews the recovered exact source')
   assert.deepEqual(storyboardFormalState(f.project.id), before, 'planning remains read-only')
@@ -611,7 +614,7 @@ test('formal storyboard generation and both director reviews share scoped active
   const planned = await f.invoke('plan', { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', skill_ids: [], instructions })
   const scenes = planned.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene)
   await f.invoke('review', { signature: planned.signature, scenes, instructions, model_id: 'mock-text' })
-  assert.equal(f.reviewPrompts.length, 2)
+  assert.equal(f.reviewPrompts.length, 1, 'only the explicit review asks the director')
   for (const prompt of [generationPrompt, ...f.reviewPrompts]) {
     assert.ok(prompt.includes(JSON.stringify(content)))
     assert.match(prompt, /ACTIVE_PROJECT_RHYTHM|CURRENT_SCENE_RESTRAINT/)
@@ -1009,7 +1012,7 @@ test('redesign rejects old shot IDs, stale sources and changed mode or instructi
   const context = await f.context(), input = { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', mode: 'redesign', instructions: '换一种设计' }
   const invalid = await f.invoke('plan', input, 422)
   assert.match(invalid.message, /不能复用已有镜头/)
-  assert.equal(f.outlineCalls(), 2)
+  assert.equal(f.outlineCalls(), 1)
   outputShotId = null
   const plan = await f.invoke('plan', input)
   const request = { signature: plan.signature, mode: plan.mode, instructions: plan.instructions, request_id: crypto.randomUUID(),
@@ -1552,7 +1555,7 @@ test('planning submits only selected documents, skills and scenes, supports no s
   await f.invoke('plan', { ...input, document_ids: ['foreign'] }, 422)
   await f.invoke('plan', { ...input, skill_ids: ['foreign'] }, 422)
   assert.equal(f.outlineCalls(), 3)
-  assert.equal(f.expansionCalls(), 6); assert.equal(f.calls(), 9)
+  assert.equal(f.expansionCalls(), 3); assert.equal(f.calls(), 6)
 })
 
 test('an omitted or null shot count lets the model choose different counts for each scene without a default', async t => {
@@ -1579,7 +1582,7 @@ test('an omitted or null shot count lets the model choose different counts for e
     assert.deepEqual(result.used_skills.map((skill: { id: string }) => skill.id), [selected])
   }
   assert.equal(f.outlineCalls(), 2)
-  assert.equal(f.expansionCalls(), 20); assert.equal(f.calls(), 22)
+  assert.equal(f.expansionCalls(), 4); assert.equal(f.calls(), 6)
   assert.equal(all('SELECT * FROM shots WHERE project_id=?', f.project.id).length, 0)
 })
 
@@ -1596,7 +1599,7 @@ test('an explicit shot count remains a suggestion and does not force the output 
   const result = await f.invoke('plan', { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', shots_per_scene: 5, skill_ids: [] })
   assert.equal(result.scenes[0].shots.length, 2)
   assert.equal(f.outlineCalls(), 1)
-  assert.equal(f.expansionCalls(), 2); assert.equal(f.calls(), 3)
+  assert.equal(f.expansionCalls(), 1); assert.equal(f.calls(), 2)
 })
 
 test('automatic counts still require a nonempty plan with valid per-scene timing', async t => {
@@ -1919,13 +1922,15 @@ test('director deadline stops the complete validation pipeline before any new fo
     })
   sceneId = f.scene.id
   const context = await f.context()
-  const pending = f.invoke('plan', { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', skill_ids: [] })
+  const planned = await f.invoke('plan', { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', skill_ids: [] })
+  assert.equal(reviewCalls, 0, 'default planning does not start the director deadline')
+  const pending = f.invoke('review', { signature: planned.signature, model_id: 'mock-text',
+    scenes: planned.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene) })
   await started; assert.ok(expire); expire(); complete('{"issues":[{"code":"wrong"}]}')
   const result = await pending
   assert.equal(reviewCalls, 1, 'expired review must not dispatch a correction')
-  assert.equal(result.scenes[0].shots.length, 1)
-  assert.equal(result.directing_review.status, 'review_inconclusive_no_action')
-  assert.equal(result.directing_review.error.code, 'storyboard_review_timeout')
+  assert.equal(result.status, 'review_inconclusive_no_action')
+  assert.equal(result.error.code, 'storyboard_review_timeout')
 })
 
 
@@ -1942,9 +1947,10 @@ test('local expansion reaches the native wire with one rule copy and an intact c
     const contextLine = prompt.split('\n').find(line => line.startsWith('{"project":'))
     assert.ok(contextLine)
     const local = JSON.parse(contextLine)
-    assert.equal(typeof local.current_shot, 'object')
+    assert.equal(local.shots.length, 1)
+    assert.equal(typeof local.shots[0].shot, 'object')
     assert.equal(typeof local.scene_direction, 'object')
-    assert.ok(local.current_shot.prompt === longAction, 'the current shot must remain complete on the wire')
+    assert.ok(local.shots[0].shot.prompt === longAction, 'the current shot must remain complete on the wire')
     assert.ok(!prompt.includes('隐藏场次动作'))
     const prefix = prompt.slice(0, prompt.indexOf(contextLine))
     for (const rules of [local.storyboard_rules, local.motion_rules]) if (rules) assert.ok(!prefix.includes(rules), 'rules must not be duplicated before the local context')
@@ -2029,5 +2035,5 @@ test('storyboard expansion model headings stay literal without requesting a form
     assert.match(shot.image_prompt, /［项目画风约束］/)
     assert.doesNotMatch(shot.image_prompt, /【项目画风约束】/)
   }
-  assert.equal(f.expansionCalls(), 2)
+  assert.equal(f.expansionCalls(), 1)
 })

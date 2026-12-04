@@ -6,7 +6,7 @@ import { prepareVisualCoverage, isCoverageUnit } from './visual-coverage-workflo
 import { visualProfilePreparationState } from './visual-profile-preparation-state.js'
 import { effectiveManuscriptContext } from '../script/script-source-versions.js'
 import type { CanvasUnitFailure } from '@video-studio/shared/api/contracts'
-import { assertVisualProfileLock, canvasProfileRequestOptions, generateVisualProfileUnit, isVisualProfileTransportFailure } from './visual-profile-unit.js'
+import { assertVisualProfileLock, canvasProfileRequestOptions, generateVisualProfileUnit, isVisualProfileTransportFailure, nextVisualContentBatch, programShotUsage } from './visual-profile-unit.js'
 import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { createHash } from 'node:crypto'
 import { visualAnalysisFacts, visualScopeBlock } from './visual-profile-analysis-context.js'
@@ -1036,6 +1036,14 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
             if (expected.some(shot => !value.shot_usage?.some(usage => usage.shot_id === shot.shot_id))) invalid('完整视觉档案缺少逐镜参考用途')
             return { ...value, definition: (raw as typeof value).definition, view_requirements: (raw as typeof value).view_requirements }
           }
+      const usageFor = (key: string) => {
+        const item = byKey.get(key)!
+        return programShotUsage(item.name, plannedShots.filter(shot => item.scene_ids.includes(shot.scene_id || '')).map(shot => ({
+          shot_id: shot.shot_id, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt, start_state: shot.start_state, end_state: shot.end_state,
+        })))
+      }
+      const applyProgramUsage = <T extends object>(value: T, key: string) => ({ ...value, shot_usage: usageFor(key) })
+      const contentBatchCache = new Map<string, ReturnType<typeof validateUnit>>()
       if (!ordered.length) draft = { profiles: [] }
       else {
         const unitIdentity = { ...identity, catalog }
@@ -1107,22 +1115,70 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
               if ((own.base_profile_id || null) !== (item.base_profile_id || null) || item.base_draft_key || (own.state_delta || '') !== (item.state_delta || '')) {
                 throw Object.assign(new Error('复用已确认档案不能改变基础关系或派生变化'), { statusCode: 422, code: 'visual_catalog_object_scope' })
               }
-              const usageOnly = z.object({ shot_usage: z.array(usageSchema).length(unitShots.length) }).strict()
-              const reused = { ...item, definition: own.definition, view_requirements: own.view_requirements }
-              const usagePrompt = rules.text + '\n仅判断以下已确认档案的逐镜用途，不重写视觉特征和身份，只输出shot_usage。\n' + evidence +
-                '\n只读对象：' + JSON.stringify(reused) + '\nboth=图片与视频，image=仅开镜，video=仅视频过程，none=本镜不使用。reference_view按实际视角选择，无法确定或不使用则null。'
-              return visualProfileContent<ReturnType<typeof validateUnit>>({ projectId: id, unitKey: key, reuse: !!data.reuse_validated_profiles && !retryByKey.has(key),
-                identity: { policy: 'confirmed_usage', item: reused, model: modelIdentity, prompt: creativeInputHash(usagePrompt + manuscriptEvidence(item.scene_ids)),
-                  ...(data.text_generation_options?.reasoning ? { reasoning: data.text_generation_options.reasoning } : {}),
-                  schema: outputContract('visual_profile_usage', usageOnly).schema },
-                validate: value => validateUnit(value, key),
-                generate: async () => {
-                  const value = await generateStructuredOutput('visual_profile_usage', usageOnly,
-                    generated('profile', evidence, rules.text, '', references, item.scene_ids), usagePrompt,
-                    { signal, ...(data.require_visual_coverage ? canvasProfileRequestOptions : {}),
-                      validate: value => { validateUnit({ ...reused, shot_usage: value.shot_usage }, key) } })
-                  return { ...reused, shot_usage: value.shot_usage }
-                } })
+              return applyProgramUsage({ ...item, definition: own.definition, view_requirements: own.view_requirements }, key)
+            }
+            if (contentBatchCache.has(key)) return contentBatchCache.get(key)!
+            const checkpointCommitted = (draftKey: string) => {
+              if (completed.has(draftKey)) return true
+              const saved = steps.checkpoint.steps[`unit:${unitPhase}:${draftKey}`]
+              if (!saved) return false
+              try { validateUnit(structuredClone(saved.value), draftKey); return true } catch { return false }
+            }
+            const responseBound = (draftKey: string) => Object.keys(steps.checkpoint.steps).some(stepId =>
+              stepId.startsWith(`response:unit:${unitPhase}:${draftKey}:`) || stepId.startsWith(`response:retry:unit:${unitPhase}:${draftKey}:`))
+            const batchEligible = (candidate: typeof ordered[number]) => {
+              const draftKey = candidate.draft_key
+              if (skippedKeys.has(draftKey) || requestedKeys && !dependencyKeys.has(draftKey)) return false
+              const savedFailure = steps.checkpoint.steps[failureId(draftKey)]?.value as FailedUnit | undefined
+              if (savedFailure && (savedFailure.recovery?.action === 'inspect' || savedFailure.recovery?.action === 'retry') && !retryByKey.has(draftKey)) return false
+              if (contentBatchCache.has(draftKey) || checkpointCommitted(draftKey) || responseBound(draftKey)) return false
+              const savedOwn = savedProfiles.find(profile => profile.kind === candidate.kind && profile.name === candidate.name && profile.variant === candidate.variant)
+              if (savedOwn && (savedOwn.definition_status === 'ready' || savedOwn.board_asset_id) && !candidate.scene_ids.some(sceneId => data.refresh_scene_ids?.includes(sceneId))) return false
+              return true
+            }
+            const batch = nextVisualContentBatch(ordered, batchEligible, checkpointCommitted)
+            if (batch.length > 1 && batch[0]?.draft_key === key) {
+              const batchSchema = z.object({ profiles: z.array(z.object({
+                draft_key: z.string().min(1),
+                definition: z.string().min(1).max(12000).refine(text => !!text.trim(), '正文不能为空白'),
+                view_requirements: z.string().min(1).max(3000).refine(text => !!text.trim(), '视图要求不能为空白'),
+              }).strict()).length(batch.length) }).strict()
+              const batchScenes = scenes.filter(scene => batch.some(entry => entry.scene_ids.includes(scene.id)))
+              const batchShots = scopedShots.filter(shot => batch.some(entry => entry.scene_ids.includes(shot.source_scene_id || '')))
+              const batchEvidence = visualScopeBlock(batchScenes, batchShots)
+              const locked = batch.map(entry => {
+                const entryScenes = scenes.filter(scene => entry.scene_ids.includes(scene.id))
+                const entryShots = scopedShots.filter(shot => entry.scene_ids.includes(shot.source_scene_id || ''))
+                const entryBase = entry.base_draft_key ? completed.get(entry.base_draft_key) : undefined
+                const entrySavedBase = entry.base_profile_id ? savedProfiles.find(profile => profile.id === entry.base_profile_id) : undefined
+                const entryOwn = savedProfiles.find(profile => profile.kind === entry.kind && profile.name === entry.name && profile.variant === entry.variant)
+                return { item: entry, facts: JSON.stringify(visualProfileObjectFacts({ ...factsInput, scenes: entryScenes, shots: entryShots, objectName: entry.name })),
+                  references: JSON.stringify({ current: entryOwn ? profileContext([entryOwn])[0] : null, base: entryBase || (entrySavedBase ? profileContext([entrySavedBase])[0] : null) }) }
+              })
+              const batchPrompt = rules.text + '\n本步一次生成本批每个对象的definition和view_requirements。不输出shot_usage、身份、场次、基础关系或state_delta；镜头用途由程序按镜头文本判断。一批中的对象不能依赖尚未提交的基础档案。\n' +
+                batchEvidence + '\n' + identityRules + '\n' +
+                locked.map(entry => '锁定目录项（不得更改身份、场次或基础关系）：' + JSON.stringify(entry.item) + '\n相关故事事实：' + entry.facts + '\n只读已确认档案与基础版本：' + entry.references).join('\n') +
+                '\n只返回profiles数组，每项仅含draft_key、definition、view_requirements，且draft_key必须与上面的锁定目录一一对应、不重复。' +
+                storyboardReferenceBudgetInstructions()
+              const acceptBatch = (raw: unknown) => {
+                const value = batchSchema.parse(raw)
+                const seen = new Set<string>()
+                if (value.profiles.some(profile => !batch.some(entry => entry.draft_key === profile.draft_key) || seen.has(profile.draft_key) || !seen.add(profile.draft_key))) {
+                  invalid('视觉定义必须按本批锁定对象各返回一次，不得重复、遗漏或调换对象')
+                }
+                const produced = new Map<string, ReturnType<typeof validateUnit>>()
+                for (const profile of value.profiles) {
+                  const entry = batch.find(item => item.draft_key === profile.draft_key)!
+                  produced.set(profile.draft_key, validateUnit(applyProgramUsage({ ...entry, definition: profile.definition, view_requirements: profile.view_requirements }, profile.draft_key), profile.draft_key))
+                }
+                return produced
+              }
+              const produced = await generateStructuredOutput('visual_profile_content', batchSchema,
+                generated('profile', batchEvidence, rules.text, locked.map(entry => entry.facts).join('\n'), locked.map(entry => entry.references).join('\n'), [...new Set(batch.flatMap(entry => entry.scene_ids))]),
+                batchPrompt, { signal, ...(data.require_visual_coverage ? canvasProfileRequestOptions : {}), stopOnBusinessError: true, validate: acceptBatch })
+              const accepted = acceptBatch(produced)
+              for (const [draftKey, profile] of accepted) contentBatchCache.set(draftKey, profile)
+              return contentBatchCache.get(key)!
             }
             const unitProfile = z.union(profileAnalysisDraft.shape.profiles.element.options.map(branch => branch.extend({
               draft_key: z.literal(item.draft_key), kind: z.literal(item.kind), name: z.literal(item.name), variant: z.literal(item.variant),
@@ -1171,7 +1227,7 @@ export async function analyzeVisualProfiles(id: string, data: { reuse_validated_
               validate: value => {
                 const result = validateUnit(value, key)
                 const source = value as typeof result
-                return { ...result, definition: source.definition, view_requirements: source.view_requirements }
+                return applyProgramUsage({ ...result, definition: source.definition, view_requirements: source.view_requirements }, key)
               },
               validateLegacy: result => {
                 const profile = result.profiles[0]!

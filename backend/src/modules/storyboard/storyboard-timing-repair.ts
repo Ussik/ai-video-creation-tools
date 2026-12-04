@@ -32,6 +32,29 @@ function timingError(issue: TimingIssue): never {
   throw Object.assign(new Error(`本场 ${issue.scene_duration} 秒，镜头合计 ${issue.shot_duration_sum} 秒，${direction}`), issue)
 }
 
+/** Give a gap of at most one second back to the shots in proportion to their
+ * current durations. The result is integers in 1..30 that sum to the scene.
+ * A larger gap, or a one-second gap that cannot stay inside those bounds, is
+ * left as the original mismatch for the caller to stop. */
+export function allocateTimingWithinOneSecond<S extends TimingScene<T>, T extends TimingShot>(scene: S, sceneIndex = 0): S {
+  const issue = timingMismatch(scene, sceneIndex)
+  if (!issue) return structuredClone(scene)
+  if (Math.abs(issue.delta) > 1) timingError(issue)
+  const target = issue.scene_duration
+  const raw = scene.shots.map(shot => shot.duration * target / issue.shot_duration_sum)
+  const durations = raw.map(value => Math.floor(value))
+  let remainder = target - durations.reduce((sum, value) => sum + value, 0)
+  const order = raw.map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((left, right) => right.fraction - left.fraction || left.index - right.index)
+  for (const item of order) {
+    if (remainder === 0) break
+    durations[item.index] = (durations[item.index] ?? 0) + 1
+    remainder -= 1
+  }
+  if (remainder !== 0 || durations.some(duration => !Number.isSafeInteger(duration) || duration < 1 || duration > 30)) timingError(issue)
+  return { ...scene, shots: scene.shots.map((shot, index) => ({ ...shot, duration: durations[index]! })) }
+}
+
 /** Adjust only integer durations. Reverse order makes the last, least
  * consequential shot absorb the correction while preserving all boundaries. */
 export function repairTimingDeterministically<S extends TimingScene<T>, T extends TimingShot>(scene: S, sceneIndex = 0): S | null {

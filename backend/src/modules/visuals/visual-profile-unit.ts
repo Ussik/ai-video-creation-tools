@@ -22,6 +22,45 @@ export const canvasProfileRequestOptions = {
   budgetMs: 120_000, retryTransport: false, resumeTerminatedCorrection: true,
   context: { policy: { ...modelTaskPolicies.generation, outputTokens: 8192, minimumOutputTokens: 2048 } },
 }
+export type ProgramUsageShot = {
+  shot_id: string
+  image_prompt?: string | null
+  video_prompt?: string | null
+  start_state?: string | null
+  end_state?: string | null
+}
+
+/** Shot use is a text check. The name in image_prompt is the opening frame;
+ * the name in the video prompt or either state is the moving shot. */
+export function programShotUsage(name: string, shots: readonly ProgramUsageShot[]) {
+  const needle = name.trim()
+  return shots.map(shot => {
+    const image = !!needle && (shot.image_prompt || '').includes(needle)
+    const video = !!needle && [shot.video_prompt, shot.start_state, shot.end_state].some(text => (text || '').includes(needle))
+    const usage = image && video ? 'both' as const : image ? 'image' as const : video ? 'video' as const : 'none' as const
+    return { shot_id: shot.shot_id, usage, reference_view: null as null }
+  })
+}
+
+/** One content request covers at most eight objects whose base profiles are
+ * already committed. A dependent never shares a request with its own base. */
+export function nextVisualContentBatch<T extends { draft_key: string; base_draft_key?: string | null }>(
+  ordered: readonly T[], eligible: (item: T) => boolean, committed: (draftKey: string) => boolean, limit = 8,
+): T[] {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('视觉档案批次大小无效')
+  const batch: T[] = []
+  const selected = new Set<string>()
+  for (const item of ordered) {
+    if (batch.length >= limit) break
+    if (!eligible(item)) continue
+    const base = item.base_draft_key || ''
+    if (base && (!committed(base) || selected.has(base))) continue
+    batch.push(item)
+    selected.add(item.draft_key)
+  }
+  return batch
+}
+
 export const isVisualProfileTransportFailure = (error: unknown): error is TextProviderError | StreamWaitTimeoutError =>
   error instanceof StreamWaitTimeoutError || error instanceof TextProviderError &&
     (error.retryable || ['accepted', 'output_started', 'unknown'].includes(error.delivery))
@@ -236,7 +275,11 @@ async function generateVisualProfileUnitAttempt<T>(input: VisualUnitInput<T>): P
   if (!historical && input.freshPrompt) input = { ...input, prompt: input.freshPrompt }
   const current = read('visual_profile_content', input.schema, input.prompt)
   const responses = Object.keys(steps.checkpoint.steps).filter(key => key.startsWith(`response:${input.stepId}:`))
-  if (responses.length > 1 || responses.length && !old && !current) throw Object.assign(new Error(`档案 ${item.draft_key} 的旧响应绑定无法精确识别；已保留记录，不能因契约升级自动重新请求。`), {
+  const answered = responses.some(key => {
+    const slot = steps.checkpoint.steps[key]?.value as { raw?: string; original_raw?: string; initial_started?: unknown; correction_started?: unknown } | undefined
+    return !!slot && (slot.raw !== undefined || slot.original_raw !== undefined || slot.initial_started || slot.correction_started)
+  })
+  if (answered && (responses.length > 1 || !old && !current)) throw Object.assign(new Error(`档案 ${item.draft_key} 的旧响应绑定无法精确识别；已保留记录，不能因契约升级自动重新请求。`), {
     code: 'visual_profile_checkpoint_identity_mismatch', statusCode: 409, retryable: false,
   })
   if (old) {

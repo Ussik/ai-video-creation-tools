@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { repairStoryboardTiming, repairTimingDeterministically, timingMismatch } from '../src/modules/storyboard/storyboard-timing-repair.js'
+import { allocateTimingWithinOneSecond, repairStoryboardTiming, repairTimingDeterministically, timingMismatch } from '../src/modules/storyboard/storyboard-timing-repair.js'
 
 const scene = (scene_duration: number, durations: number[]) => ({ scene_id: 'scene-1', scene_duration,
   scene_direction: { axis: 'x' }, shots: durations.map((duration, index) => ({ shot_id: `shot-${index}`, duration, title: `镜头${index}` })) })
+
+test('a one-second gap is spread in proportion and a larger gap stops with the original delta', () => {
+  assert.deepEqual(allocateTimingWithinOneSecond(scene(20, [10, 9])).shots.map(shot => shot.duration), [11, 9])
+  assert.deepEqual(allocateTimingWithinOneSecond(scene(10, [6, 5])).shots.map(shot => shot.duration), [5, 5])
+  assert.deepEqual(allocateTimingWithinOneSecond(scene(14, [5, 5, 5])).shots.map(shot => shot.duration), [5, 5, 4])
+  assert.deepEqual(allocateTimingWithinOneSecond(scene(10, [10, 1])).shots.map(shot => shot.duration), [9, 1])
+  assert.equal(allocateTimingWithinOneSecond(scene(20, [10, 10])).shots[0]!.title, '镜头0')
+  assert.throws(() => allocateTimingWithinOneSecond(scene(61, [30, 30])), (error: Error & { delta?: number; code?: string }) =>
+    error.code === 'timing_mismatch' && error.delta === 1 && /少 1 秒/.test(error.message))
+  assert.throws(() => allocateTimingWithinOneSecond(scene(12, [10, 9])), (error: Error & { delta?: number }) => error.delta === -7)
+})
 
 test('reports a structured one-second timing mismatch', () => {
   const issue = timingMismatch(scene(20, [9, 10]), 2)
