@@ -23,6 +23,37 @@ import { initSourceStoryRequestAttempts, isSourceStoryPartContract, readSourceSt
 import { SettledOutputReplayMiss } from '../generation/model-output.js'
 import { initSourceAnalysisTaskLedger } from './source-analysis-task-ledger.js'
 
+/** Directory-page transport that never produced a body. `retry` may buy the
+ * same page again; `stop` stays continuable but must not purchase another call. */
+export const directoryPageSilentTransport = Symbol.for('video-studio.directory-page-silent-transport')
+export type DirectoryPageSilentTransport = { action: 'retry' | 'stop'; taskKey?: string }
+
+const directoryPageContracts = new Set(['script_source_map', 'script_source_map_page'])
+
+function observedDirectoryOutput(issue: TextProviderError, metrics: { outputStarted: boolean; responseChars: number; outputTokens: number }) {
+  const diagnostics = issue.providerDiagnostics
+  return metrics.outputStarted || metrics.responseChars > 0 || metrics.outputTokens > 0 || issue.outputStarted || !!issue.partialText
+    || issue.delivery === 'output_started' || issue.delivery === 'completed'
+    || (diagnostics?.response_chars ?? 0) > 0 || (diagnostics?.output_tokens ?? 0) > 0
+}
+
+/** Zero-output rejection or a disconnect before the first character, only for
+ * one directory page. Body text, output that already started, and every other
+ * contract keep the original unknown-request barrier. */
+function directorySilentTransport(contract: string | undefined, issue: unknown, ledgerDelivery: string,
+  metrics: { outputStarted: boolean; responseChars: number; outputTokens: number; httpStatus?: number }, taskKey?: string): DirectoryPageSilentTransport | undefined {
+  if (!directoryPageContracts.has(contract || '') || !(issue instanceof TextProviderError) || observedDirectoryOutput(issue, metrics)) return
+  if (typeof (issue as { code?: unknown }).code === 'string') return
+  const status = issue.upstreamStatus ?? metrics.httpStatus
+  const effective = ledgerDelivery !== 'unknown' ? ledgerDelivery : issue.delivery !== 'unknown' ? issue.delivery : ledgerDelivery
+  const rejected = effective === 'rejected' || effective === 'not_sent'
+    || (typeof status === 'number' && status >= 400 && effective !== 'accepted' && effective !== 'output_started' && effective !== 'completed')
+  const disconnected = (effective === 'accepted' || issue.delivery === 'accepted' || ledgerDelivery === 'accepted')
+    && (issue.failureReason === 'disconnected' || issue.upstreamCode === 'stream_disconnected' || issue.rawReason === 'stream_disconnected' || issue.rawReason === 'disconnected')
+  if (!rejected && !disconnected) return
+  return { action: issue.retryable ? 'retry' : 'stop', ...(typeof taskKey === 'string' && /^directory:\d+$/.test(taskKey) ? { taskKey } : {}) }
+}
+
 type RequestRow = { state: string; run_id: string; result: string | null; delivery: string; response_key?: string | null;
   dispatched_at?: number | null; expected_completion_ms?: number | null; recovery_strategy?: string | null }
 const digest = (value: unknown) => createHash('sha256').update(canonicalAiValue(value)).digest('hex')
@@ -202,7 +233,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     onLedgerDispatch?: (details: { scope: string; requestKey: string; responseKey?: string; providerRequestId?: string }) => void;
     onLedgerResponseKey?: (responseKey: string) => void;
     onLedgerMetrics?: (details: { providerRequestId?: string; delivery?: string; outputStarted?: boolean }) => void;
-    onLedgerSettled?: (details: { delivery: string; unknown: boolean; sent: boolean }) => void;
+    onLedgerSettled?: (details: { delivery: string; unknown: boolean; sent: boolean; releaseUnknown?: boolean }) => void;
     onLedgerPartial?: (payload: string, delivery: string) => void;
     onLedgerComplete?: (payload: string, identity: { scope: string; requestKey: string; responseKey?: string; providerRequestId?: string }) => void } = {}) {
   markSourceModelRun(projectId, runId)
@@ -326,6 +357,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
     }
     if (epoch?.state === 'superseded') sourceRecoveryConflict('原请求的恢复许可已因检查点失效而作废，不能重新派发该请求')
     let dispatched = row?.state === 'dispatched', delivery = row?.delivery || 'not_sent'
+    let outputStarted = false, responseChars = 0, outputTokens = 0, httpStatus: number | undefined
     const pendingEpoch = pendingSourceRecoveryEpoch(projectId, [runId, ...completedStoryRuns]) ??
       (currentInitialSourceRepairRequest() && options.repairContractUpgrade ? unsettledSourceRepairUpgradeEpoch(projectId, runId) : undefined)
     const differsFromPending = pendingEpoch && (pendingEpoch.scope !== scope || pendingEpoch.request_key !== key)
@@ -618,6 +650,10 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         const metric = value && typeof value === 'object' ? value as Record<string, unknown> : {}
         if (metric.kind !== 'transport') recordSourceUpstream(metric.request_id, metric.upstream_request_id, epoch?.id)
         if (!blockedDispatch && metric.kind !== 'transport' && typeof metric.delivery === 'string') delivery = metric.delivery
+        if (metric.output_started === true || typeof metric.first_text_ms === 'number') outputStarted = true
+        if (typeof metric.response_chars === 'number' && metric.response_chars > responseChars) responseChars = metric.response_chars
+        if (typeof metric.output_tokens === 'number' && metric.output_tokens > outputTokens) outputTokens = metric.output_tokens
+        if (typeof metric.http_status === 'number') httpStatus = metric.http_status
         options.onLedgerMetrics?.({
           ...(typeof metric.request_id === 'string' ? { providerRequestId: metric.request_id } : {}),
           ...(typeof metric.delivery === 'string' ? { delivery: metric.delivery } : {}), outputStarted: metric.output_started === true,
@@ -630,13 +666,21 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         const terminated = !args[4].aborted && !blockedDispatch && parent?.policy.readOnly !== false &&
           !['tool', 'paid'].includes(parent?.policy.recovery || '') && isSourceAnalysisContract(args[3]?.name) &&
           issue instanceof TextProviderError && (storyPart || issue.retryable) && issue.responseTerminated
+        const taskKey = currentModelRequestContext()?.resultDetails?.task_key
+        const silent = !args[4].aborted && !blockedDispatch && !backgroundPending
+          ? directorySilentTransport(args[3]?.name, issue, delivery, { outputStarted, responseChars, outputTokens, httpStatus }, typeof taskKey === 'string' ? taskKey : undefined)
+          : undefined
         if (storyPart && issue instanceof TextOutputLimitError && !blockedDispatch) {
           if (!upsert('settled', 'completed', sourceStoryOutputLimit(issue))) sourceRecoveryConflict('当前请求的输出上限结果保存失败')
           options.onLedgerPartial?.(issue.partialText, delivery)
         } else if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
-        else if (terminated) upsert('failed', delivery)
+        else if (silent) {
+          const recorded = delivery !== 'unknown' ? delivery : issue instanceof TextProviderError && issue.delivery !== 'unknown' ? issue.delivery : delivery
+          upsert('failed', recorded)
+          Object.defineProperty(issue, directoryPageSilentTransport, { value: silent, enumerable: false })
+        } else if (terminated) upsert('failed', delivery)
         else if (!blockedDispatch && (!dispatched || delivery === 'not_sent' || delivery === 'rejected' || delivery === 'completed')) upsert('settled', delivery)
-        options.onLedgerSettled?.({ delivery, unknown: delivery === 'unknown' || delivery === 'accepted', sent: completedDispatch })
+        options.onLedgerSettled?.({ delivery, unknown: !silent && (delivery === 'unknown' || delivery === 'accepted'), sent: completedDispatch, releaseUnknown: !!silent })
         // Unknown/accepted dispatch identity remains durable across automatic
         // startup recovery and an explicit retry with a new analyzer run ID.
         throw issue
