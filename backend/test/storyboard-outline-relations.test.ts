@@ -163,7 +163,10 @@ test('five-shot batch restart reuses outline and rejected review before expandin
     if (contract!.name === 'storyboard_outline_relation_correction') return validPatch()
     const props = contract!.schema.properties
     const shot = props.shots.items.properties.shot_index
-    return JSON.stringify({ scene_id: props.scene_id.const, shots: [{ shot_index: shot.minimum, expansion: { image_prompt: '保留原动作' } }] })
+    const count = props.shots.minItems as number
+    return JSON.stringify({ scene_id: props.scene_id.const, shots: Array.from({ length: count }, (_, index) => ({
+      shot_index: shot.minimum + index, expansion: { image_prompt: '保留原动作' },
+    })) })
   }
   await assert.rejects(generateStoryboardPlanningBatches(options(first)), /simulated restart/)
   assert.deepEqual(calls, ['storyboard_scene_plan', 'storyboard_outline_review'])
@@ -178,7 +181,7 @@ test('five-shot batch restart reuses outline and rejected review before expandin
   assert.equal(calls.filter(name => name === 'storyboard_scene_plan').length, 1)
   assert.equal(calls.filter(name => name === 'storyboard_outline_review').length, 1)
   assert.equal(calls.filter(name => name === 'storyboard_outline_relation_correction').length, 1)
-  assert.equal(calls.filter(name => name === 'storyboard_shot_batch').length, 5)
+  assert.equal(calls.filter(name => name === 'storyboard_shot_batch').length, 1)
   const done = [...calls]
   await generateStoryboardPlanningBatches(options(ledger(structuredClone(second.steps))))
   assert.deepEqual(calls, done, 'a later restart never regenerates completed work')

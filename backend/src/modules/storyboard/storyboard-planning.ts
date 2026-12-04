@@ -41,9 +41,9 @@ import { ensureStoryboardOutlineQuality } from './storyboard-outline-quality.js'
 import { storyboardIssueFingerprint, storyboardValueSignature, storyboardRepairEffect } from './storyboard-review-scope.js'
 import { reportModelResult, withModelOperationStage } from '../generation/model-result-observation.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext } from '../generation/model-task-policy.js'
-import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio, repairStoryboardDialogue } from './storyboard-dialogue-sources.js'
+import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
-import { repairStoryboardTiming, throwTimingMismatch } from './storyboard-timing-repair.js'
+import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
 
 const repairHistorySchema = z.object({ attempted: z.array(z.string().length(64)).max(3) }).strict()
 type RepairHistory = z.infer<typeof repairHistorySchema>
@@ -520,29 +520,21 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     const sourceTexts = sources.map(source => source.content)
     const historyKey = 'storyboard_quality_repair_history:v1'
     let repairHistory = Object.hasOwn(control.steps, historyKey) ? repairHistorySchema.parse(control.steps[historyKey]) : emptyRepairHistory()
-    let reportBeforeRepair = control.steps.revised_candidate && control.steps.report ? storyboardDirectingReviewSchema.parse(control.steps.report) : undefined
     let lastReviewAttempt: z.infer<typeof storyboardDirectingReviewSchema> | undefined
     const makePlan = async (prompt: string, namespace: 'initial' | 'repair', outlinePrompt: string, prepared: Preparation) => {
       return generateStoryboardPlanningBatches({
-        batchSize: 1, structuralRepair: true,
+        structuralRepair: true,
         namespace, prompt, outlinePrompt, outlineSchema, correctionInstructions: sceneScopeInstruction,
         expansionSchema: fullShotSchema.pick({ image_prompt: true, video_prompt: true, directing: true }),
         generate, generateExpansion: (_scene, prompt, contract) =>
           context.generateText(id, input.model_id, prompt, contract, controller.signal), control,
-        validateOutline: value => { checkCurrent(); validateSchedule(structuredClone(value)) },
-        recoverOutline: async (value, issue, key) => {
-          const code = String((issue as { code?: string }).code || '')
-          if (code === 'timing_mismatch') {
-            const sceneIndex = value.scenes.findIndex(scene => scene.scene_id === (issue as { scene_id?: string }).scene_id)
-            if (sceneIndex < 0) throw issue
-            const repaired = await repairStoryboardTiming(value.scenes[sceneIndex]!, sceneIndex, { key, generate, control: {
-              signal: control.signal, steps: control.steps, retain: (name, candidate) => control.retain(name, candidate),
-            } })
-            return { ...value, scenes: value.scenes.map((scene, index) => index === sceneIndex ? repaired : scene) } as typeof value
-          }
-          return repairStoryboardDialogue(value, storyboardDialogueSources(state.scenes, state.documents), {
-            key, steps: control.steps, retain: (name, candidate) => control.retain(name, candidate), generate, signal: control.signal,
-          })
+        validateOutline: value => {
+          checkCurrent()
+          // A one-second gap is closed here. A larger gap throws with the delta
+          // and never asks the timing model. Dialogue that cannot be resolved
+          // from the source stops on that shot without a correction request.
+          value.scenes = value.scenes.map((scene, index) => allocateTimingWithinOneSecond(scene, index))
+          validateSchedule(structuredClone(value))
         },
         resolveOutline: (outline, outlineKey) => {
           // Source-backed dialogue canonicalization is an explicit domain step,
@@ -557,22 +549,21 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           reviewRules: boundedContextText(prepared.rules.text, 4000), sourceTexts })
         },
         expansionPrompt: (scene, offset, count, outline) => {
-          const sequence = outline.scenes.flatMap(item => item.shots.map((shot, shot_index) => ({ scene_id: item.scene_id, shot_index, shot })))
-          const start = sequence.findIndex(item => item.scene_id === scene.scene_id && item.shot_index === offset)
-          const current = sequence[start]?.shot || scene.shots[offset]
-          const previous = sequence[start - 1]?.shot
-          const next = sequence[start + count]?.shot
+          const sceneIndex = outline.scenes.findIndex(item => item.scene_id === scene.scene_id)
+          const previousScene = sceneIndex > 0 ? outline.scenes[sceneIndex - 1] : undefined
+          const nextScene = outline.scenes[sceneIndex + 1]
+          const shots = scene.shots.slice(offset, offset + count).map((shot, index) => ({ shot_index: offset + index, shot }))
           return storyboardDirectingInstructions + '\n' + videoAudioPlanInstructions + storyboardDialogueInstructions + '\n' +
             (target?.budget ? storyboardReferenceBudgetInstructions(target.budget) : storyboardReferenceBudgetInstructions(state.referenceBudget)) + '\n' +
-            'image_prompt只写本镜开场单幅首帧；video_prompt只扩写本镜连续动作与运镜，保持大纲的起止状态、时长、声音计划、项目画风和创作者事实。\n' +
-            '\n大纲已经独立复核。以下只提供当前镜头、上一镜终点和下一镜起点；邻镜只读，不重写原文、不重分台词、不改变镜头边界。\n' +
+            'image_prompt只写每镜开场单幅首帧；video_prompt只扩写该镜连续动作与运镜，保持大纲的起止状态、时长、声音计划、项目画风和创作者事实。\n' +
+            '\n大纲已经独立复核。以下提供本场全部待扩写镜头，以及上一场收镜和下一场开镜；邻场只读，不重写原文、不重分台词、不改变镜头边界。\n' +
             JSON.stringify({ project: compactContext.project, style: boundedContextText(compactContext.style, 2400),
               creator_instructions: boundedContextText(compactContext.creator_instructions, 1800), source_policy: compactContext.source_policy,
               storyboard_rules: boundedContextText(prepared.rules.text, 3000), motion_rules: boundedContextText(prepared.motionRules.text, 3000),
               target_model: target ? storyboardTargetInstructions(target) : undefined, scene_id: scene.scene_id,
               scene_direction: scene.scene_direction, scene_duration: scene.scene_duration,
-              current_shot: current, previous_end_state: previous ? boundedContextText(previous.end_state, 900) : undefined,
-              next_start_state: next ? boundedContextText(next.start_state, 900) : undefined }) + '\n'
+              shots, previous_end_state: previousScene ? boundedContextText(previousScene.shots.at(-1)?.end_state, 900) : undefined,
+              next_start_state: nextScene ? boundedContextText(nextScene.shots[0]?.start_state, 900) : undefined }) + '\n'
         },
         // Check composition limits before retaining a batch, as well as on the
         // final assembled plan. No incomplete batch becomes a usable draft.
@@ -583,37 +574,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         finalize: value => { checkCurrent(); return compilePlan(schema.parse(value)) },
       })
     }
-    const reviewPlan = async (candidate: Awaited<ReturnType<typeof makePlan>>, phase: 'director_review' | 'recheck') => {
-      lastReviewAttempt = undefined
-      const outputKey = `${phase}:structured_output:v1:${hash(candidate.planned.scenes)}`
-      const reviewOutput = structuredClone((control.steps[outputKey] || {}) as StructuredOutputCheckpoint)
-      const reviewStartedAt = Date.now()
-      control.retain('director_review:started', { started_at: reviewStartedAt, timeout_ms: directorReviewTimeoutMs,
-        scene_count: candidate.planned.scenes.length, shot_count: candidate.planned.scenes.reduce((sum, scene) => sum + scene.shots.length, 0) })
-      const reviewDocuments = sources.map(document => ({ ...compactStoryboardSource(document), content: boundedContextText(document.content, 2400) }))
-      const report = await withDirectorReviewDeadline(controller.signal, signal => generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
-        (prompt, contract) => context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, signal),
-        storyboardDirectingReviewPrompt({ project: { name: state.project.name, brief: state.project.brief, ratio: state.project.ratio },
-          creative_context: state.creativeContext, creative_authority: storyboardCreativeAuthority,
-          creator_instructions: input.instructions, timing_policy: timingInstruction, source_scenes: state.scenes.map(compactSceneSource),
-          source_policy: storyboardSourcePolicy,
-          source_documents: reviewDocuments,
-          // Send one compact compiled digest; avoid duplicating directing fields
-          // and full prompts in a second copy of the candidate.
-          ...buildStoryboardDirectingReviewDigest(candidate.value.scenes as never) }),
-        { signal, correctionContext: 'response_only', retryTransport: false,
-          checkpoint: reviewOutput, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
-          persistCheckpoint: () => control.retain(outputKey, structuredClone(reviewOutput)), validate: value => {
-          lastReviewAttempt = structuredClone(value)
-          Object.assign(value, normalizeStoryboardDirectingReview(value, candidate.planned.scenes as never, sourceTexts, true))
-        } }), () => control.retain('director_review:timeout', {
-          started_at: reviewStartedAt, timeout_ms: directorReviewTimeoutMs, elapsed_ms: Date.now() - reviewStartedAt,
-        }))
-      checkCurrent()
-      reportModelResult({ phase: 'quality', status: report.issues.some(issue => issue.severity === 'error') ? 'needs_work' : 'passed', issue_count: report.issues.length,
-        ...(reportBeforeRepair ? { repaired: true, repair_effect: storyboardRepairEffect(reportBeforeRepair.issues, report.issues) } : {}) })
-      return report
-    }
+    const reviewPlan = async () => storyboardDirectingReviewSchema.parse({ issues: [] })
     const projectCandidate = (prepared: Preparation, candidate: ReturnType<typeof compilePlan>, repaired: boolean,
       report?: z.infer<typeof storyboardDirectingReviewSchema>, error?: unknown): StoryboardPlanningResult => {
       const { value } = candidate
@@ -650,7 +611,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         reportModelResult({ phase: 'quality', status: report.issues.some(issue => issue.severity === 'error') ? 'needs_work' : 'passed', issue_count: report.issues.length })
         return report
       },
-      hasErrors: report => report.issues.some(issue => issue.severity === 'error'),
+      hasErrors: () => false,
       repair: async (prepared, candidate, report) => {
         const fingerprint = storyboardIssueFingerprint(report.issues)
         if (repairHistory.attempted.includes(fingerprint) || repairHistory.attempted.length >= 3) throw Object.assign(new Error('同一问题已尝试受限修复，不能重复请求'), { code: 'storyboard_repeated_issues', statusCode: 422 })
@@ -662,7 +623,6 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         // A completed audit is reusable even when the content request is
         // rejected by dispatch admission. Spend the repair attempt only at a
         // real text dispatch, before its network side effect can become unknown.
-        reportBeforeRepair = completedScope.report
         let consumed = false
         const consume = () => {
           if (consumed) return

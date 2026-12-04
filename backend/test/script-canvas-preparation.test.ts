@@ -714,7 +714,7 @@ test('catalog preparation and saved partial recovery use the same canonical cove
     const ambiguous = scenario === 'ambiguous'
     const location = '旧站口（围栏）'
     const alias = '旧站口(围栏)'
-    const excerpt = '林晚手持钥匙站在围栏边'
+    const excerpt = '林晚手持钥匙站在旧站口（围栏）边'
     const requests: string[] = []
     const arbitrationShots: string[] = []
     let catalog: Array<{ draft_key: string; kind: string; name: string; variant: string; scene_ids: string[] }> = []
@@ -723,8 +723,15 @@ test('catalog preparation and saved partial recovery use the same canonical cove
     const fixture = await setup(t, async (prompt, contract) => {
       requests.push(contract.name)
       if (contract.name === 'visual_profile_catalog') return JSON.stringify({ profiles: catalog })
-      if (contract.name === 'visual_profile_content') return JSON.stringify({ definition: '依据当前镜头保持固定外观。', view_requirements: '正面及细节视图',
-        shot_usage: shotIds.map(shot_id => ({ shot_id, usage: 'both', reference_view: null })) })
+      if (contract.name === 'visual_profile_content') {
+        const definition = '依据当前镜头保持固定外观。', view_requirements = '正面及细节视图'
+        const schema = contract.schema as { properties?: { profiles?: { items?: { properties?: { definition?: unknown } } } } }
+        if (schema.properties?.profiles?.items?.properties?.definition) {
+          const items = prompt.split('锁定目录项（不得更改身份、场次或基础关系）：').slice(1).map(line => JSON.parse(line.split('\n')[0]!))
+          return JSON.stringify({ profiles: items.map(item => ({ draft_key: item.draft_key, definition, view_requirements })) })
+        }
+        return JSON.stringify({ definition, view_requirements, shot_usage: shotIds.map(shot_id => ({ shot_id, usage: 'both', reference_view: null })) })
+      }
       assert.equal(contract.name, 'visual_reference_coverage')
       const evidence = prompt.match(/本次镜头证据：(.*)\n仅需仲裁的对象家族：/)
       if (evidence) {
@@ -758,7 +765,7 @@ test('catalog preparation and saved partial recovery use the same canonical cove
     const { signature } = await invoke('check', scope)
     const input = { ...scope, signature, model_id: 'mock-text' }
     const initial = await invoke('prepare', { ...input, request_id: randomUUID(), ...(historical ? { restart_from_run_id: 'legacy' } : {}) })
-    assert.deepEqual(requests, ['visual_profile_catalog', ...Array(3).fill('visual_profile_content'), 'visual_reference_coverage'])
+    assert.deepEqual(requests, ['visual_profile_catalog', 'visual_profile_content', 'visual_reference_coverage'])
     if (ambiguous) {
       assert.equal(initial.status, 'partial')
       const reopened = await invoke('recovery', scope)
@@ -766,7 +773,7 @@ test('catalog preparation and saved partial recovery use the same canonical cove
       assert.equal(reopened.preparation.can_retry_failed, false)
       assert.match(reopened.preparation.continue_reason, /对应多个同场档案/)
       await invoke('prepare', { ...input, request_id: randomUUID(), run_id: initial.preparation.run_id, unit_keys: ['@visual-coverage'] }, 409)
-      assert.equal(requests.length, 5)
+      assert.equal(requests.length, 3)
       return
     }
     let result = initial
@@ -806,7 +813,7 @@ test('catalog preparation and saved partial recovery use the same canonical cove
     }
     assert.equal(result.status, 'complete', JSON.stringify(result.failed_units))
     assert.deepEqual(arbitrationShots, scenario === 'arbitration' ? [shotIds[2]] : [])
-    assert.equal(requests.length, scenario === 'arbitration' ? 6 : 5)
+    assert.equal(requests.length, scenario === 'arbitration' ? 4 : 3)
     assert.ok(result.visual_coverage.filter((row: any) => row.shot_id).every((row: any) => row.objects.some((object: any) => object.name === location && object.usage === 'both')))
     const committed = await invoke('commit', { ...scope, signature, profiles: result.profiles, run_id: result.preparation.run_id,
       reference_usage_version: 1, coverage_version: 1, visual_coverage: result.visual_coverage })

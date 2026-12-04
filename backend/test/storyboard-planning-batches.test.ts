@@ -93,10 +93,10 @@ function fixture(steps: Record<string, unknown> = {}) {
   }
   return { options, calls, progress, reply, controller, steps, finalized: () => finalized }
 }
-function savedBatchKey(steps: Record<string, unknown>, sceneId: string, offset: number) {
-  const entry = Object.entries(steps).find(([key, value]) => key.endsWith(`:${offset}`)
+function savedSceneKey(steps: Record<string, unknown>, sceneId: string) {
+  const entry = Object.entries(steps).find(([key, value]) => key.endsWith(':scene')
     && (value as { scene_id?: string })?.scene_id === sceneId)
-  assert.ok(entry, `missing saved ${sceneId}:${offset} batch`)
+  assert.ok(entry, `missing saved ${sceneId} scene expansion`)
   return entry[0]
 }
 
@@ -130,22 +130,21 @@ test('changing recovery candidates still share a durable finite recovery budget'
   assert.deepEqual(f.calls, ['outline'])
 })
 
-test('a complete outline locks timing and dialogue while each expansion contains at most two shots', async () => {
+test('a complete outline locks timing and dialogue while each scene expands once', async () => {
   const f = fixture(), result = await generateStoryboardPlanningBatches(f.options)
-  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1', 'scene-a:2', 'scene-b:0'])
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1,2', 'scene-b:0'])
   assert.equal(f.finalized(), 1)
-  assert.equal(Object.keys(f.steps).length, 4)
+  assert.equal(Object.keys(f.steps).length, 3)
   assert.equal(result.scenes[0]!.shots[0]!.duration, 5)
   assert.equal(result.scenes[0]!.shots[0]!.shot_id, 'existing-shot')
   assert.deepEqual(result.scenes[0]!.shots[0]!.audio_plan, { speech: ['台词0'] })
   assert.equal(result.scenes[0]!.shots[0]!.image_prompt, '首帧0')
+  assert.equal(result.scenes[0]!.shots.length, 3)
   assert.deepEqual(f.progress, [
     { phase: 'outline', completed_shots: 0, total_shots: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 0, total_shots: 4, recovery: 'none' },
     { phase: 'shots', completed_shots: 0, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 0, recovery: 'none' },
-    { phase: 'shots', completed_shots: 2, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 0, recovery: 'none' },
-    { phase: 'shots', completed_shots: 2, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 2, recovery: 'none' },
-    { phase: 'shots', completed_shots: 3, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 2, recovery: 'none' },
+    { phase: 'shots', completed_shots: 3, total_shots: 4, current_scene_id: 'scene-a', current_shot_index: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 3, total_shots: 4, current_scene_id: 'scene-b', current_shot_index: 0, recovery: 'none' },
     { phase: 'shots', completed_shots: 4, total_shots: 4, current_scene_id: 'scene-b', current_shot_index: 0, recovery: 'none' },
   ])
@@ -155,20 +154,20 @@ test('a terminal stream error preserves the validated outline and earlier shots 
   const f = fixture()
   f.options.generate = async (prompt, contract) => {
     const value = f.reply(prompt, contract)
-    if (f.calls.at(-1) === 'scene-a:2') {
+    if (f.calls.at(-1) === 'scene-b:0') {
       const error = Object.assign(new TextProviderError('upstream stream disconnected', true, 'stream_read_error', 200), { responseTerminated: true })
-      error.raw_output = '{"scene_id":"scene-a","shots":['
+      error.raw_output = '{"scene_id":"scene-b","shots":['
       throw error
     }
     return JSON.stringify(value)
   }
   await assert.rejects(generateStoryboardPlanningBatches(f.options), /upstream stream disconnected/)
-  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1', 'scene-a:2'])
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1,2', 'scene-b:0'])
   assert.equal(Object.keys(f.steps).length, 2, 'incomplete transport text is never checkpointed')
   assert.equal(f.finalized(), 0)
   const resumed = fixture(structuredClone(f.steps))
   const result = await generateStoryboardPlanningBatches(resumed.options)
-  assert.deepEqual(resumed.calls, ['scene-a:2', 'scene-b:0'])
+  assert.deepEqual(resumed.calls, ['scene-b:0'])
   assert.equal(result.scenes.flatMap(scene => scene.shots).length, 4)
   assert.equal(resumed.finalized(), 1)
 })
@@ -184,7 +183,7 @@ test('invalid duplicate and foreign-scene batches never become checkpoints', asy
       }
       return JSON.stringify(value)
     }
-    await assert.rejects(generateStoryboardPlanningBatches(f.options), /不符合 storyboard_shot_batch 契约|必须按本批指定的镜头序号/)
+    await assert.rejects(generateStoryboardPlanningBatches(f.options), /不符合 storyboard_shot_batch 契约|必须按本场指定的镜头序号/)
     assert.equal(Object.keys(f.steps).length, 1)
     assert.equal(f.finalized(), 0)
     assert.equal(f.calls.length, mode === 'foreign' ? 3 : 2,
@@ -202,8 +201,8 @@ test('fresh batches with the correct shot identities are saved in outline order'
     return JSON.stringify(value)
   }
   assert.deepEqual(await generateStoryboardPlanningBatches(reversed.options), expected)
-  const retained = reversed.steps[savedBatchKey(reversed.steps, 'scene-a', 0)] as { shots: Array<{ shot_index: number }> }
-  assert.deepEqual(retained.shots.map(shot => shot.shot_index), [0, 1])
+  const retained = reversed.steps[savedSceneKey(reversed.steps, 'scene-a')] as { shots: Array<{ shot_index: number }> }
+  assert.deepEqual(retained.shots.map(shot => shot.shot_index), [0, 1, 2])
 })
 
 test('even a relaxed expansion schema cannot overwrite locked outline fields', async () => {
@@ -238,7 +237,7 @@ test('saved batches receive semantic validation again before later batches can r
   const f = fixture()
   f.options.generate = async (prompt, contract) => {
     const value = f.reply(prompt, contract)
-    if (f.calls.at(-1) === 'scene-a:2') throw new Error('interrupted')
+    if (f.calls.at(-1) === 'scene-b:0') throw new Error('interrupted')
     return JSON.stringify(value)
   }
   await assert.rejects(generateStoryboardPlanningBatches(f.options), /interrupted/)
@@ -257,10 +256,10 @@ test('cancellation retains only complete batches and recovery does not repeat th
     if (Object.keys(f.steps).length === 2) f.controller.abort(new Error('creator cancelled'))
   }
   await assert.rejects(generateStoryboardPlanningBatches(f.options), /creator cancelled/)
-  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1'])
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1,2'])
   const resumed = fixture(f.steps)
   await generateStoryboardPlanningBatches(resumed.options)
-  assert.deepEqual(resumed.calls, ['scene-a:2', 'scene-b:0'])
+  assert.deepEqual(resumed.calls, ['scene-b:0'])
 })
 
 test('repair, task prompt, outline prompt and schema changes never borrow initial batch checkpoints', async () => {
@@ -272,9 +271,7 @@ test('repair, task prompt, outline prompt and schema changes never borrow initia
   ]) for (const batchSize of [2, 1] as const) {
     const resumed = fixture(structuredClone(f.steps))
     await generateStoryboardPlanningBatches({ ...resumed.options, ...changed, batchSize })
-    assert.deepEqual(resumed.calls, batchSize === 1
-      ? ['outline', 'scene-a:0', 'scene-a:1', 'scene-a:2', 'scene-b:0']
-      : ['outline', 'scene-a:0,1', 'scene-a:2', 'scene-b:0'])
+    assert.deepEqual(resumed.calls, ['outline', 'scene-a:0,1,2', 'scene-b:0'])
   }
 })
 
@@ -283,31 +280,31 @@ test('full-plan validation remains mandatory after all batches complete', async 
   await assert.rejects(generateStoryboardPlanningBatches({ ...f.options,
     finalize: () => { throw new Error('最终完整方案未通过连续性约束') },
   }), /最终完整方案未通过连续性约束/)
-  assert.equal(Object.keys(f.steps).length, 4, 'complete batches survive a final validation failure for diagnosis')
-  assert.equal(f.calls.length, 4)
+  assert.equal(Object.keys(f.steps).length, 3, 'complete scene expansions survive a final validation failure for diagnosis')
+  assert.equal(f.calls.length, 3)
 })
 
 
-test('single-shot expansion reuses a validated outline and never replays a completed shot after failure', async () => {
+test('one expansion per scene reuses a validated outline and keeps the committed scene after a later failure', async () => {
   const f = fixture()
   const calls: string[] = []
   const options = { ...f.options, batchSize: 1 as const, structuralRepair: true, generate: async (prompt: string, contract?: any) => {
     const result = f.reply(prompt, contract)
     calls.push(f.calls.at(-1)!)
-    if (calls.at(-1) === 'scene-a:1') {
+    if (calls.at(-1) === 'scene-b:0') {
       throw Object.assign(new TextProviderError('Upstream request failed', true, 'api_error', 200), {
         delivery: 'accepted', responseTerminated: true,
       })
     }
     if (contract?.name === 'storyboard_scene_plan') assert.match(prompt, /anchors、blocking、axis、dramatic_progression、sound/)
-    else assert.equal((result as any).shots.length, 1)
+    else assert.equal((result as any).shots.length, calls.at(-1) === 'scene-a:0,1,2' ? 3 : 1)
     return JSON.stringify(result)
   } }
   await assert.rejects(generateStoryboardPlanningBatches(options), /Upstream request failed/)
-  assert.deepEqual(calls, ['outline', 'scene-a:0', 'scene-a:1'])
+  assert.deepEqual(calls, ['outline', 'scene-a:0,1,2', 'scene-b:0'])
   const resumed = fixture(structuredClone(f.steps))
   const result = await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1, structuralRepair: true })
-  assert.deepEqual(resumed.calls, ['scene-a:1', 'scene-a:2', 'scene-b:0'])
+  assert.deepEqual(resumed.calls, ['scene-b:0'])
   assert.equal(result.scenes.flatMap(scene => scene.shots).length, 4)
 })
 
@@ -316,7 +313,7 @@ test('single-shot expansion with an unterminated response preserves dispatch int
   const options = { ...f.options, batchSize: 1 as const, structuralRepair: true,
     async generate(prompt: string, contract?: Parameters<StructuredGenerator>[1]) {
       const value = f.reply(prompt, contract)
-      if (f.calls.at(-1) === 'scene-a:1') {
+      if (f.calls.at(-1) === 'scene-a:0,1,2') {
         throw Object.assign(new TextProviderError('stream disconnected', true, 'stream_read_error', 200), {
           delivery: 'output_started', raw_output: '{"scene_id":"scene-a","shots":[',
         })
@@ -328,89 +325,64 @@ test('single-shot expansion with an unterminated response preserves dispatch int
   const resumed = fixture(structuredClone(f.steps))
   await assert.rejects(generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1, structuralRepair: true }),
     { code: 'structured_initial_delivery_pending' })
-  assert.deepEqual(f.calls, ['outline', 'scene-a:0', 'scene-a:1'])
+  assert.deepEqual(f.calls, ['outline', 'scene-a:0,1,2'])
   assert.deepEqual(resumed.calls, [])
 })
 
-test('single-shot recovery validates legacy pairs and retains every paid shot without a model request', async () => {
+test('a saved scene expansion is reused without another model request', async () => {
   const legacy = fixture(), expected = await generateStoryboardPlanningBatches(legacy.options)
   const original = structuredClone(legacy.steps), resumed = fixture(structuredClone(legacy.steps))
-  const checks: Array<[string, number, number]> = []
+  const checks: Array<[string, number]> = []
   const result = await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1,
-    validateBatch(shots, scene, offset) {
+    validateBatch(shots, scene) {
       resumed.options.validateBatch(shots)
-      checks.push([scene.scene_id, offset, shots.length])
+      checks.push([scene.scene_id, shots.length])
     },
   })
   assert.deepEqual(resumed.calls, [])
   assert.deepEqual(result, expected)
-  assert.deepEqual(checks.slice(0, 3), [['scene-a', 0, 2], ['scene-a', 2, 1], ['scene-b', 0, 1]])
-  const singles = Object.entries(resumed.steps).filter(([key]) => key.endsWith(':single'))
-  assert.equal(singles.length, 4, 'legacy pairs and odd scene tails become durable single-shot checkpoints')
-  assert.ok(singles.every(([, value]) => (value as { shots: unknown[] }).shots.length === 1))
+  assert.deepEqual(checks, [['scene-a', 3], ['scene-a', 3], ['scene-b', 1], ['scene-b', 1]])
+  assert.equal(Object.keys(resumed.steps).filter(key => key.endsWith(':scene')).length, 2)
   for (const [key, value] of Object.entries(original)) assert.deepEqual(resumed.steps[key], value)
   const again = fixture(structuredClone(resumed.steps))
   assert.deepEqual(await generateStoryboardPlanningBatches({ ...again.options, batchSize: 1 }), expected)
   assert.deepEqual(again.calls, [])
 })
 
-test('partly completed legacy runs reuse the paid pair and request only the missing single shots', async () => {
+test('a failed later scene keeps the earlier scene expansion', async () => {
   const legacy = fixture()
   legacy.options.generate = async (prompt, contract) => {
     const value = legacy.reply(prompt, contract)
-    if (legacy.calls.at(-1) === 'scene-a:2') throw new Error('legacy run stopped')
+    if (legacy.calls.at(-1) === 'scene-b:0') throw new Error('later scene stopped')
     return JSON.stringify(value)
   }
-  await assert.rejects(generateStoryboardPlanningBatches(legacy.options), /legacy run stopped/)
+  await assert.rejects(generateStoryboardPlanningBatches(legacy.options), /later scene stopped/)
   const resumed = fixture(structuredClone(legacy.steps))
   await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1 })
-  assert.deepEqual(resumed.calls, ['scene-a:2', 'scene-b:0'])
-  assert.equal(Object.keys(resumed.steps).filter(key => key.endsWith(':single')).length, 4)
+  assert.deepEqual(resumed.calls, ['scene-b:0'])
+  assert.equal(Object.keys(resumed.steps).filter(key => key.endsWith(':scene')).length, 2)
 })
 
-test('a newer single-shot checkpoint wins while its missing sibling is restored from the legacy pair', async () => {
+test('an older offset checkpoint is not reused as a whole-scene expansion', async () => {
+  const current = fixture()
+  await generateStoryboardPlanningBatches(current.options)
+  const sceneKey = savedSceneKey(current.steps, 'scene-a')
+  const stale = fixture(structuredClone(current.steps))
+  stale.steps[sceneKey.replace(/:scene$/, ':0')] = stale.steps[sceneKey]
+  delete stale.steps[sceneKey]
+  await generateStoryboardPlanningBatches({ ...stale.options, batchSize: 1 })
+  assert.deepEqual(stale.calls, ['scene-a:0,1,2'])
+})
+
+test('a corrupt scene expansion fails closed before any new model request', async t => {
   const legacy = fixture()
   await generateStoryboardPlanningBatches(legacy.options)
-  const modern = fixture()
-  modern.options.generate = async (prompt, contract) => {
-    const value = modern.reply(prompt, contract)
-    if (modern.calls.at(-1) === 'scene-a:1') throw new Error('single-shot run stopped')
-    if ('shots' in value) value.shots[0]!.expansion.image_prompt = '更新并已验收的单镜首帧'
-    return JSON.stringify(value)
-  }
-  await assert.rejects(generateStoryboardPlanningBatches({ ...modern.options, batchSize: 1 }), /single-shot run stopped/)
-  const resumed = fixture({ ...structuredClone(legacy.steps), ...structuredClone(modern.steps) })
-  const result = await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1 })
-  assert.deepEqual(resumed.calls, [])
-  assert.equal(result.scenes[0]!.shots[0]!.image_prompt, '更新并已验收的单镜首帧')
-  assert.equal(result.scenes[0]!.shots[1]!.image_prompt, '首帧1')
-})
-
-test('cancelling legacy migration retains only complete single shots and recovery still makes no paid request', async () => {
-  const legacy = fixture()
-  const expected = await generateStoryboardPlanningBatches(legacy.options)
-  const interrupted = fixture(structuredClone(legacy.steps)), retain = interrupted.options.control.retain
-  interrupted.options.control.retain = (key, value) => {
-    retain(key, value)
-    if (key.endsWith(':single')) interrupted.controller.abort(new Error('migration cancelled'))
-  }
-  await assert.rejects(generateStoryboardPlanningBatches({ ...interrupted.options, batchSize: 1 }), /migration cancelled/)
-  assert.deepEqual(interrupted.calls, [])
-  assert.equal(Object.keys(interrupted.steps).filter(key => key.endsWith(':single')).length, 1)
-  const resumed = fixture(structuredClone(interrupted.steps))
-  assert.deepEqual(await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1 }), expected)
-  assert.deepEqual(resumed.calls, [])
-})
-
-test('corrupt legacy pairs fail strict shape, order and semantic checks before any new expansion request', async t => {
-  const legacy = fixture()
-  await generateStoryboardPlanningBatches(legacy.options)
-  for (const mode of ['type', 'extra', 'missing', 'duplicate', 'reordered', 'foreign', 'locked', 'semantic', 'later'] as const) {
+  for (const mode of ['type', 'extra', 'missing', 'duplicate', 'reordered', 'foreign', 'locked', 'semantic'] as const) {
     await t.test(mode, async () => {
       const resumed = fixture(structuredClone(legacy.steps))
-      const key = savedBatchKey(resumed.steps, 'scene-a', mode === 'later' ? 2 : 0)
+      const key = savedSceneKey(resumed.steps, 'scene-a')
       const value = resumed.steps[key] as { scene_id: string; shots: Array<{ shot_index: number; expansion: z.infer<typeof expansionSchema> }> }
-      if (mode === 'type' || mode === 'later') Object.assign(value.shots[0]!.expansion, { video_prompt: 42 })
+      if (mode === 'type') Object.assign(value.shots[0]!.expansion, { video_prompt: 42 })
       if (mode === 'extra') Object.assign(value, { extra: 'unexpected' })
       if (mode === 'missing') value.shots.pop()
       if (mode === 'duplicate') value.shots[1]!.shot_index = 0
@@ -418,7 +390,6 @@ test('corrupt legacy pairs fail strict shape, order and semantic checks before a
       if (mode === 'foreign') value.scene_id = 'another-scene'
       if (mode === 'locked') Object.assign(value.shots[0]!.expansion, { duration: 30 })
       if (mode === 'semantic') value.shots[1]!.expansion.video_prompt = '违反来源约束'
-      if (mode === 'later') delete resumed.steps[savedBatchKey(resumed.steps, 'scene-a', 0)]
       await assert.rejects(generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1,
         validateBatch(shots) {
           resumed.options.validateBatch(shots)
@@ -426,13 +397,12 @@ test('corrupt legacy pairs fail strict shape, order and semantic checks before a
         },
       }))
       assert.deepEqual(resumed.calls, [], 'damaged saved work is never silently replaced by paid generation')
-      assert.equal(Object.keys(resumed.steps).filter(key => key.endsWith(':single')).length, 0)
       assert.equal(resumed.finalized(), 0)
     })
   }
 })
 
-test('legacy pairs from another outline cannot supply expansions even when the prompt prefix matches', async () => {
+test('a changed outline cannot reuse scene expansions even when the prompt prefix matches', async () => {
   const legacy = fixture()
   await generateStoryboardPlanningBatches(legacy.options)
   const resumed = fixture(structuredClone(legacy.steps))
@@ -440,7 +410,7 @@ test('legacy pairs from another outline cannot supply expansions even when the p
   const outline = resumed.steps[outlineKey] as z.infer<typeof outlineSchema>
   outline.scenes[0]!.scene_direction.axis = '已重新确认的东侧轴线'
   await generateStoryboardPlanningBatches({ ...resumed.options, batchSize: 1 })
-  assert.deepEqual(resumed.calls, ['scene-a:0', 'scene-a:1', 'scene-a:2', 'scene-b:0'])
+  assert.deepEqual(resumed.calls, ['scene-a:0,1,2', 'scene-b:0'])
 })
 
 test('a repaired scene boundary invalidates the next scene first shot and keeps only matching paid contexts', async () => {
@@ -456,7 +426,7 @@ test('a repaired scene boundary invalidates the next scene first shot and keeps 
   const revised = await generateStoryboardPlanningBatches({ ...options, resolveOutline: async outline => {
     const result = structuredClone(outline); result.scenes[0]!.shots[2]!.prompt = '已修正跨场交接动作'; return result
   } })
-  assert.deepEqual(f.calls, ['scene-a:1', 'scene-a:2', 'scene-b:0'])
+  assert.deepEqual(f.calls, ['scene-a:0,1,2', 'scene-b:0'])
   assert.equal(revised.scenes[0]!.shots[0]!.image_prompt, '首帧0')
 })
 
@@ -466,7 +436,7 @@ test('default expansion includes the full outline so any repaired outline change
   await generateStoryboardPlanningBatches({ ...options, resolveOutline: async outline => {
     const result = structuredClone(outline); result.scenes[0]!.shots[2]!.prompt = '新的交接动作'; return result
   } })
-  assert.deepEqual(f.calls, ['scene-a:0', 'scene-a:1', 'scene-a:2', 'scene-b:0'])
+  assert.deepEqual(f.calls, ['scene-a:0,1,2', 'scene-b:0'])
 })
 
 test('a dialogue-only recovery never regenerates the complete outline and keeps expanded units on resume', async () => {
@@ -479,7 +449,7 @@ test('a dialogue-only recovery never regenerates the complete outline and keeps 
     async recoverOutline(value: z.infer<typeof outlineSchema>) { recoveries++; recovered = true; return value },
     generate: async (prompt: string, contract?: import('../src/modules/generation/model-output.js').OutputContract) => {
       const value = f.reply(prompt, contract)
-      if (f.calls.at(-1) === 'scene-a:2' && failExpansion) throw Object.assign(new Error('test stopped expansion'), { statusCode: 409 })
+      if (f.calls.at(-1) === 'scene-b:0' && failExpansion) throw Object.assign(new Error('test stopped expansion'), { statusCode: 409 })
       return JSON.stringify(value)
     },
   }
@@ -489,7 +459,7 @@ test('a dialogue-only recovery never regenerates the complete outline and keeps 
   const result = await generateStoryboardPlanningBatches(options)
   assert.equal(result.scenes.length, 2)
   assert.equal(f.calls.filter(call => call === 'outline').length, 1)
-  assert.equal(f.calls.filter(call => call === 'scene-a:0,1').length, 1)
+  assert.equal(f.calls.filter(call => call === 'scene-a:0,1,2').length, 1)
   assert.equal(recoveries, 1)
 })
 

@@ -27,13 +27,13 @@ const recoverableOutlineIssue = (issue: unknown) => {
 }
 
 /** A full, validated outline locks the timing, dialogue and cut boundaries.
- * Expansion requests only add image/video/camera detail to at most two shots.
- * Each complete batch is durable before starting the next model request. */
+ * Expansion adds image/video/camera detail once per scene. A failed scene keeps
+ * every other scene whose expansion was already retained. */
 export async function generateStoryboardPlanningBatches<Shot extends StoryboardOutlineShot, Direction, Expansion extends object, Result>(options: {
   namespace: 'initial' | 'repair'
   prompt: string; outlinePrompt?: string
   correctionInstructions?: string
-  /** New planners use one shot; omitted only for compatible older callers. */
+  /** Ignored. Expansion is one request for every shot in the scene. */
   batchSize?: 1 | 2
   structuralRepair?: boolean
   resolveOutline?(outline: StoryboardPlanningOutline<Shot, Direction>, outlineKey: string): Promise<StoryboardPlanningOutline<Shot, Direction>>
@@ -48,7 +48,6 @@ export async function generateStoryboardPlanningBatches<Shot extends StoryboardO
   finalize(value: StoryboardPlanningOutline<Shot & Expansion, Direction>): Result
 }): Promise<Result> {
   const { control } = options
-  const batchSize = options.batchSize ?? 2
   const assertActive = () => control.signal.throwIfAborted()
   const prefix = `storyboard_batches:v1:${options.namespace}:` + hash({
     prompt: options.prompt, outlinePrompt: options.outlinePrompt ?? options.prompt, correctionInstructions: options.correctionInstructions,
@@ -130,128 +129,94 @@ export async function generateStoryboardPlanningBatches<Shot extends StoryboardO
   const outlineHash = hash(outline)
   const originalHash = hash(originalOutline)
   const totalShots = outline.scenes.reduce((sum, scene) => sum + scene.shots.length, 0)
-  const checkpointKey = (sceneId: string, offset: number, single = false, sourceHash = outlineHash) =>
-    `${prefix}:${sourceHash}:${hash(sceneId)}:${offset}${single ? ':single' : ''}`
-  const compatible = (scene: typeof outline.scenes[number], offset: number) => {
+  const sceneKey = (sceneId: string, sourceHash = outlineHash) => `${prefix}:${sourceHash}:${hash(sceneId)}:scene`
+  const sameScenePrompt = (scene: typeof outline.scenes[number]) => {
     const previous = originalOutline.scenes.find(item => item.scene_id === scene.scene_id)
-    if (!previous || offset >= previous.shots.length) return false
-    // The actual expansion prompt is the dependency boundary. Custom prompts
-    // may include cross-scene neighbours; the default sends the full outline.
+    if (!previous || previous.shots.length !== scene.shots.length) return false
     return options.expansionPrompt
-      ? options.expansionPrompt(scene, offset, 1, outline) === options.expansionPrompt(previous, offset, 1, originalOutline)
+      ? options.expansionPrompt(scene, 0, scene.shots.length, outline) === options.expansionPrompt(previous, 0, previous.shots.length, originalOutline)
       : originalHash === outlineHash
   }
-  const batchSchemaFor = (sceneId: string, offset: number, count: number) => z.object({
+  const batchSchemaFor = (sceneId: string, count: number) => z.object({
     scene_id: z.literal(sceneId), shots: z.array(z.object({
-      shot_index: z.number().int().min(offset).max(offset + count - 1), expansion: options.expansionSchema,
+      shot_index: z.number().int().min(0).max(count - 1), expansion: options.expansionSchema,
     }).strict()).length(count),
   }).strict()
   type Batch = z.infer<ReturnType<typeof batchSchemaFor>>
-
   const orderedBatch = (value: Batch): Batch => ({ ...value,
     shots: [...value.shots].sort((first, second) => first.shot_index - second.shot_index),
   })
-
-  const merge = (value: Batch, scene: typeof outline.scenes[number], offset: number) => {
-    if (value.shots.some((item, index) => item.shot_index !== offset + index)) {
-      invalid('镜头扩写必须按本批指定的镜头序号各返回一次，不得重复、遗漏或调换顺序')
+  const merge = (value: Batch, scene: typeof outline.scenes[number]) => {
+    if (value.shots.some((item, index) => item.shot_index !== index)) {
+      invalid('镜头扩写必须按本场指定的镜头序号各返回一次，不得重复、遗漏或调换顺序')
     }
     const expanded = value.shots.map(({ shot_index, expansion }) => {
       const original = scene.shots[shot_index]!
       if (Object.keys(expansion).some(key => Object.hasOwn(original, key))) invalid('镜头扩写不能覆盖大纲中的镜头身份、叙事、台词、时长或接镜字段')
-      // The outline stays authoritative even if an injected schema is
-      // later relaxed. Expanded fields never override a locked value.
       return { ...expansion, ...original } as Shot & Expansion
     })
-    options.validateBatch?.(expanded, scene, offset)
+    options.validateBatch?.(expanded, scene, 0)
     return expanded
-  }
-  const legacySingles = new Map<string, Batch>()
-  if (batchSize === 1) {
-    if (originalHash !== outlineHash) for (const scene of outline.scenes) for (let offset = 0; offset < scene.shots.length; offset++) {
-      const key = checkpointKey(scene.scene_id, offset, true), previous = checkpointKey(scene.scene_id, offset, true, originalHash)
-      if (Object.hasOwn(control.steps, key) || !compatible(scene, offset) || !Object.hasOwn(control.steps, previous)) continue
-      const batch = batchSchemaFor(scene.scene_id, offset, 1).parse(control.steps[previous]); merge(batch, scene, offset)
-      legacySingles.set(key, batch)
-    }
-    // Validate every reusable legacy pair before dispatching new expansions.
-    // A corrupt paid checkpoint must fail rather than silently be regenerated.
-    for (const sourceHash of new Set([outlineHash, originalHash])) for (const scene of outline.scenes) for (let offset = 0; offset < scene.shots.length; offset += 2) {
-      assertActive()
-      const count = Math.min(2, scene.shots.length - offset)
-      const missing = Array.from({ length: count }, (_, index) => offset + index)
-        .filter(index => !Object.hasOwn(control.steps, checkpointKey(scene.scene_id, index, true))
-          && !legacySingles.has(checkpointKey(scene.scene_id, index, true)) && (sourceHash === outlineHash || compatible(scene, index)))
-      const legacyKey = checkpointKey(scene.scene_id, offset, false, sourceHash)
-      if (!missing.length || !Object.hasOwn(control.steps, legacyKey)) continue
-      const legacy = batchSchemaFor(scene.scene_id, offset, count).parse(control.steps[legacyKey])
-      merge(legacy, scene, offset)
-      assertActive()
-      for (const index of missing) legacySingles.set(checkpointKey(scene.scene_id, index, true), {
-        scene_id: scene.scene_id, shots: [legacy.shots[index - offset]!],
-      })
-    }
   }
   let completedShots = 0
   control.progress?.({ phase: 'shots', completed_shots: 0, total_shots: totalShots, recovery: 'none' })
   const scenes: StoryboardPlanningOutline<Shot & Expansion, Direction>['scenes'] = []
   for (const scene of outline.scenes) {
-    const shots: Array<Shot & Expansion> = []
-    for (let offset = 0; offset < scene.shots.length; offset += batchSize) {
-      assertActive()
-      const count = Math.min(batchSize, scene.shots.length - offset)
-      const indexes = Array.from({ length: count }, (_, index) => offset + index)
-      const batchSchema = batchSchemaFor(scene.scene_id, offset, count)
-      const key = checkpointKey(scene.scene_id, offset, batchSize === 1)
-      let batch: Batch
-      if (Object.hasOwn(control.steps, key)) {
-        batch = batchSchema.parse(control.steps[key]); merge(batch, scene, offset)
-      } else if (legacySingles.has(key)) {
-        batch = batchSchema.parse(legacySingles.get(key)); merge(batch, scene, offset)
-        assertActive(); control.retain(key, batch)
-      } else {
-        const outputKey = key + ':structured_output:v1'
-        const checkpoint = structuredClone((control.steps[outputKey] || {}) as StructuredOutputCheckpoint)
-        control.progress?.({ phase: 'shots', completed_shots: completedShots, total_shots: totalShots,
-          current_scene_id: scene.scene_id, current_shot_index: offset, recovery: 'none' })
-        try {
-          batch = await withModelOperationStage('shot_expansion', () => generateStructuredOutput('storyboard_shot_batch', batchSchema,
-            options.generateExpansion ? (text, contract) => options.generateExpansion!(scene, text, contract) : options.generate,
-            (options.expansionPrompt?.(scene, offset, count, outline) ?? options.prompt) + '\n【仅扩写本批镜头的画面与摄影】\n' +
-            '整场大纲已通过校验，是本次镜头身份、时长、台词分配、动作起止与接镜的唯一边界。' +
-            'JSON根对象必须包含scene_id和shots数组；每个shots元素只能包含shot_index和expansion。只扩写指定镜头序号的expansion字段；不能重新规划镜头、重分配台词或修改大纲。' +
-            '参考完整大纲中的前后镜头，首帧、连续动作、摄影终点与接镜须相容，不重复相邻镜已经完成的动作。' +
-            'audio_plan已锁定，video_prompt不重复下达台词、旁白、声场或音乐指令。' +
-            'directing仅含purpose、camera、cut；cut.carry_over即使末镜ending也必须说明具体收束状态，不能留空。' +
-            'JSON字符串内英文双引号必须转义，或使用中文引号；不输出Markdown代码围栏。\n' +
-            `结构示例（只示意字段层级，文本须据本镜填写）：${JSON.stringify({ scene_id: scene.scene_id, shots: indexes.map(shot_index => ({ shot_index, expansion: outputShapeExample(options.expansionSchema) })) })}\n` +
-            (options.expansionPrompt ? '' : `完整大纲：${JSON.stringify(outline)}\n`) + `本批：${JSON.stringify({ scene_id: scene.scene_id, shot_indexes: indexes })}`,
-            { context: { policy: { ...modelTaskPolicies.generation, outputTokens: 8192 * count, minimumOutputTokens: 2048 * count } },
-              signal: control.signal, budgetMs: 120_000, retryTransport: false,
-              ...(options.structuralRepair ? { checkpoint, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
-                persistCheckpoint: () => control.retain(outputKey, structuredClone(checkpoint)) } : {}),
-              correctionContext: 'response_only', validate: value => { merge(orderedBatch(value), scene, offset) }, structuralRepair: options.structuralRepair, stopOnBusinessError: true }),
-            { unit_index: completedShots, unit_count: totalShots, scene_id: scene.scene_id, shot_id: scene.shots[offset]?.shot_id || undefined,
-              field_path: `scenes.${scene.scene_id}.shots.${offset}`, checkpoint_reused: false })
-        } catch (error) {
-          assertActive()
-          if (pendingOutlineDelivery(checkpoint)) {
-            throw Object.assign(new Error(`第 ${offset + 1} 镜的模型请求结果尚未确认，已保存大纲和已完成镜头。`, { cause: error }),
-              { statusCode: 409, code: 'structured_initial_delivery_pending', retryable: false, scene_id: scene.scene_id })
-          }
-          if (error instanceof StreamWaitTimeoutError && error.kind === 'total') {
-            throw Object.assign(new Error(`第 ${offset + 1} 镜扩写超过 120 秒，已保存大纲和已完成镜头。`, { cause: error }),
-              { statusCode: 504, code: 'storyboard_expansion_timeout', retryable: true, scene_id: scene.scene_id })
-          }
-          throw error
+    assertActive()
+    const count = scene.shots.length
+    const indexes = Array.from({ length: count }, (_, index) => index)
+    const batchSchema = batchSchemaFor(scene.scene_id, count)
+    const key = sceneKey(scene.scene_id)
+    const previousKey = sceneKey(scene.scene_id, originalHash)
+    let batch: Batch
+    if (Object.hasOwn(control.steps, key)) {
+      batch = batchSchema.parse(control.steps[key]); merge(batch, scene)
+    } else if (previousKey !== key && sameScenePrompt(scene) && Object.hasOwn(control.steps, previousKey)) {
+      batch = batchSchema.parse(control.steps[previousKey]); merge(batch, scene)
+      assertActive(); control.retain(key, batch)
+    } else {
+      const outputKey = key + ':structured_output:v1'
+      const checkpoint = structuredClone((control.steps[outputKey] || {}) as StructuredOutputCheckpoint)
+      control.progress?.({ phase: 'shots', completed_shots: completedShots, total_shots: totalShots,
+        current_scene_id: scene.scene_id, current_shot_index: 0, recovery: 'none' })
+      try {
+        batch = await withModelOperationStage('shot_expansion', () => generateStructuredOutput('storyboard_shot_batch', batchSchema,
+          options.generateExpansion ? (text, contract) => options.generateExpansion!(scene, text, contract) : options.generate,
+          (options.expansionPrompt?.(scene, 0, count, outline) ?? options.prompt) + '\n【仅扩写本场全部镜头的画面与摄影】\n' +
+          '整场大纲已通过校验，是本次镜头身份、时长、台词分配、动作起止与接镜的唯一边界。' +
+          '一次返回本场每一个镜头。JSON根对象必须包含scene_id和shots数组；每个shots元素只能包含shot_index和expansion。只扩写指定镜头序号的expansion字段；不能重新规划镜头、重分配台词或修改大纲。' +
+          '参考本场前后镜头，首帧、连续动作、摄影终点与接镜须相容，不重复相邻镜已经完成的动作。' +
+          'audio_plan已锁定，video_prompt不重复下达台词、旁白、声场或音乐指令。' +
+          'directing仅含purpose、camera、cut；cut.carry_over即使末镜ending也必须说明具体收束状态，不能留空。' +
+          'JSON字符串内英文双引号必须转义，或使用中文引号；不输出Markdown代码围栏。\n' +
+          `结构示例（只示意字段层级，文本须据本镜填写）：${JSON.stringify({ scene_id: scene.scene_id, shots: indexes.map(shot_index => ({ shot_index, expansion: outputShapeExample(options.expansionSchema) })) })}\n` +
+          (options.expansionPrompt ? '' : `完整大纲：${JSON.stringify(outline)}\n`) + `本批：${JSON.stringify({ scene_id: scene.scene_id, shot_indexes: indexes })}`,
+          { context: { policy: { ...modelTaskPolicies.generation, outputTokens: 8192 * count, minimumOutputTokens: 2048 * count } },
+            signal: control.signal, budgetMs: 120_000, retryTransport: false,
+            ...(options.structuralRepair ? { checkpoint, guardInitialDispatch: true, freezeCorrection: true, preserveInputIdentity: true,
+              persistCheckpoint: () => control.retain(outputKey, structuredClone(checkpoint)) } : {}),
+            correctionContext: 'response_only', validate: value => { merge(orderedBatch(value), scene) }, structuralRepair: options.structuralRepair, stopOnBusinessError: true }),
+          { unit_index: completedShots, unit_count: totalShots, scene_id: scene.scene_id, shot_id: scene.shots[0]?.shot_id || undefined,
+            field_path: `scenes.${scene.scene_id}.shots`, checkpoint_reused: false })
+      } catch (error) {
+        assertActive()
+        if (pendingOutlineDelivery(checkpoint)) {
+          throw Object.assign(new Error(`场次 ${scene.scene_id} 的扩写结果尚未确认，已保存大纲和其他场已提交的扩写。`, { cause: error }),
+            { statusCode: 409, code: 'structured_initial_delivery_pending', retryable: false, scene_id: scene.scene_id })
         }
-        batch = orderedBatch(batch)
-        assertActive(); control.retain(key, batch)
+        if (error instanceof StreamWaitTimeoutError && error.kind === 'total') {
+          throw Object.assign(new Error(`场次 ${scene.scene_id} 扩写超过 120 秒，已保存大纲和其他场已提交的扩写。`, { cause: error }),
+            { statusCode: 504, code: 'storyboard_expansion_timeout', retryable: true, scene_id: scene.scene_id })
+        }
+        throw error
       }
-      assertActive(); shots.push(...merge(batch, scene, offset)); completedShots += count
-      control.progress?.({ phase: 'shots', completed_shots: completedShots, total_shots: totalShots, current_scene_id: scene.scene_id,
-        current_shot_index: offset, recovery: 'none' })
+      batch = orderedBatch(batch)
+      assertActive(); control.retain(key, batch)
     }
+    const shots = merge(batch, scene)
+    assertActive(); completedShots += count
+    control.progress?.({ phase: 'shots', completed_shots: completedShots, total_shots: totalShots, current_scene_id: scene.scene_id,
+      current_shot_index: 0, recovery: 'none' })
     scenes.push({ ...scene, shots })
   }
   assertActive()

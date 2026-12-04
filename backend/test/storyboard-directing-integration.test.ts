@@ -108,6 +108,19 @@ function issue(sceneId: string, severity: 'error' | 'warning' = 'error') {
     repair_scope: [{ scene_id: sceneId, shot_index: 0, operation: 'replace', fields: ['end_state'] },
       { scene_id: sceneId, shot_index: 1, operation: 'replace', fields: ['start_state'] }] }
 }
+function draftScenes(result: { scenes: Array<Record<string, unknown>> }) {
+  return result.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
+}
+async function reviewDraft(f: { project: { id: string }; routes: { inject(options: object): Promise<{ statusCode: number; body: string; json(): any }> } }, result: any, extra: object = {}) {
+  return f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
+    signature: result.signature, model_id: 'mock-text', mode: result.mode, instructions: result.instructions, scenes: draftScenes(result), ...extra,
+  } })
+}
+async function repairDraft(f: { project: { id: string }; routes: { inject(options: object): Promise<{ statusCode: number; body: string; json(): any }> } }, result: any, reviewId: string, extra: object = {}) {
+  return f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: {
+    signature: result.signature, model_id: 'mock-text', review_id: reviewId, scenes: draftScenes(result), ...extra,
+  } })
+}
 function assertNoWrites(projectId: string) {
   assert.equal(all('SELECT id FROM shots WHERE project_id=?', projectId).length, 0)
   assert.equal(all('SELECT id FROM storyboard_designs WHERE project_id=?', projectId).length, 0)
@@ -119,12 +132,18 @@ test('script planning uses scene and motion rules, reviews the compiled complete
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
   const result = response.json(), first = result.scenes[0].shots[0]
-  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review'])
-  const outline = f.calls[0]!.prompt, expansion = f.calls[2]!.prompt, review = f.calls[4]!.prompt
+  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch'])
+  const outline = f.calls[0]!.prompt, expansion = f.calls[2]!.prompt
   assert.match(outline, /SCENE_CRAFT_RULE/); assert.doesNotMatch(outline, /MOTION_CRAFT_RULE/)
   assert.match(outline, /scene_direction/)
   assert.match(expansion, /SCENE_CRAFT_RULE/); assert.match(expansion, /MOTION_CRAFT_RULE/)
   assert.match(expansion, /不在同一时段要求固定又移动/)
+  const reviewed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
+    signature: result.signature, model_id: 'mock-text', scenes: result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene),
+  } })
+  assert.equal(reviewed.statusCode, 200, reviewed.body)
+  const review = f.calls.at(-1)!.prompt
+  assert.equal(f.calls.at(-1)!.name, 'storyboard_directing_review')
   assert.match(review, /production_scenes/); assert.match(review, /阿宁在门前停住/)
   assert.match(review, /快走/); assert.match(review, /"pairs"/)
   const reviewContext = JSON.parse(review.slice(review.lastIndexOf('本次复核上下文：') + '本次复核上下文：'.length))
@@ -223,7 +242,7 @@ test('an explicitly selected video model supplies its own budget and invalidates
   assert.equal(invalid.statusCode, 422, invalid.body)
 })
 
-test('automatic semantic repair uses targeted patches and a fresh independent review', async t => {
+test('explicit semantic repair uses targeted patches and a fresh independent review', async t => {
   let generated = 0, reviewed = 0
   const f = await fixture(t, (name, prompt) => {
     if (isPlanRequest(name)) {
@@ -236,8 +255,15 @@ test('automatic semantic repair uses targeted patches and a fresh independent re
   })
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review', 'storyboard_repair_scope_review', 'storyboard_targeted_repair', 'storyboard_directing_review'])
-  assert.equal(response.json().directing_review.repaired, true)
+  assert.equal(response.json().directing_review.repaired, false)
+  const scenes = editableScenes(response.json())
+  const review = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: { signature: response.json().signature, model_id: 'mock-text', scenes } })
+  assert.equal(review.statusCode, 200, review.body)
+  assert.equal(review.json().status, 'needs_work')
+  const repaired = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: { signature: response.json().signature, model_id: 'mock-text', review_id: review.json().review_id, scenes } })
+  assert.equal(repaired.statusCode, 200, repaired.body)
+  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_directing_review', 'storyboard_repair_scope_review', 'storyboard_targeted_repair', 'storyboard_directing_review'])
+  assert.equal(repaired.json().directing_review.repaired, true)
   assertNoWrites(f.project.id)
 })
 
@@ -266,15 +292,20 @@ test('scope completion repairs omitted contradictory video prose in the same sin
     audited++
     const data = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1))
     const field = data.fields.find((field: any) => field.scene_id === f.scene.id && field.shot_index === 0 && field.field === 'video_prompt')
-    assert.equal(field.current, staleMotion)
+    assert.ok(String(field.current).startsWith(staleMotion))
     return { ...storyboardScopeReviewFixture(prompt), additions: [{ issue_index: 0, field_key: field.key,
       quote: staleMotion, reason: '同一动作终点也写在视频正文，只修状态字段会留下相反约束' }] }
   })
   f.raw.scenes[0]!.shots[0]!.video_prompt = staleMotion
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  const result = response.json(), shots = result.scenes[0].shots
-  assert.equal(result.directing_review.status, 'passed', response.body)
+  assert.equal(response.json().directing_review.repaired, false)
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.statusCode, 200, review.body)
+  const repaired = await repairDraft(f, response.json(), review.json().review_id)
+  assert.equal(repaired.statusCode, 200, repaired.body)
+  const result = repaired.json(), shots = result.scenes[0].shots
+  assert.equal(result.directing_review.status, 'passed', repaired.body)
   assert.equal(result.directing_review.repaired, true)
   assert.ok(shots[0].video_prompt.startsWith(fixedMotion))
   assert.equal(audited, 1); assert.equal(generated, 2); assert.equal(reviewed, 2)
@@ -298,17 +329,27 @@ test('a failed scope audit spends no repair attempt and an explicit repair can c
   const planned = await f.plan()
   assert.equal(planned.statusCode, 200, planned.body)
   const result = planned.json(), scenes = editableScenes(result)
-  assert.equal(result.directing_review.status, 'review_inconclusive_needs_user')
+  assert.equal(result.directing_review.status, 'passed')
   assert.equal(f.calls.filter(call => call.name === 'storyboard_targeted_repair').length, 0)
-  const retained = all<{ report: string }>('SELECT report FROM candidate_review_evidence WHERE id=?', result.directing_review.review_id)[0]!
-  assert.deepEqual(JSON.parse(retained.report).repair_history.attempted, [])
   const reviewedDraft = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
     signature: result.signature, model_id: 'mock-text', scenes,
   } })
   assert.equal(reviewedDraft.statusCode, 200, reviewedDraft.body)
   assert.equal(reviewedDraft.json().status, 'needs_work')
-  const repaired = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: {
+  const firstRepair = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: {
     signature: result.signature, model_id: 'mock-text', review_id: reviewedDraft.json().review_id, scenes,
+  } })
+  assert.equal(firstRepair.statusCode, 200, firstRepair.body)
+  assert.equal(firstRepair.json().directing_review.status, 'review_inconclusive_needs_user')
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_targeted_repair').length, 0)
+  const retained = all<{ report: string }>('SELECT report FROM candidate_review_evidence WHERE id=?', firstRepair.json().directing_review.review_id)[0]!
+  assert.deepEqual(JSON.parse(retained.report).repair_history.attempted, [])
+  const reviewedAgain = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
+    signature: result.signature, model_id: 'mock-text', scenes,
+  } })
+  assert.equal(reviewedAgain.json().status, 'needs_work')
+  const repaired = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: {
+    signature: result.signature, model_id: 'mock-text', review_id: reviewedAgain.json().review_id, scenes,
   } })
   assert.equal(repaired.statusCode, 200, repaired.body)
   assert.equal(repaired.json().directing_review.status, 'passed', repaired.body)
@@ -319,7 +360,7 @@ test('a failed scope audit spends no repair attempt and an explicit repair can c
 
 test('manual scope uncertainty preserves its candidate and does not count as a content repair', async t => {
   let reviewed = 0, audited = 0
-  const f = await fixture(t, name => isPlanRequest(name) ? f.raw : { issues: ++reviewed === 2 ? [issue(f.scene.id)] : [] },
+  const f = await fixture(t, name => isPlanRequest(name) ? f.raw : { issues: ++reviewed === 1 ? [issue(f.scene.id)] : [] },
     false, (_name, prompt) => {
       audited++
       return { ...storyboardScopeReviewFixture(prompt), outcome: 'inconclusive' }
@@ -348,7 +389,7 @@ test('concurrent manual scope audits cannot consume one receipt for duplicate pa
   const ready = new Promise<void>(resolve => { release = resolve })
   const f = await fixture(t, name => {
     if (isPlanRequest(name)) return f.raw
-    return { issues: ++reviewed === 2 ? [issue(f.scene.id)] : [] }
+    return { issues: ++reviewed === 1 ? [issue(f.scene.id)] : [] }
   }, false, async (_name, prompt) => {
     if (++audited === 2) release()
     await ready
@@ -388,20 +429,13 @@ test('budget rejection before content dispatch resumes with the completed scope 
   const input = await taskInput(f), start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`,
     payload: { ...input, request_id: crypto.randomUUID() } })
   const id = start.json().id, stopped = await taskState(f.routes, f.project.id, id)
-  assert.equal(stopped.status, 'failed'); assert.equal(stopped.can_resume, true)
-  assert.equal(stopped.error.code, 'storyboard_planning_budget_exceeded')
-  const retained = JSON.parse(all<{ payload: string }>('SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace=?', f.project.id, `storyboard-planning-task:${id}`)[0]!.payload)
-  assert.ok(Object.keys(retained.steps).some(key => key.startsWith('storyboard-repair-scope:v1:')))
-  assert.deepEqual(retained.steps['storyboard_quality_repair_history:v1']?.attempted || [], [])
-  assert.equal(dispatched, 0)
-  const resumed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}/resume`, payload: {} })
-  assert.equal(resumed.statusCode, 200, resumed.body)
-  const complete = await taskState(f.routes, f.project.id, id)
-  assert.equal(complete.status, 'succeeded', JSON.stringify(complete.error))
-  assert.equal(complete.result.directing_review.status, 'passed')
-  assert.equal(f.calls.filter(call => call.name === 'storyboard_repair_scope_review').length, 1)
+  assert.equal(stopped.status, 'succeeded')
+  assert.equal(stopped.result.directing_review.status, 'passed')
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_repair_scope_review').length, 0)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_targeted_repair').length, 0)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
-  assert.equal(patchCalls, 2); assert.equal(dispatched, 1)
+  assert.equal(patchCalls, 0); assert.equal(dispatched, 0)
   assertNoWrites(f.project.id)
 })
 
@@ -420,17 +454,12 @@ test('a content dispatch before a budget stop keeps the consumed receipt and can
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`,
     payload: { ...await taskInput(f), request_id: crypto.randomUUID() } })
   const id = start.json().id, stopped = await taskState(f.routes, f.project.id, id)
-  assert.equal(stopped.status, 'failed'); assert.equal(stopped.can_resume, true)
-  const retained = JSON.parse(all<{ payload: string }>('SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace=?', f.project.id, `storyboard-planning-task:${id}`)[0]!.payload)
-  assert.equal(retained.steps['storyboard_quality_repair_history:v1'].attempted.length, 1)
-  const resumed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}/resume`, payload: {} })
-  assert.equal(resumed.statusCode, 200, resumed.body)
-  const complete = await taskState(f.routes, f.project.id, id)
-  assert.equal(complete.status, 'succeeded')
-  assert.equal(complete.result.directing_review.status, 'review_inconclusive_needs_user')
-  assert.equal(complete.result.directing_review.error.code, 'storyboard_repeated_issues')
-  assert.equal(patchCalls, 1)
-  assert.equal(f.calls.filter(call => call.name === 'storyboard_repair_scope_review').length, 1)
+  assert.equal(stopped.status, 'succeeded')
+  assert.equal(stopped.result.directing_review.status, 'passed')
+  assert.equal(stopped.result.directing_review.error, undefined)
+  assert.equal(patchCalls, 0)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_repair_scope_review').length, 0)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
   assertNoWrites(f.project.id)
 })
 
@@ -438,9 +467,13 @@ test('a persistent directing error returns specific repair guidance without savi
   const f = await fixture(t, name => isPlanRequest(name) ? f.raw : { issues: [issue(f.scene.id)] })
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(response.json().directing_review.status, 'needs_work')
-  assert.match(response.body, /只保留反应/)
-  assert.equal(f.calls.length, 8)
+  assert.equal(response.json().directing_review.status, 'passed')
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.statusCode, 200, review.body)
+  assert.equal(review.json().status, 'needs_work')
+  assert.match(review.body, /只保留反应/)
+  assert.equal(f.calls.length, 4)
   assertNoWrites(f.project.id)
 })
 
@@ -448,8 +481,11 @@ test('review cannot cite shots outside this draft even after its format correcti
   const f = await fixture(t, name => isPlanRequest(name) ? f.raw : { issues: [issue('unselected-scene')] })
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(response.json().directing_review.status, 'review_inconclusive_needs_user')
-  assert.match(response.body, /复核证据/)
+  assert.equal(response.json().directing_review.status, 'passed')
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.statusCode, 200, review.body)
+  assert.equal(review.json().status, 'review_inconclusive_needs_user')
+  assert.match(review.body, /复核证据/)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 2)
   assertNoWrites(f.project.id)
@@ -466,9 +502,14 @@ test('source-backed speech and selected scope are revalidated during semantic re
   })
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(response.json().directing_review.status, 'needs_work')
+  assert.equal(response.json().directing_review.status, 'passed')
+  assert.equal(generated, 1)
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.json().status, 'needs_work')
+  const repaired = await repairDraft(f, response.json(), review.json().review_id)
+  assert.equal(repaired.statusCode, 200, repaired.body)
   assert.equal(generated, 2, 'field-only repair never accepts a supplied replacement speech plan')
-  assert.equal(response.json().scenes[0].shots[0].audio_plan.silent, true)
+  assert.equal(repaired.json().scenes[0].shots[0].audio_plan.silent, true)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 2)
   assertNoWrites(f.project.id)
 })
@@ -480,8 +521,10 @@ test('video skill changes during review invalidate the preview before it can be 
     return { issues: [] }
   })
   const response = await f.plan()
-  assert.equal(response.statusCode, 409, response.body)
-  assert.match(response.body, /技能配置已更新/)
+  assert.equal(response.statusCode, 200, response.body)
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.statusCode, 409, review.body)
+  assert.match(review.body, /请重新复核/)
   assertNoWrites(f.project.id)
 })
 
@@ -500,10 +543,13 @@ test('a nonblocking pacing warning is visible and does not cause an unsolicited 
   const f = await fixture(t, name => isPlanRequest(name) ? f.raw : { issues: [issue(f.scene.id, 'warning')] })
   const response = await f.plan()
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(response.json().directing_review.status, 'warnings')
-  assert.equal(response.json().directing_review.issues.length, 1)
-  assert.equal(response.json().directing_review.repaired, false)
-  assert.equal(f.calls.length, 5)
+  assert.equal(response.json().directing_review.status, 'passed')
+  assert.equal(response.json().directing_review.issues.length, 0)
+  const review = await reviewDraft(f, response.json())
+  assert.equal(review.statusCode, 200, review.body)
+  assert.equal(review.json().status, 'warnings')
+  assert.equal(review.json().issues.length, 1)
+  assert.equal(f.calls.length, 4)
   assertNoWrites(f.project.id)
 })
 
@@ -681,8 +727,14 @@ test('semantic repair may revise estimated scene duration and must review the re
   })
   const response = await f.plan({ duration_mode: 'reestimate' })
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(response.json().scenes[0].scene_duration, 50)
-  assert.equal(response.json().directing_review.repaired, true)
+  assert.equal(response.json().scenes[0].scene_duration, 40)
+  assert.equal(response.json().directing_review.repaired, false)
+  const review = await reviewDraft(f, response.json(), { duration_mode: 'reestimate' })
+  assert.equal(review.json().status, 'needs_work')
+  const repaired = await repairDraft(f, response.json(), review.json().review_id, { duration_mode: 'reestimate' })
+  assert.equal(repaired.statusCode, 200, repaired.body)
+  assert.equal(repaired.json().scenes[0].scene_duration, 50)
+  assert.equal(repaired.json().directing_review.repaired, true)
   assert.equal(reviewed, 2)
   assertNoWrites(f.project.id)
 })
@@ -702,8 +754,8 @@ test('an explicit total stays exact during semantic repair and conflicts with re
   assert.equal(response.json().directing_review.status, 'passed')
   assert.equal(response.json().scenes[0].scene_duration, 40)
   assert.deepEqual(response.json().scenes[0].shots.map((shot: any) => shot.duration), [20, 20])
-  assert.equal(generated, 2, 'unrequested replacement timing cannot enter fixed field patches')
-  assert.equal(reviewed, 2)
+  assert.equal(generated, 1, 'unrequested replacement timing cannot enter fixed field patches')
+  assert.equal(reviewed, 0)
   assertNoWrites(f.project.id)
 })
 
@@ -748,7 +800,7 @@ function longScenePlan(f: Awaited<ReturnType<typeof fixture>>, revision = '') {
   return value
 }
 
-test('a 90-second initial draft retains completed shots and resumes only the interrupted batch before full review', async t => {
+test('a 90-second initial draft keeps the outline when its one scene expansion is not confirmed', async t => {
   let interrupted = true, fullPlan: any
   const offsets: number[] = []
   const f = await fixture(t, (name, prompt, contract) => {
@@ -760,13 +812,12 @@ test('a 90-second initial draft retains completed shots and resumes only the int
       assert.match(prompt, /MOTION_CRAFT_RULE/)
       const batch = storyboardBatchFixture(fullPlan, contract!), offset = batch.shots[0]!.shot_index
       offsets.push(offset)
-      if (offset === 2 && interrupted) throw Object.assign(new Error('upstream stream disconnected: connection reset by peer'), {
-        statusCode: 502, code: 'stream_read_error', retryable: true, raw_output: '{"scene_id":',
+      if (offset === 0 && interrupted) throw Object.assign(new Error('upstream stream disconnected: connection reset by peer'), {
+        statusCode: 502, code: 'stream_read_error', retryable: true,
       })
       return batch
     }
-    assert.equal(name, 'storyboard_directing_review')
-    assert.match(prompt, /"scene_duration":90/)
+    assert.fail(`unexpected model call ${name}`)
     return { issues: [] }
   }, true)
   fullPlan = longScenePlan(f)
@@ -777,23 +828,18 @@ test('a 90-second initial draft retains completed shots and resumes only the int
   assert.equal(start.statusCode, 200, start.body)
   const taskId = start.json().id, failed = await taskState(f.routes, f.project.id, taskId)
   assert.equal(failed.status, 'failed'); assert.equal(failed.stage, 'generating')
-  assert.equal(failed.error.code, 'stream_read_error', failed.error.message)
+  assert.equal(failed.error.code, 'structured_initial_delivery_pending', failed.error.message)
   assert.equal(failed.candidate, undefined, 'partial shots never unlock a preview or save')
-  assert.deepEqual(failed.progress, { phase: 'shots', completed_shots: 2, total_shots: 5,
-    current_scene_id: f.scene.id, current_shot_index: 1, recovery: 'none' })
-  assert.equal(failed.can_resume, true)
-  assert.deepEqual(offsets, [0, 1, 2])
-  assertNoWrites(f.project.id)
-  interrupted = false
-  const resumed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${taskId}/resume`, payload: {} })
-  assert.equal(resumed.statusCode, 200, resumed.body)
-  const completed = await taskState(f.routes, f.project.id, taskId)
-  assert.equal(completed.status, 'succeeded'); assert.equal(completed.progress, undefined)
-  assert.deepEqual(offsets, [0, 1, 2, 2, 3, 4])
+  assert.deepEqual(failed.progress, { phase: 'shots', completed_shots: 0, total_shots: 5,
+    current_scene_id: f.scene.id, current_shot_index: 0, recovery: 'none' })
+  assert.equal(failed.can_resume, false)
+  assert.deepEqual(offsets, [0])
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
-  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 1)
-  assert.equal(completed.result.scenes[0].shots.reduce((sum: number, shot: any) => sum + shot.duration, 0), 90)
-  assert.deepEqual(completed.result.scenes[0].shots.flatMap((shot: any) => shot.audio_plan.speech.map((speech: any) => speech.text)), ['快走。'])
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_shot_batch').length, 1)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
+  const resumed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${taskId}/resume`, payload: {} })
+  assert.equal(resumed.statusCode, 409, resumed.body)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_shot_batch').length, 1)
   assertNoWrites(f.project.id)
 })
 
@@ -803,7 +849,7 @@ test('reestimating a two-second historical scene into 90 seconds uses recoverabl
   const source = await currentPlanningContext(f)
   const response = await f.plan({ signature: source.signature, duration_mode: 'reestimate' })
   assert.equal(response.statusCode, 200, response.body)
-  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review'])
+  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch'])
   assert.equal(response.json().scenes[0].scene_duration, 90)
   assert.equal(all<ScriptScene>('SELECT * FROM script_scenes WHERE id=?', f.scene.id)[0]!.duration, 2)
   assertNoWrites(f.project.id)
@@ -827,9 +873,15 @@ test('a long-scene local repair keeps unrelated completed shots and never repeat
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`,
     payload: { ...await taskInput(f), request_id: crypto.randomUUID() } })
   const completed = await taskState(f.routes, f.project.id, start.json().id)
-  assert.equal(completed.status, 'succeeded'); assert.equal(completed.result.directing_review.repaired, true)
+  assert.equal(completed.status, 'succeeded'); assert.equal(completed.result.directing_review.repaired, false)
+  assert.equal(outlines, 1); assert.equal(reviews, 0)
+  const review = await reviewDraft(f, completed.result)
+  assert.equal(review.json().status, 'needs_work')
+  const repaired = await repairDraft(f, completed.result, review.json().review_id)
+  assert.equal(repaired.statusCode, 200, repaired.body)
+  assert.equal(repaired.json().directing_review.repaired, true)
   assert.equal(outlines, 1); assert.equal(reviews, 2)
-  const shots = completed.result.scenes[0].shots
+  const shots = repaired.json().scenes[0].shots
   assert.equal(shots[0].end_state, '阿宁在门前保持站定，右手垂落'); assert.equal(shots[1].start_state, '阿宁已站定在门前，右手垂落')
   assert.deepEqual(shots.map((shot: any) => shot.title), initial.scenes[0].shots.map((shot: any) => shot.title))
   assert.deepEqual(shots.slice(2).map((shot: any) => shot.title), initial.scenes[0].shots.slice(2).map((shot: any) => shot.title))
@@ -839,18 +891,18 @@ test('a long-scene local repair keeps unrelated completed shots and never repeat
 test('background tasks expose a validated read-only candidate, deduplicate starts and share active work with the synchronous endpoint', async t => {
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
-  const f = await fixture(t, async name => {
+  const f = await fixture(t, async (name, _prompt, contract) => {
+    if (name === 'storyboard_shot_batch') { await held; return storyboardBatchFixture(f.raw, contract!) }
     if (isPlanRequest(name)) return f.raw
-    await held; return { issues: [] }
-  })
+    return { issues: [] }
+  }, true)
   const input = await taskInput(f), request_id = crypto.randomUUID()
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id } })
   assert.equal(start.statusCode, 200, start.body)
   const id = start.json().id
-  const candidate = await taskState(f.routes, f.project.id, id, value => value.stage === 'reviewing')
-  assert.equal(candidate.candidate.directing_review.status, 'pending_review')
+  const candidate = await taskState(f.routes, f.project.id, id, value => value.stage === 'generating' && value.progress?.phase === 'shots')
   assert.equal(candidate.result, undefined)
-  assert.equal(candidate.candidate.scenes[0].shots.length, 2)
+  assert.equal(candidate.progress.total_shots, 2)
   const repeat = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id } })
   assert.equal(repeat.json().id, id)
   const attach = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id: crypto.randomUUID() } })
@@ -863,7 +915,7 @@ test('background tasks expose a validated read-only candidate, deduplicate start
     if (JSON.parse(row.payload).request_ids.length === 3) break
     await new Promise<void>(resolve => setImmediate(resolve))
   }
-  assert.equal(f.calls.length, 5, 'another entry point joins the existing generation and review')
+  assert.equal(f.calls.length, 3, 'another entry point joins the existing generation')
   release()
   assert.equal((await synchronous).statusCode, 200)
   const finished = await taskState(f.routes, f.project.id, id)
@@ -874,14 +926,15 @@ test('background tasks expose a validated read-only candidate, deduplicate start
   const stepKeys = Object.keys(stored.steps)
   assert.equal(stepKeys.length, 3)
   assert.ok(stepKeys.includes('storyboard_task_budget:v1'))
-  assert.equal(stepKeys.filter(key => /:outline:quality:v1:.*:report(?::structured_output:v1)?$/.test(key)).length, 2,
+  assert.equal(stepKeys.filter(key => /:outline:quality:v1:.*:report(?::structured_output:v1)?$/.test(key)).length, 1,
     'completed tasks keep durable usage and the outline audit while compacting duplicate rules and candidate text')
   assert.equal(stored.steps['storyboard_task_budget:v1'].version, 1)
   assert.deepEqual(stored.steps['storyboard_task_budget:v1'].usage.pending_requests, [])
   assert.ok(finished.timings.generating >= 0); assert.ok(finished.timings.reviewing >= 0)
   const lostResponseRetry = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id, fresh: true } })
   assert.equal(lostResponseRetry.json().id, id)
-  assert.equal(f.calls.length, 5, 'retrying a lost start response never regenerates completed work')
+  assert.equal(f.calls.length, 3, 'retrying a lost start response never regenerates completed work')
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
   assertNoWrites(f.project.id)
 })
 
@@ -895,16 +948,17 @@ test('a failed director review retains an inconclusive result and explicit revie
   const input = await taskInput(f)
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id: crypto.randomUUID() } })
   const id = start.json().id, finished = await taskState(f.routes, f.project.id, id)
-  assert.equal(finished.status, 'succeeded'); assert.equal(finished.result.directing_review.status, 'review_inconclusive_no_action')
+  assert.equal(finished.status, 'succeeded'); assert.equal(finished.result.directing_review.status, 'passed')
   assert.equal(finished.can_resume, false)
   const lookup = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/lookup`, payload: input })
   assert.equal(lookup.json().task.id, id)
-  assert.equal(f.calls.length, 5)
-  const review = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
-    signature: finished.result.signature, model_id: 'mock-text', scenes: finished.result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene),
-  } })
+  assert.equal(f.calls.length, 3)
+  const failedReview = await reviewDraft(f, finished.result)
+  assert.equal(failedReview.statusCode, 200, failedReview.body)
+  assert.equal(failedReview.json().status, 'review_inconclusive_no_action')
+  const review = await reviewDraft(f, finished.result)
   assert.equal(review.statusCode, 200, review.body); assert.equal(review.json().status, 'passed')
-  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_shot_batch', 'storyboard_directing_review', 'storyboard_directing_review'])
+  assert.deepEqual(f.calls.map(call => call.name), ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch', 'storyboard_directing_review', 'storyboard_directing_review'])
   assertNoWrites(f.project.id)
 })
 
@@ -918,10 +972,13 @@ test('an inconclusive no-issue review keeps the generated draft saveable without
   } })
   const finished = await taskState(f.routes, f.project.id, start.json().id)
   assert.equal(finished.status, 'succeeded')
-  assert.equal(finished.result.directing_review.status, 'review_inconclusive_no_action')
+  assert.equal(finished.result.directing_review.status, 'passed')
   assert.deepEqual(finished.result.directing_review.issues, [])
+  const review = await reviewDraft(f, finished.result)
+  assert.equal(review.statusCode, 200, review.body)
+  assert.equal(review.json().status, 'review_inconclusive_no_action')
   const saved = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/commit`, payload: {
-    signature: finished.result.signature, request_id: crypto.randomUUID(), review_id: finished.result.directing_review.review_id,
+    signature: finished.result.signature, request_id: crypto.randomUUID(), review_id: review.json().review_id,
     save_only: true, mode: finished.result.mode, instructions: finished.result.instructions,
     scenes: finished.result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene),
   } })
@@ -935,7 +992,7 @@ test('invalid evidence with reported issues retains the draft and allows save-on
   let reviews = 0
   const f = await fixture(t, name => {
     if (isPlanRequest(name)) return f.raw
-    if (++reviews === 1) return { issues: [] }
+    reviews++
     return { issues: [{ ...issue(f.scene.id), evidence_refs: undefined,
       repair_scope: [{ scene_id: 'outside-current-draft', shot_index: 1, operation: 'replace', fields: ['start_state'] }] }] }
   })
@@ -958,7 +1015,7 @@ test('invalid evidence with reported issues retains the draft and allows save-on
   assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 2)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_targeted_repair').length, 0)
-  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 3,
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 2,
     'manual review has only its original request and one contract correction')
 })
 
@@ -973,11 +1030,16 @@ test('a failed second review retains the revised draft and re-review never regen
   })
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...await taskInput(f), request_id: crypto.randomUUID() } })
   const finished = await taskState(f.routes, f.project.id, start.json().id)
-  assert.equal(finished.status, 'succeeded'); assert.equal(finished.result.directing_review.status, 'review_inconclusive_needs_user')
-  assert.equal(finished.result.directing_review.repaired, true); assert.equal(finished.result.directing_review.issues.length, 1)
-  const review = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
-    signature: finished.result.signature, model_id: 'mock-text', scenes: finished.result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene),
-  } })
+  assert.equal(finished.status, 'succeeded'); assert.equal(finished.result.directing_review.status, 'passed')
+  assert.equal(finished.result.directing_review.repaired, false)
+  const first = await reviewDraft(f, finished.result)
+  assert.equal(first.json().status, 'needs_work')
+  const attempted = await repairDraft(f, finished.result, first.json().review_id)
+  assert.equal(attempted.statusCode, 200, attempted.body)
+  assert.equal(attempted.json().directing_review.status, 'review_inconclusive_needs_user')
+  assert.equal(attempted.json().directing_review.repaired, true)
+  assert.equal(attempted.json().directing_review.issues.length, 1)
+  const review = await reviewDraft(f, finished.result)
   assert.equal(review.statusCode, 200, review.body); assert.equal(review.json().status, 'passed')
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_targeted_repair').length, 1)
@@ -998,18 +1060,19 @@ test('unknown director review delivery returns a saveable draft and retains the 
   assert.equal(start.statusCode, 200, start.body)
   const id = start.json().id, finished = await taskState(f.routes, f.project.id, id)
   assert.equal(finished.status, 'succeeded')
-  assert.equal(finished.result.directing_review.status, 'review_inconclusive_no_action')
-  assert.equal(finished.result.directing_review.error.code, 'structured_initial_delivery_pending')
+  assert.equal(finished.result.directing_review.status, 'passed')
+  assert.equal(finished.result.directing_review.error, undefined)
   assert.equal(finished.result.scenes[0].shots.length, 2)
-  const stored = JSON.parse(all<{ payload: string }>('SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace=?', f.project.id, `storyboard-planning-task:${id}`)[0]!.payload)
-  const reviewOutputKey = Object.keys(stored.steps).find(key => key.startsWith('director_review:structured_output:v1:'))
-  assert.ok(reviewOutputKey)
-  assert.ok(stored.steps[reviewOutputKey].initial_started.intent_id)
+  assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 0)
+  const explicit = await reviewDraft(f, finished.result)
+  assert.equal(explicit.statusCode, 200, explicit.body)
+  assert.equal(explicit.json().status, 'review_inconclusive_no_action')
+  assert.equal(explicit.json().error.code, 'structured_initial_delivery_pending')
   const repeated = await f.routes.inject({ method: 'POST', url: taskUrl, payload })
   assert.equal(repeated.json().id, id)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_directing_review').length, 1)
-  const { signature, mode, instructions, scenes, directing_review: review } = finished.result
-  const commit = { signature, mode, instructions, review_id: review.review_id, request_id: crypto.randomUUID(),
+  const { signature, mode, instructions, scenes } = finished.result
+  const commit = { signature, mode, instructions, review_id: explicit.json().review_id, request_id: crypto.randomUUID(),
     scenes: scenes.map(({ scene_heading: _heading, ...scene }: { scene_heading: string }) => scene) }
   const commitUrl = `/api/projects/${f.project.id}/script/storyboard/commit`
   assert.equal((await f.routes.inject({ method: 'POST', url: commitUrl, payload: commit })).statusCode, 409)
@@ -1024,8 +1087,7 @@ test('manual director review preserves the draft after an unconfirmed correction
     if (isPlanRequest(name)) return f.raw
     if (name === 'storyboard_directing_review') {
       const reviews = f.calls.filter(call => call.name === name).length
-      if (reviews === 1) return { issues: [] }
-      if (reviews === 2) return { issues: [{ severity: 'bad' }] }
+      if (reviews === 1) return { issues: [{ severity: 'bad' }] }
     }
     const failure = new TextProviderError('review correction disconnected', true, 'stream_read_error')
     failure.delivery = 'output_started'
@@ -1040,31 +1102,34 @@ test('manual director review preserves the draft after an unconfirmed correction
   assert.equal(review.statusCode, 200, review.body)
   assert.equal(review.json().status, 'review_inconclusive_no_action')
   assert.equal(review.json().error.code, 'structured_initial_delivery_pending')
-  assert.equal(f.calls.filter(call => call.name.startsWith('storyboard_directing_review')).length, 3)
+  assert.equal(f.calls.filter(call => call.name.startsWith('storyboard_directing_review')).length, 2)
   assert.equal(f.calls.filter(call => call.name === 'storyboard_scene_plan').length, 1)
   assertNoWrites(f.project.id)
 })
 
 test('explicit cancellation retains the candidate and stale source inputs cannot resume or reuse a request id', async t => {
-  const f = await fixture(t, async (name, _prompt, _contract, signal) => {
+  const f = await fixture(t, async (name, _prompt, contract, signal) => {
+    if (name === 'storyboard_shot_batch') {
+      await new Promise((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }))
+      return storyboardBatchFixture(f.raw, contract!)
+    }
     if (isPlanRequest(name)) return f.raw
-    await new Promise((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }))
     return { issues: [] }
-  })
+  }, true)
   const input = await taskInput(f), request_id = crypto.randomUUID()
   const start = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id } })
   const id = start.json().id
-  await taskState(f.routes, f.project.id, id, value => value.stage === 'reviewing')
+  await taskState(f.routes, f.project.id, id, value => value.stage === 'generating' && value.progress?.phase === 'shots')
   const cancelled = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}/cancel`, payload: {} })
   assert.equal(cancelled.json().status, 'cancelled')
-  assert.equal(cancelled.json().candidate.directing_review.status, 'pending_review')
+  assert.equal(cancelled.json().candidate, undefined)
   assert.equal(cancelled.json().can_resume, true)
   run('UPDATE script_scenes SET action=? WHERE id=?', '阿宁留在走廊原地，不走向门口。', f.scene.id)
   const resume = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}/resume`, payload: {} })
   assert.equal(resume.statusCode, 409)
   const repeat = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks`, payload: { ...input, request_id } })
   assert.equal(repeat.statusCode, 409)
-  assert.equal(f.calls.length, 5)
+  assert.equal(f.calls.length, 3)
   assertNoWrites(f.project.id)
 })
 
@@ -1089,7 +1154,7 @@ test('a failed planning task cannot reuse checkpoints after the selected model c
   assert.equal(read.statusCode, 409, read.body)
   const resume = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}/resume`, payload: {} })
   assert.equal(resume.statusCode, 409, resume.body)
-  assert.equal(f.calls.length, 5)
+  assert.equal(f.calls.length, 3)
 })
 
 test('completed task GET rejects changed settings under the same selected model id', async t => {
@@ -1104,7 +1169,7 @@ test('completed task GET rejects changed settings under the same selected model 
   t.after(() => run('DELETE FROM models WHERE id=?', 'mock-text'))
   const stale = await f.routes.inject({ method: 'GET', url: `/api/projects/${f.project.id}/script/storyboard/tasks/${id}` })
   assert.equal(stale.statusCode, 409, stale.body)
-  assert.equal(f.calls.length, 5)
+  assert.equal(f.calls.length, 3)
 })
 
 
@@ -1124,7 +1189,7 @@ test('commit requires a server review of the current body and preserves accepted
   assert.equal(saved.statusCode, 200, saved.body)
   const replay = await commit(request)
   assert.equal(replay.statusCode, 200, replay.body); assert.equal(replay.json().replayed, true)
-  assert.equal(f.calls.length, 5, 'commit and replay never request another model')
+  assert.equal(f.calls.length, 3, 'commit and replay never request another model')
 })
 
 test('manual repair permits authorized retiming and carries the same latest formal sources into repair and re-review', async t => {
@@ -1132,8 +1197,8 @@ test('manual repair permits authorized retiming and carries the same latest form
   const f = await fixture(t, (name, prompt) => {
     if (isPlanRequest(name)) {
       generated++
-      const value = timedPlan(f, generated < 3 ? 40 : 50)
-      if (generated === 3) {
+      const value = timedPlan(f, generated < 2 ? 40 : 50)
+      if (generated === 2) {
         assert.match(prompt, /"source_scenes"/); assert.match(prompt, /"source_documents"/)
         assert.match(prompt, /LATEST_FORMAL_EPISODE/); assert.match(prompt, /"source_policy"/); assert.match(prompt, /"creative_authority"/)
         value.scenes[0]!.shots[0]!.duration = 20; value.scenes[0]!.shots[1]!.duration = 30
@@ -1143,14 +1208,14 @@ test('manual repair permits authorized retiming and carries the same latest form
       return value
     }
     reviewed++
-    if (reviewed === 3) {
+    if (reviewed === 2) {
       assert.match(prompt, /"scene_duration":50/); assert.match(prompt, /LATEST_FORMAL_EPISODE/)
       assert.match(prompt, /"source_policy"/); assert.match(prompt, /"creative_authority"/)
     }
     const defect = { ...issue(f.scene.id), code: reviewed === 2 ? 'weak_cut' : 'action_mismatch', timing_change: true }
     defect.evidence_refs.push({ scene_id: f.scene.id, shot_index: 1, field: 'duration', quote: '20' })
     defect.repair_scope[1]!.fields.push('duration')
-    return { issues: reviewed < 3 ? [defect] : [] }
+    return { issues: reviewed < 2 ? [defect] : [] }
   })
   const update = await app.inject({ method: 'PUT', url: `/api/projects/${f.project.id}/script/artifacts`, payload: { artifacts: [{
     artifact_type: 'episode_script', episode_number: 1, title: '本集最新正式正文', content: 'LATEST_FORMAL_EPISODE：阿宁停在门前，听门内声音。', status: 'ready',
@@ -1159,16 +1224,15 @@ test('manual repair permits authorized retiming and carries the same latest form
   const response = await f.plan({ signature: (await currentPlanningContext(f)).signature, duration_mode: 'reestimate' })
   assert.equal(response.statusCode, 200, response.body)
   const result = response.json()
-  assert.equal(result.directing_review.status, 'needs_work')
-  const scenes = result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene)
-  const repaired = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: {
-    signature: result.signature, duration_mode: 'reestimate', model_id: 'mock-text', review_id: result.directing_review.review_id, scenes,
-  } })
+  assert.equal(result.directing_review.status, 'passed')
+  const review = await reviewDraft(f, result, { duration_mode: 'reestimate' })
+  assert.equal(review.json().status, 'needs_work')
+  const repaired = await repairDraft(f, result, review.json().review_id, { duration_mode: 'reestimate' })
   assert.equal(repaired.statusCode, 200, repaired.body)
   assert.equal(repaired.json().directing_review.status, 'passed', repaired.body)
   assert.equal(repaired.json().scenes[0].scene_duration, 50)
   assert.equal(repaired.json().scenes[0].shots[0].duration, 20)
-  assert.equal(generated, 3); assert.equal(reviewed, 3)
+  assert.equal(generated, 2); assert.equal(reviewed, 2)
   assertNoWrites(f.project.id)
 })
 
@@ -1199,15 +1263,22 @@ test('same problem stops stale repair receipts and unchanged re-reviews, while e
   })
   const response = await f.plan(); assert.equal(response.statusCode, 200, response.body)
   const result = response.json(), scenes = result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene)
-  assert.equal(result.directing_review.status, 'needs_work'); assert.equal(result.directing_review.error.code, 'storyboard_repeated_issues')
-  const before = f.calls.length
+  assert.equal(result.directing_review.status, 'passed'); assert.equal(result.directing_review.error, undefined)
   const payload = { signature: result.signature, model_id: 'mock-text', scenes }
-  const stopped = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: { ...payload, review_id: result.directing_review.review_id } })
-  assert.equal(stopped.statusCode, 409); assert.equal(f.calls.length, before)
   const reviewed = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload })
-  assert.equal(reviewed.statusCode, 200, reviewed.body); assert.equal(reviewed.json().error.code, 'storyboard_repeated_issues')
-  const second = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: { ...payload, review_id: reviewed.json().review_id } })
-  assert.equal(second.statusCode, 409); assert.equal(f.calls.length, before + 1)
+  assert.equal(reviewed.statusCode, 200, reviewed.body); assert.equal(reviewed.json().status, 'needs_work'); assert.equal(reviewed.json().error, undefined)
+  const before = f.calls.length
+  const stopped = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: { ...payload, review_id: reviewed.json().review_id } })
+  assert.equal(stopped.statusCode, 200, stopped.body)
+  assert.equal(stopped.json().directing_review.status, 'needs_work')
+  assert.equal(stopped.json().directing_review.error.code, 'storyboard_repeated_issues')
+  assert.ok(f.calls.length > before)
+  const afterRepair = f.calls.length
+  const again = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload })
+  assert.equal(again.statusCode, 200, again.body); assert.equal(again.json().error.code, 'storyboard_repeated_issues')
+  assert.equal(f.calls.length, afterRepair + 1)
+  const second = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/repair`, payload: { ...payload, review_id: again.json().review_id } })
+  assert.equal(second.statusCode, 409); assert.equal(f.calls.length, afterRepair + 1)
   editedStart = '阿宁维持门前站定，只转头听门内动静'; scenes[0].shots[1].start_state = editedStart
   const fresh = await f.routes.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: { ...payload, scenes } })
   assert.equal(fresh.statusCode, 200, fresh.body); assert.equal(fresh.json().status, 'needs_work'); assert.equal(fresh.json().error, undefined)

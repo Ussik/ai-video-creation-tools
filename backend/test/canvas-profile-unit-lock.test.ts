@@ -48,6 +48,13 @@ async function fixture() {
   return { project, scene, shots, background, catalog, profiles, request, prepare }
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>
+function contentBatchValue(prompt: string, profiles: Fixture['profiles']) {
+  const items = prompt.split('锁定目录项（不得更改身份、场次或基础关系）：').slice(1).map(line => JSON.parse(line.split('\n')[0]))
+  return { profiles: items.map(item => {
+    const current = profiles.find(profile => profile.draft_key === item.draft_key)!
+    return { draft_key: item.draft_key, definition: current.definition, view_requirements: current.view_requirements }
+  }) }
+}
 function upstream(t: TestContext, f: Fixture, generate?: (name: string, body: any, count: number) => unknown) {
   const calls: Array<{ name: string; body: any; bytes: number }> = []
   t.mock.method(globalThis, 'fetch', async (url: unknown, init: RequestInit) => {
@@ -57,10 +64,15 @@ function upstream(t: TestContext, f: Fixture, generate?: (name: string, body: an
     let value = generate?.(name, body, calls.filter(call => call.name === name).length)
     if (value === undefined) {
       if (name === 'visual_profile_catalog') value = { profiles: f.catalog }
-      else if (name === 'visual_profiles') {
-        const current = f.profiles.find(item => body.input.includes(`"draft_key":"${item.draft_key}"`))!
-        assert.ok(current, 'each expansion must identify its own directory unit')
-        value = { profiles: [current] }
+      else if (name === 'visual_profiles' || name === 'visual_profile_content') {
+        const schema = body.text?.format?.schema
+        if (name === 'visual_profile_content' && schema?.properties?.profiles?.items?.properties?.definition) value = contentBatchValue(body.input, f.profiles)
+        else {
+          const locked = JSON.parse(body.input.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
+          const current = f.profiles.find(item => item.draft_key === locked.draft_key)!
+          assert.ok(current, 'each expansion must identify its own directory unit')
+          value = name === 'visual_profile_content' ? { definition: current.definition, view_requirements: current.view_requirements, shot_usage: current.shot_usage } : { profiles: [current] }
+        }
       } else if (name === 'visual_reference_coverage') value = { visual_coverage: fixtureVisualCoverage(f.profiles, [f.scene], f.shots.map(shot => ({ ...shot, scene_id: f.scene.id, shot_id: shot.id }))) }
       else throw new Error(`unexpected contract ${name}`)
     }
@@ -88,6 +100,8 @@ test('f563 canvas expansion corrects bare look format without rewriting locked d
   const calls = upstream(t, f, (name, body) => {
     if (name === 'visual_profile_catalog') return { profiles: f.catalog }
     if (name === 'visual_profiles' || name === 'visual_profile_content') {
+      const schema = body.text?.format?.schema
+      if (name === 'visual_profile_content' && schema?.properties?.profiles?.items?.properties?.definition) return contentBatchValue(body.input, f.profiles)
       const locked = JSON.parse(body.input.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
       const item = f.profiles.find(profile => profile.draft_key === locked.draft_key)!
       assert.ok(item)
@@ -160,6 +174,18 @@ for (const [incident, fixtureResponse] of incidentResponses.entries()) test(`223
   let raw = fixtureResponse.raw
   for (let i = 0; i < f.shots.length; i++) raw = raw.replaceAll('shot-' + (i + 1), f.shots[i]!.id)
   f.profiles[0]!.shot_usage = JSON.parse(raw.replace(/^```json\s*|\s*```$/gu, '')).shot_usage.map((row: any) => ({ shot_id: row.shot_id, usage: row.usage_type, reference_view: null }))
+  for (const row of f.profiles[0]!.shot_usage) {
+    const shot = f.shots.find(item => item.id === row.shot_id)!
+    const name = f.profiles[0]!.name
+    const visible = row.usage === 'image' || row.usage === 'both'
+    const moving = row.usage === 'video' || row.usage === 'both'
+    shot.image_prompt = visible ? `${name}开镜` : '空镜无主体'
+    shot.video_prompt = moving ? `${name}过程` : '空镜无主体'
+    shot.start_state = moving ? `${name}起` : '空'
+    shot.end_state = moving ? `${name}止` : '空'
+    run('UPDATE shots SET image_prompt=?, video_prompt=?, start_state=?, end_state=? WHERE id=?', shot.image_prompt, shot.video_prompt, shot.start_state, shot.end_state, shot.id)
+  }
+  f.request.signature = (await call(`/api/projects/${f.project.id}/script/canvas/check`, { scene_ids: [f.scene.id] })).signature
   let repairs = 0
   const calls = upstream(t, f, (name, body) => {
     if (name === 'visual_profile_catalog') return { profiles: f.catalog }
@@ -257,7 +283,10 @@ test('object-only retry preserves validated siblings, unrelated failures, keys a
   const f = await fixture()
   const keys = ['PROP-FRIED-NOODLE', 'PROP-BRONZE-GONG', 'PROP-WOOD-CLAPPER']
   f.catalog = keys.map((draft_key, i) => ({ ...f.catalog[1]!, draft_key, name: ['炒面', '铜锣', '木梆'][i]! }))
-  f.profiles = f.catalog.map(item => ({ ...item, definition: '固定材质与外形', view_requirements: '正侧背与细节', shot_usage: f.profiles[0]!.shot_usage }))
+  f.catalog[0] = { ...f.catalog[0]!, base_draft_key: keys[1], state_delta: '相对铜锣只改配料，外形仍固定。' }
+  f.catalog[2] = { ...f.catalog[2]!, base_draft_key: keys[0], state_delta: '相对炒面只改绑绳，外形仍固定。' }
+  const hidden = f.shots.map(shot => ({ shot_id: shot.id, usage: 'none' as const, reference_view: null }))
+  f.profiles = f.catalog.map(item => ({ ...item, definition: '固定材质与外形', view_requirements: '正侧背与细节', shot_usage: hidden }))
   const counts = new Map<string, number>()
   const calls = upstream(t, f, (name, body) => {
     if (name === 'visual_profile_catalog') return { profiles: f.catalog }
@@ -286,14 +315,14 @@ test('object-only retry preserves validated siblings, unrelated failures, keys a
   const response = await app.inject({ method: 'POST', url: '/api/projects/' + f.project.id + '/script/canvas/prepare', payload })
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(response.json().status, 'partial', 'unselected failures cannot disappear')
-  assert.deepEqual(response.json().profiles.map((p: any) => p.draft_key), [keys[0], keys[1]])
+  assert.deepEqual(response.json().profiles.map((p: any) => p.draft_key), [keys[1], keys[0]])
   assert.deepEqual(response.json().failed_units.map((u: any) => u.unit_key), [keys[2]])
-  assert.deepEqual(calls.slice(before).map(call => call.name), ['visual_profile_content'])
+  assert.deepEqual(calls.slice(before).map(call => call.name), ['visual_profile_content', 'visual_profile_content'])
   assert.equal(counts.get(keys[1]!), 1)
   assert.equal(counts.get(keys[2]!), 1)
   const again = await app.inject({ method: 'POST', url: '/api/projects/' + f.project.id + '/script/canvas/prepare', payload })
   assert.equal(again.statusCode, 200, again.body)
-  assert.equal(calls.length, before + 1, 'the same retry token must be idempotent')
+  assert.equal(calls.length, before + 2, 'the same retry token must be idempotent')
   const latest = all<{payload: string}>('SELECT payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id).flatMap(row => Object.entries(JSON.parse(row.payload).steps))
   for (const [key, value] of oldResponses) assert.deepEqual(latest.find(([id]) => id === key)?.[1], value, 'original response stays immutable')
   const skipBefore = calls.length
@@ -344,11 +373,18 @@ test('scoped continuation reuses bases and completes only necessary dependencies
   const f = await fixture()
   const base = { ...f.catalog[0]!, draft_key: 'BASE' }
   const look = { ...base, draft_key: 'LOOK', variant: '泥点状态', base_draft_key: 'BASE', state_delta: '右手背少量泥点' }
-  f.catalog = [base, look, f.catalog[1]!]
+  const key = { ...f.catalog[1]!, kind: 'character' as const, base_draft_key: 'BASE', state_delta: '手持铜钥匙，其余沿用基础人物。' }
+  f.catalog = [base, look, key]
   f.profiles = f.catalog.map(item => ({ ...item, definition: '固定外形与配色', view_requirements: '正侧背', shot_usage: f.profiles[0]!.shot_usage }))
   const expanded: string[] = []
   const calls = upstream(t, f, (name, body) => {
     if (name === 'visual_profile_content') {
+      const schema = body.text?.format?.schema
+      if (schema?.properties?.profiles?.items?.properties?.definition) {
+        const items = body.input.split('锁定目录项（不得更改身份、场次或基础关系）：').slice(1).map(line => JSON.parse(line.split('\n')[0]))
+        for (const item of items) expanded.push(item.draft_key)
+        return contentBatchValue(body.input, f.profiles)
+      }
       const locked = JSON.parse(body.input.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
       const item = f.profiles.find(profile => profile.draft_key === locked.draft_key)!
       expanded.push(item.draft_key)
@@ -368,7 +404,7 @@ test('scoped continuation reuses bases and completes only necessary dependencies
   const complete = await app.inject({ method: 'POST', url, payload: { ...f.request, unit_keys: ['LOOK'] } })
   assert.equal(complete.statusCode, 200, complete.body)
   assert.equal(complete.json().status, 'complete')
-  assert.deepEqual(expanded, ['BASE', 'key', 'BASE', 'LOOK'])
+  assert.deepEqual(expanded, ['BASE', 'BASE', 'LOOK', 'key'])
   assert.equal(complete.json().profiles.length, 3)
   assert.equal(calls.filter(call => call.name === 'visual_reference_coverage').length, 1)
   const before = calls.length

@@ -63,20 +63,20 @@ for (const protocol of ['responses', 'anthropic_messages']) test(`single-object 
     const body = JSON.parse(String(init.body)), schema = body.text?.format?.schema || body.output_config?.format?.schema
     assert.ok(schema, 'the final provider body carries the code-owned native schema')
     let value: unknown
-    if (schema.properties.profiles) value = { profiles: f.catalog }
+    const prompt = protocol === 'responses' ? body.input : body.messages.map((message: any) => typeof message.content === 'string' ? message.content : message.content.map((block: any) => block.text || '').join('\n')).join('\n')
+    if (schema.properties.profiles?.items?.properties?.definition) {
+      captured.push(body)
+      assert.ok(!prompt.includes('UNRELATED_WORLD') && !prompt.includes('UNRELATED_ALL_EPISODES') && !prompt.includes('UNRELATED_PROP'))
+      assert.ok(!prompt.includes('usage_type') && !JSON.stringify(schema).includes('shot_usage'))
+      assert.deepEqual(Object.keys(schema.properties.profiles.items.properties).sort(), ['definition', 'draft_key', 'view_requirements'])
+      const inputTokens = estimateTextRequestTokens(textRequestInput(body))
+      assert.ok(inputTokens < 15_000, `final wire estimate ${inputTokens} must exclude huge unrelated documents`)
+      value = contentBatchValue(prompt, f.profiles)
+    } else if (schema.properties.profiles) value = { profiles: f.catalog }
     else if (schema.properties.definition) {
-      const prompt = protocol === 'responses' ? body.input : body.messages.map((message: any) => typeof message.content === 'string' ? message.content : message.content.map((block: any) => block.text || '').join('\n')).join('\n')
       const item = JSON.parse(prompt.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
       const profile = f.profiles.find(profile => profile.draft_key === item.draft_key)!
       captured.push(body)
-      assert.ok(!prompt.includes('UNRELATED_WORLD') && !prompt.includes('UNRELATED_ALL_EPISODES') && !prompt.includes('UNRELATED_PROP'))
-      assert.ok(!prompt.includes('usage_type') && !prompt.includes('"profiles":'))
-      assert.deepEqual(Object.keys(schema.properties).sort(), ['definition', 'shot_usage', 'view_requirements'])
-      assert.equal(schema.properties.view_requirements.type, 'string')
-      assert.deepEqual(schema.properties.shot_usage.items.properties.usage.enum, ['both', 'image', 'video', 'none'])
-      assert.ok(!JSON.stringify(schema).includes('hand_held'))
-      const inputTokens = estimateTextRequestTokens(textRequestInput(body))
-      assert.ok(inputTokens < 15_000, `final wire estimate ${inputTokens} must exclude huge unrelated documents`)
       value = { definition: profile.definition, view_requirements: profile.view_requirements, shot_usage: profile.shot_usage }
     } else if (schema.properties.visual_coverage) value = { visual_coverage: fixtureVisualCoverage(f.profiles, [f.scene], f.shots.map(shot => ({ ...shot, scene_id: f.scene.id, shot_id: shot.id }))) }
     else throw new Error('unexpected native schema')
@@ -84,9 +84,17 @@ for (const protocol of ['responses', 'anthropic_messages']) test(`single-object 
       : { output_text: JSON.stringify(value) })
   })
   const result = await f.prepare(); assert.equal(result.statusCode, 200, result.body)
-  assert.equal(result.json().status, 'complete'); assert.equal(captured.length, 2)
+  assert.equal(result.json().status, 'complete'); assert.equal(captured.length, 1)
+  assert.equal(result.json().profiles.every((profile: any) => profile.shot_usage.every((usage: any) => usage.reference_view === null)), true)
 })
 
+function contentBatchValue(prompt: string, profiles: Fixture['profiles']) {
+  const items = prompt.split('锁定目录项（不得更改身份、场次或基础关系）：').slice(1).map(line => JSON.parse(line.split('\n')[0]))
+  return { profiles: items.map(item => {
+    const current = profiles.find(profile => profile.draft_key === item.draft_key)!
+    return { draft_key: item.draft_key, definition: current.definition, view_requirements: current.view_requirements }
+  }) }
+}
 function upstream(t: TestContext, f: Fixture, generate?: (name: string, body: any, count: number) => unknown) {
   const calls: Array<{ name: string; body: any; bytes: number }> = []
   t.mock.method(globalThis, 'fetch', async (url: unknown, init: RequestInit) => {
@@ -97,10 +105,14 @@ function upstream(t: TestContext, f: Fixture, generate?: (name: string, body: an
     if (value === undefined) {
       if (name === 'visual_profile_catalog') value = { profiles: f.catalog }
       else if (name === 'visual_profiles' || name === 'visual_profile_content') {
-        const locked = JSON.parse(body.input.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
-        const current = f.profiles.find(item => item.draft_key === locked.draft_key)!
-        assert.ok(current, 'each expansion must identify its own directory unit')
-        value = name === 'visual_profile_content' ? { definition: current.definition, view_requirements: current.view_requirements, shot_usage: current.shot_usage } : { profiles: [current] }
+        const schema = body.text?.format?.schema
+        if (name === 'visual_profile_content' && schema?.properties?.profiles?.items?.properties?.definition) value = contentBatchValue(body.input, f.profiles)
+        else {
+          const locked = JSON.parse(body.input.split('锁定目录项（不得更改身份、场次或基础关系）：')[1].split('\n')[0])
+          const current = f.profiles.find(item => item.draft_key === locked.draft_key)!
+          assert.ok(current, 'each expansion must identify its own directory unit')
+          value = name === 'visual_profile_content' ? { definition: current.definition, view_requirements: current.view_requirements, shot_usage: current.shot_usage } : { profiles: [current] }
+        }
       } else if (name === 'visual_reference_coverage') value = { visual_coverage: fixtureVisualCoverage(f.profiles, [f.scene], f.shots.map(shot => ({ ...shot, scene_id: f.scene.id, shot_id: shot.id }))) }
       else throw new Error(`unexpected contract ${name}`)
     }
@@ -128,13 +140,13 @@ test('60fa canvas/prepare catalog contains one scene and five shots without comp
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(response.json().profiles.length, 2)
   assert.equal(response.json().visual_coverage.length, 5)
-  assert.equal(calls.length, 4)
+  assert.equal(calls.length, 3)
   assert.ok(calls.every(call => call.bytes < 50000), JSON.stringify(calls.map(call => [call.name, call.bytes])))
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0)
   assert.equal(all('SELECT * FROM jobs WHERE project_id=?', f.project.id).length, 0)
   const repeated = await f.prepare()
   assert.equal(repeated.statusCode, 200, repeated.body)
-  assert.equal(calls.length, 4, 'completed steps are reused')
+  assert.equal(calls.length, 3, 'completed steps are reused')
   t.diagnostic(JSON.stringify({ final_request_bytes: calls.map(call => ({ name: call.name, bytes: call.bytes })) }))
 })
 
@@ -163,12 +175,12 @@ test('60fa missing association correction only edits the failed field and retain
     .flatMap(row => Object.entries(JSON.parse(row.payload).steps).filter(([key]) => key === 'model_workflow_budget:v1').map(([, entry]: any) => entry.value['model_workflow_budget:v1'].usage))
   const beforeUsage = ledgerUsage()
   assert.equal(beforeUsage.length, 1)
-  assert.equal(beforeUsage[0].requests, 5)
+  assert.equal(beforeUsage[0].requests, 4)
   const restarted = buildApp()
   t.after(() => restarted.close())
   const again = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/canvas/prepare`, payload: f.request })
   assert.equal(again.statusCode, 200, again.body)
-  assert.equal(calls.length, 5)
+  assert.equal(calls.length, 4)
   assert.deepEqual(ledgerUsage(), beforeUsage, 'restart cannot reset or add charged correction usage')
 })
 
@@ -209,7 +221,7 @@ test('60fa a refusal with an empty catalog gets one selected-scope correction wi
   assert.deepEqual(response.json().profiles.map((item: any) => item.scene_ids), f.catalog.map(item => item.scene_ids))
   const again = await f.prepare()
   assert.equal(again.statusCode, 200, again.body)
-  assert.equal(calls.length, 5)
+  assert.equal(calls.length, 4)
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0)
 })
 
@@ -220,7 +232,7 @@ test('60fa recognized root annotations are kept in the original answer and remov
   const response = await f.prepare()
   assert.equal(response.statusCode, 200, response.body)
   assert.deepEqual(response.json().profiles.map(({ draft_key, kind, name, variant, scene_ids }: any) => ({ draft_key, kind, name, variant, scene_ids })), f.catalog)
-  assert.deepEqual(calls.map(call => call.name), ['visual_profile_catalog', 'visual_profile_content', 'visual_profile_content', 'visual_reference_coverage'])
+  assert.deepEqual(calls.map(call => call.name), ['visual_profile_catalog', 'visual_profile_content', 'visual_reference_coverage'])
   const rows = all<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id)
   const entry = rows.flatMap(row => Object.entries(JSON.parse(row.payload).steps))
     .find(([key]) => key.startsWith('response:object-catalog:'))?.[1] as { value: { original_raw: string; structural_repair: { changes: Array<{ path: string[] }> } } }
@@ -279,7 +291,7 @@ test('60fa confirmed profiles are reused verbatim and only their shot usage is g
   const response = await f.prepare()
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(response.json().profiles.find((item: any) => item.name === own.name).definition, own.definition)
-  assert.equal(calls.filter(call => call.name === 'visual_profile_usage').length, 1)
+  assert.equal(calls.filter(call => call.name === 'visual_profile_usage').length, 0)
   assert.equal(calls.filter(call => call.name === 'visual_profiles' || call.name === 'visual_profile_content').length, 1, 'only the new prop needs full expansion')
   assert.deepEqual(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id), before)
 })
@@ -309,7 +321,7 @@ test('60fa large-context derived profiles expand in dependency order and preserv
   const result = response.json().profiles
   assert.equal(result.find((item: any) => item.draft_key === 'mud').base_draft_key, 'base')
   assert.equal(result.find((item: any) => item.draft_key === 'mud').state_delta, derived.state_delta)
-  assert.ok(result.find((item: any) => item.draft_key === 'base').shot_usage.every((item: any) => item.usage === 'none'))
+  assert.ok(result.find((item: any) => item.draft_key === 'base').shot_usage.every((item: any) => item.usage === 'both' && item.reference_view === null))
 })
 
 test('60fa large-context design scopes exclude historical profiles and reject cross-design bases', async t => {
@@ -326,7 +338,7 @@ test('60fa large-context design scopes exclude historical profiles and reject cr
   const response = await f.prepare()
   assert.equal(response.statusCode, 200, response.body)
   assert.ok(response.json().profiles.every((item: any) => item.design_id === designId))
-  assert.equal(calls.length, 4)
+  assert.equal(calls.length, 3)
   // A source change requires an explicit isolated restart; the original
   // cumulative ledger remains authoritative and historical bases stay invalid.
   run('UPDATE shots SET video_prompt=? WHERE id=?', '林晚放下铜钥匙，然后转身。', f.shots[0].id)
@@ -367,7 +379,8 @@ test('dccd canvas prepare persists an audited eight-item dialect candidate and b
   const result = await f.prepare()
   assert.equal(result.statusCode, 200, result.body)
   assert.equal(result.json().profiles.length, 8)
-  assert.equal(calls.length, 11)
+  assert.deepEqual(calls.map(call => call.name), ['visual_profile_catalog', 'visual_profile_catalog_local_repair', 'visual_profile_content',
+    'visual_reference_coverage', 'visual_reference_coverage', 'visual_reference_coverage', 'visual_reference_coverage', 'visual_reference_coverage', 'visual_reference_coverage'])
   const payloads = all<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id).map(row => JSON.parse(row.payload))
   const values = payloads.flatMap(row => Object.entries(row.steps).filter(([key]) => key.startsWith('response:object-catalog:')).map(([, entry]: any) => entry.value))
   assert.equal(values.length, 1)
@@ -377,11 +390,11 @@ test('dccd canvas prepare persists an audited eight-item dialect candidate and b
   assert.ok(values[0].correction.raw)
   const usage = () => all<{ payload: string }>('SELECT payload FROM model_unit_checkpoints WHERE project_id=?', f.project.id)
     .flatMap(row => Object.entries(JSON.parse(row.payload).steps).filter(([key]) => key === 'model_workflow_budget:v1').map(([, entry]: any) => entry.value['model_workflow_budget:v1'].usage))
-  const before = usage(); assert.equal(before[0].requests, 11)
+  const before = usage(); assert.equal(before[0].requests, 9)
   const restarted = buildApp(); t.after(() => restarted.close())
   const replay = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/canvas/prepare`, payload: f.request })
   assert.equal(replay.statusCode, 200, replay.body)
-  assert.equal(calls.length, 11)
+  assert.equal(calls.length, 9)
   assert.deepEqual(usage(), before)
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', f.project.id).length, 0)
   assert.equal(all('SELECT * FROM jobs WHERE project_id=?', f.project.id).length, 0)
@@ -436,7 +449,7 @@ test('a current-scope update reuses unaffected scene objects and regenerates onl
   const check = await call(url + 'check', scope)
   const initial = await call(url + 'prepare', { ...scope, signature: check.signature, model_id: f.request.model_id, skill_ids: [] })
   assert.equal(initial.status, 'complete')
-  assert.equal(calls.filter(call => call.name === 'visual_profile_content').length, 3)
+  assert.equal(calls.filter(call => call.name === 'visual_profile_content').length, 1)
   run('UPDATE shots SET video_prompt=? WHERE id=?', '台灯熄灭后又亮起', secondShot.id)
   scopeScenes = [secondScene]; scopeShots = [secondShot]
   const next = await call(url + 'check', scope), previousCount = calls.length
@@ -486,7 +499,17 @@ for (const termination of ['terminal', 'disconnected'] as const) {
       const prompt = body.messages.map((message: any) => typeof message.content === 'string' ? message.content
         : message.content.map((block: any) => block.text || '').join('\n')).join('\n')
       let value: unknown
-      if (schema.properties.profiles) {
+      if (schema.properties.profiles?.items?.properties?.definition) {
+        calls.push('content')
+        assert.doesNotMatch(prompt, /本场有效稿独有标记/)
+        assert.equal(body.max_tokens, 8192)
+        if (calls.filter(key => key === 'content').length === 1) {
+          const event = termination === 'terminal' ? { type: 'error', error: { type: 'api_error' } }
+            : { type: 'message_start', message: { usage: { input_tokens: 100 } } }
+          return new Response('data: ' + JSON.stringify(event) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        value = contentBatchValue(prompt, f.profiles)
+      } else if (schema.properties.profiles) {
         calls.push('catalog')
         assert.match(prompt, /本场有效稿独有标记/)
         value = { profiles: f.catalog }
@@ -498,11 +521,6 @@ for (const termination of ['terminal', 'disconnected'] as const) {
         assert.ok(Buffer.byteLength(String(init.body)) < 20_000)
         assert.doesNotMatch(prompt, /本场有效稿独有标记/)
         for (const shot of f.shots) assert.ok(prompt.includes(shot.id))
-        if (item.draft_key === 'actor' && calls.filter(key => key === 'actor').length === 1) {
-          const event = termination === 'terminal' ? { type: 'error', error: { type: 'api_error' } }
-            : { type: 'message_start', message: { usage: { input_tokens: 100 } } }
-          return new Response('data: ' + JSON.stringify(event) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
-        }
         value = { definition: profile.definition, view_requirements: profile.view_requirements, shot_usage: profile.shot_usage }
       } else {
         calls.push('coverage')
@@ -512,9 +530,8 @@ for (const termination of ['terminal', 'disconnected'] as const) {
         stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 100 } })
     })
     const partial = await call(url + 'prepare', { ...f.request, request_id: randomUUID() })
-    assert.deepEqual(calls, ['catalog', 'actor', 'key'])
+    assert.deepEqual(calls, ['catalog', 'content', 'key'])
     assert.equal(partial.status, 'partial')
-    assert.deepEqual(partial.profiles.map((profile: any) => profile.draft_key), ['key'])
     assert.deepEqual(partial.failed_units.map((unit: any) => unit.unit_key), ['actor'])
     const recovery = (await call(url + 'recovery', scope)).preparation
     const unknown = termination === 'disconnected'
@@ -525,7 +542,7 @@ for (const termination of ['terminal', 'disconnected'] as const) {
     const plan = await call(url + 'prepare', { ...f.request, request_id: randomUUID(), ...(unknown
       ? { restart_from_run_id: recovery.run_id, abandon_unknown: true }
       : { run_id: recovery.run_id, unit_keys: ['actor'] }) })
-    assert.deepEqual(calls, ['catalog', 'actor', 'key', 'actor', 'coverage'])
+    assert.deepEqual(calls, ['catalog', 'content', 'key', 'actor', 'coverage'])
     assert.equal(plan.status, 'complete', JSON.stringify(plan.failed_units))
     assert.equal(plan.visual_coverage.length, f.shots.length)
     await call(url + 'commit', { ...scope, signature: plan.signature, run_id: plan.preparation.run_id, profiles: plan.profiles,
