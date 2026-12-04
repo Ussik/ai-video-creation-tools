@@ -40,15 +40,26 @@ function pageMaximum(contract: OutputContract): number {
   return properties.items.maxItems!
 }
 
-test('directory truncation retains only closed sections and continues with the complete manuscript once', async () => {
+test('directory truncation retains only closed sections and continues once with the remaining source', async () => {
   const store = storage(), names: string[] = [], progress: number[] = []
   const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
-    assert.ok(request.includes(prompt), 'full original context remains intact on every continuation')
-    assert.ok(request.includes('前情：钥匙属于沈月'))
-    assert.ok(request.includes('尾声：两人约定回家'))
     names.push(contract!.name)
-    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 2)), 'length')
+    if (contract!.name === 'script_source_map') {
+      assert.ok(request.includes(prompt))
+      throw new TextOutputLimitError(partial(sections.slice(0, 2)), 'length')
+    }
     assert.equal(contract!.name, 'script_source_map_page')
+    assert.equal(request.includes(prompt), false, 'the continuation does not repeat the original page prompt')
+    assert.equal(request.includes('前情：钥匙属于沈月'), false)
+    assert.equal(request.includes('尾声：两人约定回家'), false)
+    assert.equal(request.includes('第一场'), false)
+    assert.equal(request.includes('林舟找到钥匙'), false)
+    assert.equal(request.includes('第二场'), false)
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.equal(request.includes(JSON.stringify(sections.slice(0, 2))), false)
+    assert.equal(request.includes('已保留完整结果'), false)
+    assert.ok(request.includes('第三场'))
+    assert.ok(request.includes('沈月归还钥匙'))
     assert.deepEqual(savedItems(store.saved()), sections.slice(0, 2), 'the closed prefix is durable before another request starts')
     assert.ok(!JSON.stringify(store.saved()).includes('未闭合章节'), 'an unfinished member never becomes a checkpoint')
     return JSON.stringify({ items: sections.slice(2), complete: true })
@@ -63,28 +74,32 @@ test('directory truncation retains only closed sections and continues with the c
   assert.equal(resolveSourceSections(result, selected).problems.length, 0)
 })
 
-test('a fresh helper resumes durable directory items after a later continuation disconnects', async () => {
+test('a fresh helper resumes durable directory items after the remainder call disconnects', async () => {
   const store = storage(), interruption = new Error('directory continuation disconnected')
   let wholeCalls = 0, pageCalls = 0
-  await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
-    if (contract!.name === 'script_source_map') { wholeCalls++; throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length') }
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    if (contract!.name === 'script_source_map') { wholeCalls++; throw new TextOutputLimitError(partial(sections.slice(0, 2)), 'length') }
     assert.equal(contract!.name, 'script_source_map_page')
-    if (++pageCalls === 2) throw interruption
-    return JSON.stringify({ items: JSON.stringify([sections[1]]) })
+    pageCalls++
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.equal(request.includes(JSON.stringify(sections[1])), false)
+    throw interruption
   }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue === interruption)
   const restored = store.saved()
-  assert.equal(restored.continuation_floor, facts[0]!.id)
-  delete restored.continuation_floor // Simulate a checkpoint saved before the floor was persisted.
+  assert.equal(restored.continuation_floor, facts[1]!.id)
+  delete restored.continuation_floor // The saved entries still identify the remainder boundary.
   assert.deepEqual(savedItems(restored), sections.slice(0, 2))
   assert.equal(restored.raw, undefined, 'an incomplete full response is never stored as a complete candidate')
   const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
-    assert.ok(request.includes(prompt))
+    assert.equal(request.includes(prompt), false)
     assert.equal(contract!.name, 'script_source_map_page', 'restart must not repeat the original whole-page request')
-    assert.ok(request.includes(JSON.stringify(sections[1])))
+    assert.equal(request.includes(JSON.stringify(sections[1])), false)
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.ok(request.includes('沈月归还钥匙'))
     return JSON.stringify({ items: [sections[2]], complete: true })
   }, { signal: signal(), checkpoint: restored, persist: () => {} })
   assert.equal(wholeCalls, 1)
-  assert.equal(pageCalls, 2)
+  assert.equal(pageCalls, 1)
   assert.deepEqual(result.sections, sections)
 })
 
@@ -99,13 +114,13 @@ for (const problem of ['duplicate', 'outside', 'missing-first'] as const) {
       if (contract!.name === 'script_source_map') throw new TextOutputLimitError(seed.length ? partial(seed) : '', 'length')
       pageCalls++
       return JSON.stringify({ items: [invalid], complete: true })
-    }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), /script_source_map_page|章节|原文范围|目录/)
-    assert.ok(pageCalls >= 1 && pageCalls <= 2, 'the existing one-correction contract stays bounded')
+    }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), problem === 'missing-first' ? (issue: unknown) => issue instanceof TextOutputLimitError : /script_source_map_page|章节|原文范围|目录/)
+    assert.equal(pageCalls, problem === 'missing-first' ? 0 : 1)
     assert.deepEqual(savedItems(store.saved()), seed)
   })
 }
 
-test('directory output with no complete item stops after page sizes 8, 4, 2 and 1', async () => {
+test('directory output with no complete item fails as an output limit and does not call the model again', async () => {
   const store = storage(), sizes: number[] = []
   let wholeCalls = 0
   await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
@@ -113,12 +128,15 @@ test('directory output with no complete item stops after page sizes 8, 4, 2 and 
     sizes.push(pageMaximum(contract!))
     throw new TextOutputLimitError('{"items":[{"start_unit":', 'length')
   }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => {
-    assert.equal((issue as { code?: string }).code, 'script_generation_pagination_stalled')
+    assert.ok(issue instanceof TextOutputLimitError)
+    assert.equal(issue.outputLimitKind, 'text')
+    assert.notEqual((issue as { code?: string }).code, 'source_request_unknown')
     return true
   })
   assert.equal(wholeCalls, 1)
-  assert.deepEqual(sizes, [8, 4, 2, 1])
+  assert.deepEqual(sizes, [])
   assert.deepEqual(savedItems(store.saved()), [])
+  assert.equal(store.saved().pages, undefined)
 })
 
 test('an initial reasoning-only exhaustion propagates without a directory continuation request', async () => {
@@ -167,17 +185,27 @@ test('a truncated continuation normalizes supported aliases in closed items befo
     events: expected[1]!.events.map(({ summary, ...event }) => ({ ...event, description: summary })),
   }
   let wholeCalls = 0, pageCalls = 0
-  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
-    assert.ok(request.includes(prompt))
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async (request, contract) => {
     if (contract!.name === 'script_source_map') { wholeCalls++; throw new TextOutputLimitError(partial(expected.slice(0, 1)), 'length') }
     assert.equal(contract!.name, 'script_source_map_page')
-    if (++pageCalls === 1) throw new TextOutputLimitError('{"items":[' + JSON.stringify(aliased) + ',{"start_unit":' +
+    pageCalls++
+    assert.equal(request.includes('林舟找到钥匙'), false)
+    assert.equal(request.includes(JSON.stringify(expected[0])), false)
+    throw new TextOutputLimitError('{"items":[' + JSON.stringify(aliased) + ',{"start_unit":' +
       expected[2]!.start_unit + ',"title":"continuation half section', 'length')
-    assert.deepEqual(savedItems(store.saved()), expected.slice(0, 2), 'closed items are saved with canonical fields')
-    assert.ok(!JSON.stringify(store.saved()).includes('continuation half section'))
-    return JSON.stringify({ items: [expected[2]], complete: true })
-  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue instanceof TextOutputLimitError)
   assert.equal(wholeCalls, 1)
+  assert.equal(pageCalls, 1, 'a second output limit does not buy a longer third call')
+  assert.deepEqual(savedItems(store.saved()), expected.slice(0, 2), 'closed items are saved with canonical fields')
+  assert.ok(!JSON.stringify(store.saved()).includes('continuation half section'))
+  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    assert.equal(contract!.name, 'script_source_map_page')
+    pageCalls++
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.equal(request.includes(JSON.stringify(expected[1])), false)
+    assert.ok(request.includes('第三场'))
+    return JSON.stringify({ items: [expected[2]], complete: true })
+  }, { signal: signal(), checkpoint: store.saved(), persist: () => {} })
   assert.equal(pageCalls, 2)
   assert.deepEqual(result.sections, expected)
   assert.equal(resolveSourceSections(result, selected).problems.length, 0)
