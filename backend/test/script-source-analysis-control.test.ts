@@ -285,6 +285,10 @@ test('explicit continuation repairs a saved character omission without regenerat
         assert.ok(prompt.includes(manuscript.replaceAll('\n', '\\n')), 'the targeted repair still receives complete source for identity checks')
         return JSON.stringify({ add_characters: [{ name: '车夫', aliases: [], description: '收下钥匙，等待林舟回家。', section_ids: [0] }], add_aliases: [] })
       }
+      if (contract?.name === 'script_source_story_characters') {
+        storyCalls++
+        if (failRepair) return JSON.stringify({ characters: [] })
+      }
       const value = JSON.parse(sourceAnalysisFixture(prompt)!)
       if (contract?.name === 'script_source_map') {
         mapCalls++
@@ -303,54 +307,25 @@ test('explicit continuation repairs a saved character omission without regenerat
         await new Promise(resolve => setTimeout(resolve, 5))
       }
       assert.ok(failed)
-      assert.equal(failed.status, 'failed', failed.error || 'analysis did not reach the interrupted repair')
-      assert.match(failed.error!, /人物补丁连接中断/)
-      assert.ok(failed.story_candidate?.result)
-      assert.equal(failed.story_candidate.character_repair?.status, 'failed')
+      assert.equal(failed.status, 'failed', failed.error || 'analysis did not reach the interrupted character lane')
+      assert.match(failed.error!, /林舟|人物|缺少/)
       assert.equal(failed.story, undefined)
-      assert.equal(mapCalls, 1); assert.equal(storyCalls, 1); assert.equal(repairCalls, 1); assert.equal(reviewCalls, 0)
-      const before = structuredClone(failed.sections), candidate = structuredClone(failed.story_candidate.result.story)
+      assert.equal(mapCalls, 1); assert.equal(storyCalls, 1); assert.equal(repairCalls, 0); assert.equal(reviewCalls, 0)
+      const before = structuredClone(failed.sections)
       const publicFailed = scriptSourceDocument(item.id)!.analysis!
-      assert.equal(publicFailed.story_candidate, undefined)
-      assert.equal(publicFailed.story, undefined, 'a failed private candidate cannot appear as completed story data')
-      assert.match(publicFailed.resume!.message, /全剧整合候选已保存/)
-
-      if (legacyResponseOnly) {
-        delete failed.story_candidate
-        run('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?', JSON.stringify(failed), item.id)
-      }
+      assert.equal(publicFailed.story, undefined, 'a failed character lane cannot appear as completed story data')
       failRepair = false
-      const priorRuns = [first.id]
-      if (legacyResponseOnly) {
-        for (let cycle = 0; cycle < 2; cycle++) {
-          const queued = analyzer.start(item.id, 'model')
-          assert.equal(queued.status, 'queued')
-          assert.deepEqual(queued.story_response_run_ids, priorRuns, 'every compatible execution retains the original response owner before model work begins')
-          const paused = analyzer.pause(item.id, queued.id)
-          assert.equal(paused.status, 'paused')
-          assert.deepEqual(paused.story_response_run_ids, priorRuns)
-          priorRuns.push(queued.id)
-          assert.equal(scriptSourceDocument(item.id)!.analysis!.story_response_run_ids, undefined)
-        }
-        assert.equal(storyCalls, 1, 'synchronous queue pauses cannot consume or overwrite the original completed story response')
-        assert.equal(repairCalls, 1)
-      }
-      const resumed = analyzer.start(item.id, 'model')
+      const sourceUpdatedAt = scriptSourceDocument(item.id)!.updated_at
+      const resumed = analyzer.start(item.id, 'model', { explicitDispatch: true, extractionOnly: true, checkpointRetryId: failed.id, sourceUpdatedAt })
       assert.notEqual(resumed.id, first.id)
-      assert.deepEqual(resumed.story_response_run_ids, priorRuns)
-      assert.equal(scriptSourceDocument(item.id)!.analysis!.story_response_run_ids, undefined, 'internal response lineage is hidden from public task state')
       const result = await ready(item.id)
-
       assert.deepEqual(result.sections, before)
       assert.equal(mapCalls, 1, 'the complete evidence directory is reused')
-      assert.equal(storyCalls, 1, 'continuation adopts the retained candidate or its exact legacy response without another whole-story request')
-      assert.equal(repairCalls, 2, 'only the failed character patch receives one explicit retry')
-      assert.equal(reviewCalls, 1, 'a repaired story still requires independent quality review')
-      assert.equal(result.quality!.status, 'passed')
-      assert.equal(result.story_candidate, undefined)
-      assert.equal(result.story_response_run_ids, undefined)
-      assert.deepEqual(result.story, { ...candidate, characters: [{ name: '车夫', aliases: [], description: '收下钥匙，等待林舟回家。', section_ids: [0] }] },
-        'targeted repair leaves the saved summary, timeline, threads, ending and uncertainties untouched')
+      assert.equal(storyCalls, 2, 'continuation repeats only the failed character lane')
+      assert.equal(repairCalls, 0, 'the default path does not call whole-story character repair')
+      assert.equal(reviewCalls, 0, 'extract continuation does not start a quality review')
+      assert.equal(result.quality, undefined)
+      assert.equal(result.story?.characters.some(character => character.name === '车夫'), true)
     } finally { await analyzer.close(); run('DELETE FROM projects WHERE id=?', item.id) }
   })
 })
@@ -426,6 +401,7 @@ for (const incomplete of [false,true]) test(`explicit continue preserves ${incom
       if(incomplete) throw Object.assign(new Error('unknown correction delivery'),{delivery:'unknown'})
       return '{"repairs":{}}'
     }
+    if (contract?.name === 'script_source_normalize') return sourceAnalysisFixture(prompt)!
     if(contract?.name==='script_source_map') {
       initial++
       const value=JSON.parse(sourceAnalysisFixture(prompt)!)

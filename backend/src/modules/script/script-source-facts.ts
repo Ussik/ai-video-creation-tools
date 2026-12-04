@@ -177,23 +177,6 @@ export function createScriptSourceFactWorkflow(state: ScriptSourceAnalysis, cont
       const previous = findAttemptForInput(sourceRevisionId!, key, normalizedInput)
       let attemptId: string
       let leaseVersion: number | undefined
-      if (previous?.status === 'unknown') {
-        if (!previous.provider_request_id || !previous.source_scope || !previous.source_request_key) {
-          throw Object.assign(new Error('事实任务未知派发缺少精确 provider identity，不能恢复或重发'), { code: 'source_request_unknown', delivery: 'unknown' })
-        }
-        leaseVersion = acquireAnalysisTaskLease(taskId, workerId, 60_000, { providerRequestId: previous.provider_request_id,
-          sourceScope: previous.source_scope, sourceRequestKey: previous.source_request_key })
-        if (leaseVersion === undefined) throw new Error('事实任务租约已由其他 worker 持有')
-        attemptId = previous.attempt_id
-        const result = withAnalysisAttempt(attemptId, () => withInitialSourceStoryRequest({ task_key: key, candidate_hash: binding }, state.model_id,
-          prompt, contract, () => generate(prompt, contract, requestContext)))
-        return Promise.resolve(result).then(output => {
-          if (!responseArtifactForAttempt(attemptId)) saveResponseArtifact({ attemptId, payload: output, complete: true, delivery: 'completed', reconciled: true })
-          const response = responseArtifactForAttempt(attemptId)!
-          durableTasks.set(key, { taskId, attemptId, responseArtifactId: response.id, leaseVersion: leaseVersion!, workerId, taskKey: key })
-          return output
-        })
-      }
       if (replay) {
         attemptId = replay.attempt_id
         linkAnalysisTaskAttempt(taskId, attemptId)
@@ -202,6 +185,8 @@ export function createScriptSourceFactWorkflow(state: ScriptSourceAnalysis, cont
         durableTasks.set(key, { taskId, attemptId, responseArtifactId: replay.response_artifact_id, leaseVersion, workerId, taskKey: key })
         return replay.payload
       }
+      if (previous?.status === 'unknown') throw Object.assign(
+        new Error('事实任务的未知请求不能恢复或重发'), { code: 'source_request_unknown', delivery: 'unknown' })
       leaseVersion = acquireAnalysisTaskLease(taskId, workerId)
       if (leaseVersion === undefined) throw new Error('事实任务租约已由其他 worker 持有')
       const createdAttemptId = randomUUID()
@@ -220,8 +205,11 @@ export function createScriptSourceFactWorkflow(state: ScriptSourceAnalysis, cont
           return output
         }).catch(error => {
           const attempt = responseArtifactForAttempt(attemptId)
-          if (!attempt && error && typeof error === 'object' && 'delivery' in error && (error as { delivery?: string }).delivery === 'unknown') {
+          const unknownDelivery = error && typeof error === 'object' && 'delivery' in error && (error as { delivery?: string }).delivery === 'unknown'
+          if (!attempt && unknownDelivery) {
             updateAnalysisTaskStatus(state.id, key, 'unknown')
+            const failure = error instanceof Error ? error : new Error(String(error))
+            throw Object.assign(failure, { code: 'source_request_unknown', delivery: 'unknown' })
           } else if (!attempt) updateAnalysisTaskStatus(state.id, key, 'retryable')
           throw error
         })

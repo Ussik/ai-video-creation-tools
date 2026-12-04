@@ -25,7 +25,6 @@ import { createSourceCharacterEvidence } from './script-source-character-evidenc
 import { createScriptSourceFactWorkflow, SourceEventVerificationPending, sourceEventTimeline } from './script-source-facts.js'
 import { buildScriptCharacterSourceContext, type ScriptCharacterSourceContext } from './script-character-source-context.js'
 import { groups, sourceStoryTasks, type SourceStoryTask } from './script-source-story-plan.js'
-import { independentOutputFailure } from '../generation/automatic-output-recovery.js'
 import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
 import { rejectedSourceStoryResponse, sourceStoryReplayVersion } from './script-source-story-progress.js'
@@ -357,7 +356,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   const savedHash = state.story_work?.input_hash
   const taskPlanVersion = state.story_work
     ? state.story_work.plan_version ?? (savedHash === hashPlan(2) ? 2 : 1)
-    : scopedThreads && (state.story_fact_policy === 'evidence-first' || source.content.length > 32_000) ? 5 : 2
+    : scopedThreads && (state.analysis_mode === 'extract' || state.story_fact_policy === 'evidence-first' || source.content.length > 32_000) ? 5 : 2
   const tasks = sourceStoryTasks(state, isLegacyCheckpoint, enhanced, scopedThreads, taskPlanVersion)
   const inputHash = isLegacyCheckpoint ? legacyInputHash
     : taskPlanVersion === 1 && savedHash !== hashPlan(1) ? hashPlan() : hashPlan(taskPlanVersion)
@@ -524,7 +523,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       return {}
     }
     const characterTask = task.kind === 'characters' || task.kind === 'characters_merge'
-    const durableRun = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(state.id) && analysisRunMatchesSource(state.id, state.source_version)
+    const durableRun = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f-]{27})$/i.test(state.id) && analysisRunMatchesSource(state.id, state.source_version)
     const durableStoryTask = durableRun && (characterTask || task.kind === 'overview' || task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties')
     const roleSections = (local: boolean) => usesEvidence ? new Set(evidenceInput()!.selected_section_ids)
       : local ? new Set(scoped!.selected_section_ids) : undefined
@@ -676,32 +675,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       if (!revisionId || !analysisRunMatchesSource(state.id, state.source_version)) return generate(prompt, contract, context)
       const replay = revisionId ? findReplayableAttempt(revisionId, task.key, normalizedInput) : undefined
       const previousAttempt = revisionId ? findAttemptForInput(revisionId, task.key, normalizedInput) : undefined
-      if (previousAttempt?.status === 'unknown') {
-        if (!previousAttempt.provider_request_id || !previousAttempt.source_scope || !previousAttempt.source_request_key) {
-          throw Object.assign(new Error(`${task.kind} 任务的未知请求缺少精确 provider identity，不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
-        }
-        const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner, 60_000, {
-          providerRequestId: previousAttempt.provider_request_id, sourceScope: previousAttempt.source_scope,
-          sourceRequestKey: previousAttempt.source_request_key,
-        })
-        if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
-        leaseVersion = acquired
-        ledgerAttemptId = previousAttempt.attempt_id
-        const result = await withAnalysisAttempt(previousAttempt.attempt_id, () => generate(prompt, contract, context))
-        if (!responseArtifactForAttempt(previousAttempt.attempt_id)) {
-          recordModelAttemptState(previousAttempt.attempt_id, 'completed', { reconciled: true,
-            provider_request_id: previousAttempt.provider_request_id || undefined,
-            source_scope: previousAttempt.source_scope || undefined, source_request_key: previousAttempt.source_request_key || undefined,
-            response_key: previousAttempt.response_key || undefined })
-          saveResponseArtifact({ attemptId: previousAttempt.attempt_id, payload: result, complete: true, delivery: 'completed' })
-        }
-        return result
-      }
       if (replay) {
         ledgerAttemptId = replay.attempt_id
         linkAnalysisTaskAttempt(ledgerTaskId, replay.attempt_id)
         return replay.payload
       }
+      if (previousAttempt?.status === 'unknown') throw Object.assign(
+        new Error(`${task.kind} 任务的未知请求不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
       updateAnalysisTaskInputVersion(ledgerTaskId, normalizedInput)
       const acquired = acquireAnalysisTaskLease(ledgerTaskId, leaseOwner)
       if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
@@ -710,7 +690,15 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
         traceContext: { analysis_run_id: state.id, task_key: task.key } })
       ledgerAttemptId = attempt.id
-      const result = await withAnalysisAttempt(attempt.id, () => generate(prompt, contract, context))
+      let result: string
+      try { result = await withAnalysisAttempt(attempt.id, () => generate(prompt, contract, context)) }
+      catch (error) {
+        if (findAttemptForInput(revisionId, task.key, normalizedInput)?.status === 'unknown') {
+          const failure = error instanceof Error ? error : new Error(String(error))
+          throw Object.assign(failure, { code: 'source_request_unknown', delivery: 'unknown' })
+        }
+        throw error
+      }
       if (!responseArtifactForAttempt(attempt.id)) {
         recordModelAttemptState(attempt.id, 'completed', { reconciled: true, replayed_from_legacy_request: !!replay })
         saveResponseArtifact({ attemptId: attempt.id, payload: result, complete: true, delivery: 'completed' })
@@ -729,6 +717,9 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
           leaseVersion = acquired
           return replay.payload
+        }
+        if (findAttemptForInput(analysisSourceRevisionId(state.id) || '', task.key, normalizedInput)?.status === 'unknown') {
+          throw Object.assign(new Error(`${task.kind} 任务的未知请求不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
         }
         updateAnalysisTaskInputVersion(durableTaskId, normalizedInput)
         const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
@@ -1299,10 +1290,21 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   }
   const continueLocalScan = (error: unknown) => localValidationOnly &&
     (error instanceof CompletedOutputReplayMiss || !!error && typeof error === 'object' && 'code' in error && error.code === 'source_local_model_required')
-  const continueAfterFailure = (error: unknown) => continueLocalScan(error) ||
-    state.analysis_mode === 'extract' && !hasUnknownDelivery() && (independentOutputFailure(error) ||
-      error instanceof Error && 'code' in error && error.code === 'source_required_facts_pending')
-  const concurrency = sourceStoryConcurrency(taskPlanVersion >= 5)
+  const storyFailureCode = (error: unknown): string | undefined => {
+    const seen = new Set<unknown>()
+    for (let current = error; current && typeof current === 'object' && !seen.has(current);) {
+      seen.add(current)
+      const value = current as { code?: unknown; cause?: unknown }
+      if (typeof value.code === 'string') return value.code
+      current = value.cause
+    }
+  }
+  const continueAfterFailure = (error: unknown) => {
+    if (storyFailureCode(error) === 'source_request_unknown' || signal.aborted) return false
+    return continueLocalScan(error) || state.analysis_mode === 'extract' && !hasUnknownDelivery()
+  }
+  const concurrency = Math.min(4, sourceStoryConcurrency(taskPlanVersion >= 5))
+  let extractGap: unknown
   const completeStage = async (start: number, end: number) => {
     const stage = tasks.slice(start, end)
     // Resolve retained markers before starting work that could be blocked by
@@ -1319,17 +1321,22 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       task => completeTask(task, tasks.findIndex(item => item.key === task.key)), continueAfterFailure)
     // Do not close the parent budget while a dispatched sibling is still
     // saving its result. Undispatched tasks remain untouched for continuation.
+    const unknownFailure = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected' && storyFailureCode(result.reason) === 'source_request_unknown')
+    if (unknownFailure) throw unknownFailure.reason
     const failed = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-    if (failed) throw failed.reason
+    if (failed && state.analysis_mode !== 'extract') throw failed.reason
+    if (failed) extractGap = extractGap ?? failed.reason
     // Scheduling order may differ in a local replay; merge in contract order.
     for (const task of tasks.slice(start, end)) {
-      const result = settled[stage.findIndex(item => item.key === task.key)]!
-      if (result.status === 'fulfilled') results.push(result.value)
+      const result = settled[stage.findIndex(item => item.key === task.key)]
+      if (result?.status === 'fulfilled') results.push(result.value)
+      else if (extractGap) results.push(undefined as unknown as Result)
     }
   }
   // Overview and the first full-source discovery do not depend on each other.
-  // Later character packages use both validated results, so keep that barrier.
-  const discoveryBarrier = taskPlanVersion >= 3 ? 0 : Math.min(2, tasks.length)
+  // Extract mode overlaps the four lanes. Later character packages otherwise
+  // wait for that discovery, so keep the barrier outside extract mode.
+  const discoveryBarrier = state.analysis_mode === 'extract' ? 0 : taskPlanVersion >= 3 ? 0 : Math.min(2, tasks.length)
   try { await completeStage(0, discoveryBarrier) }
   catch (error) {
     // Timeline/thread/uncertainty packages read validated source sections and
@@ -1351,6 +1358,48 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     throw error
   }
   await completeStage(discoveryBarrier, tasks.length)
+  const characterResults = () => results.flatMap((result, index) => tasks[index]?.kind === 'characters' && result ? [result] : [])
+  const charactersComplete = () => tasks.every((task, index) => task.kind !== 'characters' || results[index] !== undefined)
+  const mergeCharacterResults = async () => {
+    const characters: ScriptSourceStory['characters'] = []
+    const mergeTasks: Task[] = []
+    for (const cluster of characterClusters(characterResults() as Array<z.infer<typeof charactersSchema>>)) {
+      const unique = distinctCharacters(cluster)
+      if (unique.length === 1) { characters.push(unique[0]!); continue }
+      const key = `characters_merge:${createHash('sha256').update(JSON.stringify(unique)).digest('hex')}`
+      const task: Task = { key, kind: 'characters_merge', target_names: [...new Map(unique.flatMap(item => [item.name, ...item.aliases]).map(name => [nameKey(name), name])).values()], merge_candidates: unique }
+      mergeTasks.push(task)
+    }
+    const mergedResults = await settleBounded(mergeTasks, concurrency, signal,
+      (task, index) => completeTask(task, tasks.length + index))
+    const mergeFailed = mergedResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (mergeFailed) throw mergeFailed.reason
+    for (const result of mergedResults) if (result.status === 'fulfilled') characters.push(...(result.value as z.infer<typeof charactersSchema>).characters)
+    return characters
+  }
+  const missingStoryLanes = (characterMergeMissing = false) => {
+    const missing: string[] = []
+    const absent = (kind: string) => tasks.some((task, index) => task.kind === kind && results[index] === undefined)
+    if (absent('overview')) missing.push('概览')
+    if (absent('characters') || characterMergeMissing) missing.push('人物')
+    if (absent('timeline')) missing.push('时间线')
+    if (absent('threads') || absent('uncertainties')) missing.push('伏笔与不确定事项')
+    return missing
+  }
+  if (results.length !== tasks.length || results.some(result => result === undefined)) {
+    let characterMergeMissing = false
+    if (charactersComplete()) {
+      try { await mergeCharacterResults() }
+      catch (error) {
+        if (storyFailureCode(error) === 'source_request_unknown') throw error
+        characterMergeMissing = true
+      }
+    }
+    const missing = missingStoryLanes(characterMergeMissing)
+    const committed = tasks.some((_, index) => results[index] !== undefined) || checkpoint.tasks.some(task => task.result !== undefined)
+    if (!committed) throw extractGap ?? new Error('全剧整合没有完成任何一路')
+    throw Object.assign(new Error(`全剧整合部分完成，缺少：${missing.join('、')}`), { code: 'source_story_partial', cause: extractGap })
+  }
   // A sibling can receive exact transfers after its original promise settled.
   for (const [index, task] of tasks.entries()) {
     if (evidenceFirst && task.kind === 'timeline') continue
@@ -1363,20 +1412,14 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     const keys = new Set(verified.timeline.map(item => JSON.stringify(item)))
     results[index] = { ...verified, timeline: [...verified.timeline, ...saved.timeline.filter(item => !keys.has(JSON.stringify(item)))] }
   }
-  const characters: ScriptSourceStory['characters'] = []
-  const mergeTasks: Task[] = []
-  for (const cluster of characterClusters(results.filter((_, index) => tasks[index]!.kind === 'characters') as Array<z.infer<typeof charactersSchema>>)) {
-    const unique = distinctCharacters(cluster)
-    if (unique.length === 1) { characters.push(unique[0]!); continue }
-    const key = `characters_merge:${createHash('sha256').update(JSON.stringify(unique)).digest('hex')}`
-    const task: Task = { key, kind: 'characters_merge', target_names: [...new Map(unique.flatMap(item => [item.name, ...item.aliases]).map(name => [nameKey(name), name])).values()], merge_candidates: unique }
-    mergeTasks.push(task)
+  let characters: ScriptSourceStory['characters']
+  try { characters = await mergeCharacterResults() }
+  catch (error) {
+    if (state.analysis_mode !== 'extract' || storyFailureCode(error) === 'source_request_unknown') throw error
+    const committed = tasks.some((task, index) => task.kind !== 'characters' && results[index] !== undefined)
+    if (!committed) throw error
+    throw Object.assign(new Error('全剧整合部分完成，缺少：人物'), { code: 'source_story_partial', cause: error })
   }
-  const mergedResults = await settleBounded(mergeTasks, concurrency, signal,
-    (task, index) => completeTask(task, tasks.length + index))
-  const mergeFailed = mergedResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-  if (mergeFailed) throw mergeFailed.reason
-  for (const result of mergedResults) if (result.status === 'fulfilled') characters.push(...(result.value as z.infer<typeof charactersSchema>).characters)
   const overview = results[0] as z.infer<typeof overviewSchema>
   const story = validateFinal(normalizeStoryFacts({ summary: overview.summary, ending: overview.ending, settings: overview.settings || [],
     uncertainties: results.flatMap((result, index) => tasks[index]!.kind === 'uncertainties' ? (result as z.infer<typeof uncertaintiesSchema>).uncertainties : []),

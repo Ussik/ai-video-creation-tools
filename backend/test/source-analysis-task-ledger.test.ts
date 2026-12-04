@@ -79,6 +79,32 @@ test('character task attempts increase monotonically and incomplete output canno
   assert.equal(ledger.analysisReadiness(nextRun).readyAll, true)
 })
 
+test('an unknown attempt with the same input hash cannot be dispatched again', () => {
+  const first = fixture('directory:0', 'directory')
+  const input = { prompt: 'same' }
+  ledger.acquireAnalysisTaskLease(first.taskId, 'worker-a')
+  const completed = ledger.createModelAttempt({ taskId: first.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'v1' })
+  ledger.recordModelAttemptState(completed.id, 'completed')
+  const artifact = ledger.saveResponseArtifact({ attemptId: completed.id, payload: '{"sections":[]}', complete: true })
+  const replay = ledger.findReplayableAttempt(first.sourceRevisionId, 'directory:0', input)
+  assert.equal(replay?.attempt_id, completed.id)
+  assert.equal(replay?.response_artifact_id, artifact.id)
+  const unknown = ledger.createModelAttempt({ taskId: first.taskId, normalizedInput: input, modelId: 'synthetic', contractVersion: 'v1' })
+  ledger.recordModelAttemptState(unknown.id, 'unknown')
+  const secondRun = ledger.createAnalysisRun({ projectId: first.projectId, sourceRevisionId: first.sourceRevisionId, config: { model: 'synthetic', pass: 'unknown-guard' },
+    parserVersion: 'extract-v1', promptVersion: 'prompt-v1', schemaVersion: 'schema-v1', validatorVersion: 'validator-v1' })
+  const secondTask = ledger.ensureAnalysisTask({ runId: secondRun, taskKey: 'directory:0', kind: 'directory', input: { page: 0 } })
+  const before = db.prepare('SELECT count(*) AS count FROM model_attempts WHERE task_id=?').get(secondTask) as { count: number }
+  assert.throws(() => ledger.createModelAttempt({ taskId: secondTask, normalizedInput: input, modelId: 'synthetic', contractVersion: 'v1' }), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'source_request_unknown')
+    assert.match((error as Error).message, /未知派发结果/)
+    return true
+  })
+  const after = db.prepare('SELECT count(*) AS count FROM model_attempts WHERE task_id=?').get(secondTask) as { count: number }
+  assert.equal(after.count, before.count)
+  assert.equal(ledger.findReplayableAttempt(first.sourceRevisionId, 'directory:0', input)?.attempt_id, completed.id)
+})
+
 test('stale worker cannot commit after another worker takes the expired lease', async () => {
   const f = fixture('timeline:0', 'timeline')
   const firstLease = ledger.acquireAnalysisTaskLease(f.taskId, 'worker-a', 1)!

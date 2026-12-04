@@ -345,3 +345,171 @@ export function validateSourceCoverage(content: string, sections: ScriptSourceSe
   }
   if (offset !== content.length) throw new Error('剧本地图存在未分析的原文，不能发布')
 }
+
+export type PendingSourceMapEvidence = {
+  page: number
+  section_index: number
+  kind: 'characters' | 'events'
+  index: number
+  message: string
+  item: unknown
+  status: 'pending'
+}
+
+export type SourceMapQuoteAdoption = {
+  sectionIndex?: number
+  sectionStartUnit?: number
+  kind: 'characters' | 'events'
+  index: number
+  offset: number
+  quote: string
+}
+
+/** One occurrence inside the page text is a coordinate. Zero or several are not. */
+export function uniqueQuoteOffset(pageText: string, pageOffset: number, quote: string): number | 'missing' | 'ambiguous' {
+  if (!quote) return 'missing'
+  let from = 0, found = -1
+  while (from <= pageText.length) {
+    const at = pageText.indexOf(quote, from)
+    if (at < 0) break
+    if (found >= 0) return 'ambiguous'
+    found = at
+    from = at + 1
+  }
+  return found >= 0 ? pageOffset + found : 'missing'
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+/** Keep a legal unit_id for the existing checker. A quote is adopted only when
+ * the page text contains it once; every other quote stays pending and leaves
+ * the rest of the page free to commit. */
+export function adaptSourceMapValue(value: unknown, pageText: string, pageOffset: number, units: SourceUnit[], page = 0): {
+  value: unknown
+  pending: PendingSourceMapEvidence[]
+  adoptions: SourceMapQuoteAdoption[]
+} {
+  const root = asRecord(value)
+  if (!root) return { value, pending: [], adoptions: [] }
+  const key = Array.isArray(root.sections) ? 'sections' : Array.isArray(root.items) ? 'items' : undefined
+  if (!key) return { value, pending: [], adoptions: [] }
+  const pending: PendingSourceMapEvidence[] = []
+  const adoptions: SourceMapQuoteAdoption[] = []
+  const sections = (root[key] as unknown[]).map((section, sectionIndex) => {
+    const record = asRecord(section)
+    if (!record) return section
+    const next = { ...record }
+    for (const kind of ['characters', 'events'] as const) {
+      if (!Array.isArray(record[kind])) continue
+      const kept: unknown[] = []
+      for (const [index, item] of (record[kind] as unknown[]).entries()) {
+        const entry = asRecord(item)
+        const evidence = asRecord(entry?.evidence)
+        const unitId = evidence?.unit_id
+        if (!entry || !evidence) { kept.push(item); continue }
+        if (Number.isSafeInteger(unitId) && (unitId as number) >= 0) {
+          if (!Object.hasOwn(evidence, 'quote')) kept.push(item)
+          else {
+            const { quote: _quote, ...rest } = evidence
+            kept.push({ ...entry, evidence: rest })
+          }
+          continue
+        }
+        const quote = typeof evidence.quote === 'string' ? evidence.quote : ''
+        if (!quote.trim()) { kept.push(item); continue }
+        const match = uniqueQuoteOffset(pageText, pageOffset, quote)
+        const unit = typeof match === 'number'
+          ? units.find(candidate => candidate.text.trim() && match >= candidate.offset && match < candidate.offset + candidate.text.length)
+          : undefined
+        if (unit && typeof match === 'number') {
+          const { quote: _quote, ...rest } = evidence
+          kept.push({ ...entry, evidence: { ...rest, unit_id: unit.id } })
+          adoptions.push({
+            sectionIndex, sectionStartUnit: typeof record.start_unit === 'number' ? record.start_unit : undefined,
+            kind, index: kept.length - 1, offset: match, quote,
+          })
+          continue
+        }
+        pending.push({
+          page, section_index: sectionIndex, kind, index, status: 'pending', item,
+          message: match === 'ambiguous' ? '摘句在本页原文中匹配到多处，已挂起，本页其余条目继续提交'
+            : '摘句在本页原文中没有唯一匹配，已挂起，本页其余条目继续提交',
+        })
+      }
+      next[kind] = kept
+    }
+    return next
+  })
+  return { value: { ...root, [key]: sections }, pending, adoptions }
+}
+
+export function adaptSourceMapWire(payload: string, pageText: string, pageOffset: number, units: SourceUnit[], page = 0): {
+  payload: string
+  pending: PendingSourceMapEvidence[]
+  adoptions: SourceMapQuoteAdoption[]
+} {
+  let value: unknown
+  try { value = JSON.parse(payload) }
+  catch {
+    const trimmed = payload.trim()
+    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
+    const body = fenced?.[1] ?? trimmed
+    const start = body.indexOf('{'), end = body.lastIndexOf('}')
+    if (start < 0 || end <= start) return { payload, pending: [], adoptions: [] }
+    try { value = JSON.parse(body.slice(start, end + 1)) }
+    catch { return { payload, pending: [], adoptions: [] } }
+  }
+  const adapted = adaptSourceMapValue(value, pageText, pageOffset, units, page)
+  return { payload: JSON.stringify(adapted.value), pending: adapted.pending, adoptions: adapted.adoptions }
+}
+
+/** Commit every evidence item that already has a legal unit_id or a unique
+ * page quote. One gap becomes pending evidence and does not reject the page. */
+export function settleSourceMapPage(result: unknown, passages: SourcePassage[], allPassages = passages, page = 0,
+  prior?: { pending?: PendingSourceMapEvidence[]; adoptions?: SourceMapQuoteAdoption[] }): {
+  sections: ScriptSourceSection[]
+  pending: PendingSourceMapEvidence[]
+} {
+  const pageOffset = passages[0]?.offset ?? 0
+  const pageText = passages.map(passage => passage.content).join('')
+  const units = passages.flatMap(passage => passage.units)
+  const adapted = adaptSourceMapValue(result, pageText, pageOffset, units, page)
+  const parsed = sourceMapSchema.parse(adapted.value)
+  const resolved = resolveSourceSections(parsed, passages, allPassages)
+  const pending = [...(prior?.pending || []), ...adapted.pending]
+  const adoptions = [...(prior?.adoptions || []), ...adapted.adoptions]
+  const dropped = new Set(resolved.problems.map(problem => `${problem.section}:${problem.kind}:${problem.index}`))
+  for (const problem of resolved.problems) {
+    const section = resolved.sections[problem.section]
+    const item = section?.[problem.kind][problem.index]
+    pending.push({
+      page, section_index: problem.section, kind: problem.kind, index: problem.index, status: 'pending',
+      message: problem.message, item,
+    })
+  }
+  const sections = resolved.sections.map((section, sectionIndex) => {
+    const startUnit = [...passages, ...allPassages].flatMap(passage => passage.units).find(unit => unit.offset === section.offset)?.id
+    const apply = (kind: 'characters' | 'events', items: typeof section.characters | typeof section.events) => items.flatMap((item, index) => {
+      if (dropped.has(`${sectionIndex}:${kind}:${index}`)) return []
+      const adoption = adoptions.find(candidate => {
+        if (candidate.kind !== kind || candidate.index !== index) return false
+        if (candidate.sectionStartUnit !== undefined) return candidate.sectionStartUnit === startUnit
+        return candidate.sectionIndex === sectionIndex
+      })
+      if (!adoption) return [item]
+      const end = section.offset + section.length
+      if (adoption.offset < section.offset || adoption.offset + adoption.quote.length > end) {
+        pending.push({
+          page, section_index: sectionIndex, kind, index, status: 'pending', item,
+          message: '摘句的唯一匹配落在本章范围之外，已挂起，本页其余条目继续提交',
+        })
+        return []
+      }
+      return [{ ...item, evidence: { ...item.evidence, offset: adoption.offset, quote: adoption.quote } }]
+    })
+    return { ...section, characters: apply('characters', section.characters), events: apply('events', section.events) }
+  })
+  return { sections, pending }
+}
