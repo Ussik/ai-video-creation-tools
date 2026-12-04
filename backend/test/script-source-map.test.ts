@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canonicalizeSourceMapEvidence, resolveSourceSections, scriptSourcePassages, sourceMapSchema,
+import { canonicalizeSourceMapEvidence, resolveSourceSections, scriptSourcePassages, settleSourceMapPage, sourceMapSchema,
   sourcePromptUnits, sourceWorkPlan, validateSourceCoverage, workPassages } from '../src/modules/script/script-source-map.js'
 
 test('canonicalizes duplicate supporting evidence without changing primary evidence', () => {
@@ -193,4 +193,33 @@ test('dense output windows retain exact UTF-16 coverage and stable unit boundari
   let end = 0
   for (const window of windows) { assert.equal(window.offset, end); end += window.length }
   assert.equal(end, content.length)
+})
+
+test('a page still commits when one quote is missing or ambiguous', () => {
+  const content = '林舟回到故乡。铜钥匙只能开锁。林舟回到故乡。'
+  const passages = scriptSourcePassages(content)
+  const first = passages[0]!.units[0]!
+  const settled = settleSourceMapPage({
+    sections: [{
+      start_unit: first.id, title: '归乡', episode_number: null, summary: '林舟回乡并见到铜钥匙',
+      continues_previous: false, open_threads: [],
+      characters: [
+        { name: '林舟', description: '回到故乡', evidence: { unit_id: first.id } },
+        { name: '钥匙', description: '只能开锁', evidence: { quote: '铜钥匙只能开锁' } },
+        { name: '重复', description: '摘句重复', evidence: { quote: '林舟回到故乡' } },
+      ],
+      events: [{ summary: '没有对应摘句', evidence: { quote: '这段原文并不存在' } }],
+    }],
+  }, passages, passages, 0)
+  const names = settled.sections.flatMap(section => section.characters.map(character => character.name))
+  assert.deepEqual(names, ['林舟', '钥匙'])
+  assert.equal(settled.sections.flatMap(section => section.events).length, 0)
+  const adopted = settled.sections.flatMap(section => section.characters).find(character => character.name === '钥匙')!
+  assert.equal(adopted.evidence.quote, '铜钥匙只能开锁')
+  assert.equal(content.slice(adopted.evidence.offset, adopted.evidence.offset + adopted.evidence.quote.length), '铜钥匙只能开锁')
+  assert.equal(settled.pending.length, 2)
+  assert.ok(settled.pending.every(item => item.status === 'pending'))
+  assert.ok(settled.pending.some(item => item.message.includes('多处')))
+  assert.ok(settled.pending.some(item => item.message.includes('没有唯一匹配')))
+  validateSourceCoverage(content, settled.sections, content, settled.pending)
 })

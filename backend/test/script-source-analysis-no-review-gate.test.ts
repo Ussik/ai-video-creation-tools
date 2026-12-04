@@ -14,7 +14,6 @@ const { db, initDb, newId, now, run } = await import('../src/infrastructure/data
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { analyzeSourceSnapshot, createScriptSourceAnalyzer, scriptSourceAnalysis } = await import('../src/modules/script/script-source-analysis.js')
-const { readSourceAnalysisConsistency } = await import('../src/modules/script/source-analysis-consistency.js')
 const { registerScriptSourceRoutes, scriptSourceDocument, scriptSourceIndex, readScriptSource } = await import('../src/modules/script/script-source-documents.js')
 initDb()
 after(async () => { db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -27,7 +26,7 @@ function project() {
 async function terminal(id: string) {
   for (let attempt = 0; attempt < 200; attempt++) {
     const state = scriptSourceAnalysis(id)
-    if (state?.status === 'ready' || state?.status === 'failed') return state
+    if (state?.status === 'ready' || state?.status === 'failed' || state?.status === 'paused') return state
     await new Promise(resolve => setTimeout(resolve, 5))
   }
   throw new Error('analysis did not finish')
@@ -87,42 +86,36 @@ for (const failure of ['missing name', 'duplicate alias'] as const) test(`charac
   } finally { await app.close() }
 })
 
-test('a terminal event verification failure automatically resumes from saved checkpoints', async () => {
+test('an unknown overview dispatch pauses and is not sent again', async () => {
   const source = project(), app = Fastify()
-  let directoryCalls = 0, eventCalls = 0
+  let overviewCalls = 0
   registerScriptSourceRoutes(app, {
     analysisConfiguration: model => ({ model }),
     generateText: async (_project, _model, prompt, contract) => {
-      if (contract?.name === 'script_source_map') directoryCalls++
-      if (contract?.name === 'script_source_story_fact_verify' && ++eventCalls === 1) {
+      if (contract?.name === 'script_source_story_overview' && ++overviewCalls === 1) {
         const request_id = newId()
         notifyTextRequest('dispatch', { request_id, delivery: 'unknown' })
-        notifyTextRequest('metrics', { request_id, delivery: 'accepted', response_terminated: true, raw_reason: 'api_error' })
         const error = new TextProviderError('Upstream request failed', true, 'api_error')
-        error.delivery = 'accepted'
-        error.responseTerminated = true
+        error.delivery = 'unknown'
         throw error
       }
       return sourceAnalysisFixture(prompt)!
     },
   })
+  const url = `/api/projects/${source.project_id}/script/source/analysis`
   try {
-    const started = await app.inject({ method: 'POST', url: `/api/projects/${source.project_id}/script/source/analysis`,
-      payload: { model_id: 'model-a', source_updated_at: source.updated_at } })
+    const started = await app.inject({ method: 'POST', url, payload: { model_id: 'model-a', source_updated_at: source.updated_at } })
     assert.equal(started.statusCode, 200, started.body)
-    const ready = await terminal(source.project_id)
-    assert.equal(ready.status, 'ready', ready.error || '')
-    assert.equal(ready.automatic_retry_attempt, 1)
-    assert.equal(directoryCalls, 1)
-    assert.equal(eventCalls, 2)
-    const audit = readSourceAnalysisConsistency(source.project_id, ready.id)!
-    assert.equal(audit.legacy?.status, 'ready')
-    assert.equal(audit.legacy?.storyTasksAvailable, false)
-    assert.equal(audit.readiness.readyAll, false)
-    assert.equal(audit.byKind.fact_verify?.total, 1)
-    assert.equal(audit.byKind.fact_verify?.currentArtifacts, 0)
-    assert.ok(audit.diagnostics.some(issue => issue.code === 'task_readiness_mismatch' && issue.taskKey === 'directory:0'))
-    assert.ok(audit.diagnostics.some(issue => issue.code === 'legacy_ready_with_incomplete_ledger'))
+    const stopped = await terminal(source.project_id)
+    assert.equal(stopped.status, 'paused', stopped.error || '')
+    const unknownAttempt = db.prepare(`SELECT m.status FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
+      WHERE t.run_id=? AND t.task_key='overview' AND m.status='unknown'`).get(stopped.id) as { status: string } | undefined
+    assert.equal(unknownAttempt?.status, 'unknown')
+    assert.equal(overviewCalls, 1)
+    const again = await app.inject({ method: 'POST', url, payload: { model_id: 'model-a', source_updated_at: source.updated_at } })
+    assert.equal(again.statusCode, 409)
+    assert.equal(again.json().code, 'source_request_unknown')
+    assert.equal(overviewCalls, 1)
   } finally { await app.close() }
 })
 
@@ -133,7 +126,7 @@ test('one retry clears proven unsent siblings and replaces a malformed event bat
     analysisConfiguration: model => ({ model }),
     generateText: async (_project, _model, prompt, contract) => {
       if (contract?.name === 'script_source_map') directoryCalls++
-      if (contract?.name === 'script_source_story_fact_verify') {
+      if (contract?.name === 'script_source_story_overview') {
         storyCalls++
         if (fail) return JSON.stringify({ verdicts: 'invalid list' })
       }
@@ -198,19 +191,18 @@ test('an unconfirmed model response stops automatic checkpoint retries', async (
   } finally { await app.close() }
 })
 
-test('an unconfirmed event batch remains pending without another dispatch', async () => {
+test('an unconfirmed overview response stays paused without another dispatch', async () => {
   const source = project(), app = Fastify()
-  let eventCalls = 0
+  let overviewCalls = 0
   registerScriptSourceRoutes(app, {
     analysisConfiguration: model => ({ model }),
     generateText: async (_project, _model, prompt, contract) => {
-      if (contract?.name === 'script_source_story_fact_verify') {
-        eventCalls++
+      if (contract?.name === 'script_source_story_overview') {
+        overviewCalls++
         const request_id = newId()
         notifyTextRequest('dispatch', { request_id, delivery: 'unknown' })
-        notifyTextRequest('metrics', { request_id, delivery: 'output_started', raw_reason: 'stream_read_error' })
-        const error = new TextProviderError('事件核对响应中断', true, 'stream_read_error')
-        error.delivery = 'output_started'
+        const error = new TextProviderError('概览响应结果未知', true, 'stream_read_error')
+        error.delivery = 'unknown'
         throw error
       }
       return sourceAnalysisFixture(prompt)!
@@ -221,17 +213,17 @@ test('an unconfirmed event batch remains pending without another dispatch', asyn
     const started = await app.inject({ method: 'POST', url, payload: { model_id: 'model-a', source_updated_at: source.updated_at } })
     assert.equal(started.statusCode, 200, started.body)
     const stopped = await terminal(source.project_id)
-    assert.equal(stopped.status, 'failed')
+    assert.equal(stopped.status, 'paused', stopped.error || '')
+    assert.equal((db.prepare(`SELECT m.status FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
+      WHERE t.run_id=? AND t.task_key='overview' AND m.status='unknown'`).get(stopped.id) as { status: string } | undefined)?.status, 'unknown')
     assert.equal(stopped.id, started.json().id)
-    assert.equal(eventCalls, 1)
+    assert.equal(overviewCalls, 1)
     const status = (await app.inject({ method: 'GET', url })).json()
-    assert.equal(status.resume.action, 'reconcile_request')
-    assert.equal(status.event_progress.pending, 1)
-    assert.equal(status.story_progress.can_retry, false)
-    const checked = await app.inject({ method: 'POST', url: url + '/retry',
-      payload: { analysis_id: stopped.id, source_updated_at: source.updated_at } })
-    assert.equal(checked.statusCode, 200, checked.body)
-    assert.equal(eventCalls, 1)
+    assert.equal(status.status, 'paused')
+    assert.notEqual(status.story_progress?.can_retry, true)
+    const checked = await app.inject({ method: 'POST', url, payload: { model_id: 'model-b', source_updated_at: source.updated_at } })
+    assert.equal(checked.statusCode, 409)
+    assert.equal(overviewCalls, 1)
   } finally { await app.close() }
 })
 
@@ -295,7 +287,7 @@ test('explicit source retry resumes a settled format failure without resending s
     const marker = '【全剧整合资料】\n'
     const taskKey = prompt.includes(marker) ? JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length)).part?.key : undefined
     requests.push({ name: contract!.name, taskKey })
-    if (rejectThreads && (contract!.name.startsWith('script_source_story_threads') || contract!.name === 'script_source_story_fact_verify')) return '未按要求输出'
+    if (rejectThreads && contract!.name.startsWith('script_source_story_threads')) return '未按要求输出'
     return sourceAnalysisFixture(prompt)!
   }, undefined, { configuration: model => ({ model }) })
   const options = { explicitDispatch: true, sourceUpdatedAt: source.updated_at }
@@ -308,7 +300,7 @@ test('explicit source retry resumes a settled format failure without resending s
     const progress = publicFailure.story_progress!
     assert.ok(progress.completed > 0, failed.error || '')
     assert.equal(progress.can_retry, true, failed.error || '')
-    assert.ok(progress.retryable_keys?.some(key => key.startsWith('fact_verify:')))
+    assert.ok(progress.retryable_keys?.some(key => key.startsWith('threads:')))
     assert.throws(() => analyzer.start(source.project_id, 'model-a', {
       ...options, resetExtractionRecovery: true, retryAnalysisId: 'stale-analysis',
     }), /分析状态已变化/)
@@ -318,7 +310,7 @@ test('explicit source retry resumes a settled format failure without resending s
     const ready = await terminal(source.project_id)
     assert.equal(ready.status, 'ready', ready.error || '')
     assert.ok(requests.some(request => request.name === 'script_source_story_threads'))
-    assert.ok(requests.some(request => request.name === 'script_source_story_fact_verify'))
+    assert.equal(requests.some(request => request.name === 'script_source_story_fact_verify'), false)
     const completed = new Set(failed.story_work!.tasks.filter(task => task.result !== undefined).map(task => task.key))
     assert.ok(requests.every(request => !request.name.startsWith('script_source_map') &&
       (request.taskKey === undefined || !completed.has(request.taskKey))), JSON.stringify(requests))
@@ -338,8 +330,9 @@ test('unchanged source reuses its complete analysis across model switches and pr
     assert.equal(ready.status, 'ready', ready.error || '')
     assert.equal(ready.quality, undefined, 'ready never fabricates a passed review')
     assert.equal(prompts.filter(prompt => prompt.includes('【原文片段】')).length, ready.total_chunks)
-    assert.ok(prompts.some(prompt => prompt.includes('逐条核对事件陈述')))
-    assert.equal(ready.story_fact_policy, 'evidence-first')
+    assert.equal(prompts.some(prompt => prompt.includes('逐条核对事件陈述')), false)
+    assert.equal(ready.story_fact_policy, undefined)
+    assert.ok(prompts.some(prompt => prompt.includes('【全剧整合资料】')))
     const calls = prompts.length
     assert.equal(analyzer.start(source.project_id, 'model-b').id, ready.id)
     const reused = await analyzeSourceSnapshot(source, 'model-b', async () => { throw new Error('must reuse the published analysis') },

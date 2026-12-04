@@ -298,7 +298,17 @@ export function createModelAttempt(input: ModelAttemptInput) {
   const attempt = db.transaction(() => {
     const task = db.prepare('SELECT id,status,input_version FROM analysis_tasks WHERE id=?').get(input.taskId) as { id: string; status: AnalysisTaskStatus; input_version: number } | undefined
     if (!task) throw new Error('analysis task 不存在')
-    if (task.status === 'unknown') throw new Error('analysis task 有未知派发结果，不能创建新 attempt')
+    const unknownDispatch = Object.assign(new Error('analysis task 有未知派发结果，不能创建新 attempt'), {
+      code: 'source_request_unknown', statusCode: 409, delivery: 'unknown',
+    })
+    if (task.status === 'unknown') throw unknownDispatch
+    const identity = db.prepare(`SELECT t.task_key, r.source_revision_id FROM analysis_tasks t
+      JOIN analysis_runs r ON r.id=t.run_id WHERE t.id=?`).get(input.taskId) as { task_key: string; source_revision_id: string } | undefined
+    const sameInputUnknown = identity && db.prepare(`SELECT 1 FROM model_attempts m
+      JOIN analysis_tasks t ON t.id=m.task_id JOIN analysis_runs r ON r.id=t.run_id
+      WHERE r.source_revision_id=? AND t.task_key=? AND m.normalized_input_hash=? AND m.status='unknown' LIMIT 1`)
+      .get(identity.source_revision_id, identity.task_key, hash(input.normalizedInput))
+    if (sameInputUnknown) throw unknownDispatch
     const row = db.prepare('SELECT max(attempt_no) AS attempt_no FROM model_attempts WHERE task_id=?').get(input.taskId) as { attempt_no: number | null }
     const attemptNo = (row.attempt_no ?? 0) + 1
     const id = input.attemptId || randomUUID(), stamp = now()
@@ -343,11 +353,11 @@ export function findReplayableAttempt(sourceRevisionId: string, taskKey: string,
 
 export function findAttemptForInput(sourceRevisionId: string, taskKey: string, normalizedInput: unknown) {
   ensureTaskTables()
-  return db.prepare(`SELECT m.id AS attempt_id,m.status,m.provider_request_id,m.source_scope,m.source_request_key,m.response_key
+  return db.prepare(`SELECT m.id AS attempt_id,m.task_id,m.status,m.provider_request_id,m.source_scope,m.source_request_key,m.response_key
     FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id JOIN analysis_runs r ON r.id=t.run_id
     WHERE r.source_revision_id=? AND t.task_key=? AND m.normalized_input_hash=?
     ORDER BY m.created_at DESC LIMIT 1`).get(sourceRevisionId, taskKey, hash(normalizedInput)) as
-    { attempt_id: string; status: ModelAttemptStatus; provider_request_id: string | null; source_scope: string | null;
+    { attempt_id: string; task_id: string; status: ModelAttemptStatus; provider_request_id: string | null; source_scope: string | null;
       source_request_key: string | null; response_key: string | null } | undefined
 }
 

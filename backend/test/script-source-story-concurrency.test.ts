@@ -80,7 +80,7 @@ test('story concurrency defaults by plan and bounds environment overrides', asyn
   }
 })
 
-test('a fresh compact plan dispatches five requests before any finishes and checkpoints each result', () => configured(undefined, async () => {
+test('a fresh compact plan dispatches four requests before any finishes and checkpoints each result', () => configured(undefined, async () => {
   const { state, source } = fixture()
   state.analysis_mode = 'extract'
   delete state.story_work
@@ -100,13 +100,13 @@ test('a fresh compact plan dispatches five requests before any finishes and chec
     state.story_work?.tasks.forEach(task => { if (task.result !== undefined) retained.add(task.key) })
   }, controller.signal, undefined, 1000, source)
   try {
-    await until(() => active === 5, 'five compact-plan requests must overlap')
+    await until(() => active === 4, 'four compact-plan requests must overlap')
     assert.equal(planVersion, 5)
     await setImmediate()
-    assert.equal(started.length, 5, 'the sixth request must wait for a worker slot')
+    assert.equal(started.length, 4, 'the fifth request must wait for a worker slot')
     firstWave.resolve()
     const story = await execution
-    assert.equal(maximum, 5)
+    assert.equal(maximum, 4)
     assert.equal(story.characters.length, 17)
     assert.deepEqual(retained, new Set(started))
     assert.deepEqual(validateSourceStory(state, story, source), story)

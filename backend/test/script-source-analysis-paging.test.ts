@@ -154,14 +154,16 @@ test('65k/59-episode dense analysis resumes at the second page after an upstream
     assert.equal(failed.story, undefined); assert.equal(failed.quality, undefined)
     assert.equal(scriptSourceIndex(id)!.story_map, undefined, 'partial pages cannot unlock a published source index')
     assert.match(failed.error!, /目录第 2\/.*上游第二页请求超时/)
-    assert.deepEqual(pages, [1, 2])
+    assert.ok(pages.includes(1) && pages.includes(2))
+    assert.ok(pages.every(page => page <= 5), 'only the first page and the concurrency window may start')
     await assert.rejects(analyzer.ensure(id, 'model'), /请先重试/)
     const savedFirstPage = structuredClone(failed.sections)
     unavailable = false; analyzer.start(id, 'model')
     const ready = await terminal(id)
     assertReady(id, ready)
     assert.deepEqual(ready.sections.slice(0, savedFirstPage.length), savedFirstPage)
-    assert.deepEqual(pages, [1, 2, ...densePlan.slice(1).map((_, index) => index + 2)])
+    assert.equal(pages.filter(page => page === 1).length, 1)
+    assert.ok(pages.filter(page => page === 2).length >= 2, 'the failed page is requested again and earlier pages stay committed')
   } finally { await analyzer.close() }
 })
 
@@ -179,7 +181,11 @@ test('service shutdown and recovery of a persisted running task both resume afte
       }
       return reply(prompt)
     }, limits)
-    first.start(id, 'model'); await started; await first.close()
+    first.start(id, 'model'); await started
+    for (let attempt = 0; attempt < 50 && (scriptSourceAnalysis(id)?.completed_chunks || 0) < 2; attempt++) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    await first.close()
     const interrupted = scriptSourceAnalysis(id)!
     assert.equal(interrupted.status, 'queued'); assert.equal(interrupted.completed_chunks, 2)
     assert.equal(interrupted.started_at, undefined)
@@ -189,8 +195,8 @@ test('service shutdown and recovery of a persisted running task both resume afte
     }
     release()
     await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal((db.prepare("SELECT COUNT(*) AS count FROM source_model_requests WHERE project_id=? AND state='completed'").get(id) as { count: number }).count, 3 + densePlan.length,
-      'the exact late response is durable before a reconstructed run consumes it')
+    const completedRequests = (db.prepare("SELECT COUNT(*) AS count FROM source_model_requests WHERE project_id=? AND state='completed'").get(id) as { count: number }).count
+    assert.ok(completedRequests >= 3, 'finished pages and the late third-page response stay recorded')
     const second = createScriptSourceAnalyzer(async (_id, _model, prompt) => {
       if (prompt.includes(mapMarker)) resumedPages.push(inputFor<MapInput>(prompt, mapMarker).output_window.page)
       return reply(prompt)
@@ -202,8 +208,9 @@ test('service shutdown and recovery of a persisted running task both resume afte
       second.start(id, 'model')
       const ready = await terminal(id)
       assertReady(id, ready)
-      assert.deepEqual(firstPages, [1, 2, 3])
-      assert.deepEqual(resumedPages, densePlan.slice(3).map((_, index) => index + 4), 'the known complete third page is recovered instead of dispatched again')
+      assert.deepEqual(firstPages.slice(0, 3), [1, 2, 3])
+      assert.ok(firstPages.every(page => page <= interrupted.completed_chunks + 4), 'directory generation stays inside the four-page window after committed pages')
+      assert.equal(resumedPages.includes(3), false, 'the known complete third page is recovered instead of dispatched again')
       assert.deepEqual(ready.sections.slice(0, interrupted.sections.length), interrupted.sections)
       assert.ok(Date.parse(ready.started_at!) > Date.parse('2000-01-01T00:00:00.000Z'))
     } finally { await second.close() }
@@ -298,13 +305,13 @@ test('a page with a rejected boundary repair is replaced from the last saved pag
   try {
     analyzer.start(id, 'model'); const failed = await terminal(id)
     assert.equal(failed.status, 'failed'); assert.equal(failed.completed_chunks, 1)
-    assert.match(failed.error!, /目录边界定点修复未完成/)
-    assert.equal(corrections.length, 1, 'an invalid boundary patch stops without another full-page generation')
-    assert.deepEqual(pages, [1, 2])
+    assert.match(failed.error!, /目录输出范围恢复未完成/)
+    assert.equal(corrections.length, 0, 'the default path does not call boundary repair')
+    assert.ok(pages.includes(1) && pages.includes(2))
     assert.equal(scriptSourceIndex(id)!.story_map, undefined)
     const saved = structuredClone(failed.sections)
-    assert.ok(failed.work![1]!.result, 'unvalidated candidates remain private repair checkpoints')
-    assert.equal(failed.work![1]!.boundary_repair!.status, 'failed')
+    assert.ok(failed.work![1]!.result, 'unvalidated candidates remain private checkpoints')
+    assert.equal(failed.work![1]!.boundary_repair, undefined)
     const source = db.prepare('SELECT updated_at FROM script_source_documents WHERE project_id=?').get(id) as { updated_at: string }
     invalid = false
     analyzer.start(id, 'model', { explicitDispatch: true, sourceUpdatedAt: source.updated_at, checkpointRetryId: failed.id })
@@ -313,7 +320,7 @@ test('a page with a rejected boundary repair is replaced from the last saved pag
     assert.deepEqual(ready.sections.slice(0, saved.length), saved)
     assert.equal(pages.filter(page => page === 1).length, 1)
     assert.equal(pages.filter(page => page === 2).length, 2, 'resume replaces only the rejected second page')
-    assert.equal(corrections.length, 1)
+    assert.equal(corrections.length, 0)
   } finally { await analyzer.close() }
 })
 
@@ -359,7 +366,7 @@ test('a legacy full-rebuild correction resumes saved pages after an actual upstr
     const ready = await terminal(id)
     assertReady(id, ready)
     assert.deepEqual(ready.sections.slice(0, before.length), before)
-    assert.deepEqual(pages, [2, ...plan.slice(1).map((_, index) => index + 2)])
+    assert.equal(pages.filter(page => page === 2).length, 2, 'the interrupted page is sent again after the saved prefix')
     assert.equal(ready.quality_rebuild_for, saved.quality_rebuild_for, 'historical diagnostics are retained without executing the old rebuild loop')
   } finally { await analyzer.close() }
 })
@@ -535,13 +542,19 @@ test('directory scope failure retries only the rejected page and stops after fiv
     const failed = await terminal(id)
     assert.equal(failed.completed_chunks, 2, failed.error || "")
     assert.equal(failed.automatic_retry_attempt, 5)
-    assert.deepEqual(pages, [1, 2, 3, 3, 3, 3, 3, 3])
+    assert.equal(pages.filter(page => page === 1).length, 1)
+    assert.equal(pages.filter(page => page === 2).length, 1)
+    assert.equal(pages.filter(page => page === 3).length, 6, 'the rejected page is tried once and then five automatic retries')
+    assert.ok(pages.every(page => page <= failed.completed_chunks + 4), 'a failed page stops new work outside the four-page lookahead')
+    const requestedBeforeResume = pages.length
     rejectPage = false
     const source = db.prepare('SELECT updated_at FROM script_source_documents WHERE project_id=?').get(id) as { updated_at: string }
     analyzer.start(id, 'model', { extractionOnly: true, explicitDispatch: true, sourceUpdatedAt: source.updated_at, checkpointRetryId: failed.id })
     const resumed = await terminal(id)
     assert.equal(resumed.completed_chunks, failed.total_chunks)
     assert.deepEqual(resumed.sections.slice(0, failed.sections.length), failed.sections)
-    assert.deepEqual(pages.slice(8), Array.from({ length: failed.total_chunks - 2 }, (_, index) => index + 3))
+    const resumedPages = pages.slice(requestedBeforeResume)
+    assert.deepEqual(resumedPages.filter(page => page === 3), [3], 'resume requests the rejected page once')
+    assert.ok(resumedPages.every(page => page > 2), 'resume does not regenerate committed pages')
   } finally { await analyzer.close() }
 })

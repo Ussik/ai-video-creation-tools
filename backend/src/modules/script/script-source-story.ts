@@ -91,7 +91,7 @@ export async function synthesizeSourceStory(state: ScriptSourceAnalysis, generat
   ])).digest('hex')
   const retainedWholeReply = candidateHash && state.story_candidate?.input_hash === candidateHash &&
     (state.story_candidate.result !== undefined || state.story_candidate.output_checkpoint?.raw !== undefined)
-  if (!retainedWholeReply && (state.story_fact_policy === 'evidence-first' || shouldPartitionSourceStory(state, source?.content.length) || state.story_work)) {
+  if (!retainedWholeReply && (state.analysis_mode === 'extract' || state.story_fact_policy === 'evidence-first' || shouldPartitionSourceStory(state, source?.content.length) || state.story_work)) {
     if (!source) throw new Error('长稿全剧整合需要完整原文，不能仅凭目录摘要发布结果')
     delete state.story_candidate
     return synthesizeSourceStoryParts(state, generate, persist, signal, source, input,
