@@ -96,7 +96,14 @@ function requiredHex(value: string, label: string) {
   if (!/^[a-f0-9]{64}$/.test(value)) throw new Error(`${label} 必须是 sha256`)
 }
 
+let taskTablesReady = false
+
+/** Schema creation and the legacy input-version backfill run once per process.
+ * Directory and story ledger calls used to replay both, and the backfill
+ * scanned every task row each time. A long manuscript then spent the analysis
+ * rechecking an unchanged schema. */
 function ensureTaskTables() {
+  if (taskTablesReady) return
   db.exec(`CREATE TABLE IF NOT EXISTS source_revisions (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     source_ref TEXT NOT NULL, extracted_text TEXT NOT NULL, content_hash TEXT NOT NULL,
@@ -182,6 +189,7 @@ function ensureTaskTables() {
   if (!columns.some(column => column.name === 'source_request_key')) db.exec('ALTER TABLE model_attempts ADD COLUMN source_request_key TEXT')
   if (!columns.some(column => column.name === 'response_key')) db.exec('ALTER TABLE model_attempts ADD COLUMN response_key TEXT')
   if (!columns.some(column => column.name === 'delivery')) db.exec('ALTER TABLE model_attempts ADD COLUMN delivery TEXT')
+  taskTablesReady = true
 }
 
 export function initSourceAnalysisTaskLedger() {

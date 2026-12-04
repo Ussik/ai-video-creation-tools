@@ -149,7 +149,7 @@ test('65k/59-episode dense analysis resumes at the second page after an upstream
     analyzer.start(id, 'model')
     const failed = await terminal(id)
     assert.equal(failed.status, 'failed'); assert.equal(failed.completed_chunks, 1)
-    assert.equal(failed.sections.length, 9)
+    assert.equal(failed.sections.length, directorySections(densePlan[0]!))
     assert.equal(failed.completed_characters, densePlan[0]!.length)
     assert.equal(failed.story, undefined); assert.equal(failed.quality, undefined)
     assert.equal(scriptSourceIndex(id)!.story_map, undefined, 'partial pages cannot unlock a published source index')
@@ -372,6 +372,10 @@ test('a legacy full-rebuild correction resumes saved pages after an actual upstr
 })
 
 import { TextOutputLimitError, TextProviderError } from '../src/infrastructure/providers/text-errors.js'
+function directorySections(work: { offset: number; length: number }) {
+  const units = workPassages(scriptSourcePassages(content), work).flatMap(passage => passage.units)
+  return units.filter((unit, index) => index === 0 || /^第\d+集\n/.test(unit.text) || /^场次[二三]\n/.test(unit.text)).length
+}
 function directoryFloor(sections: SourceMapResult['sections']): number {
   return sections.reduce((floor, section) => {
     const ids = [
@@ -428,6 +432,8 @@ test('dense first-page output truncation continues once from the remaining sourc
     if (contract?.name === 'script_source_map_page') {
       const partial = scriptSourceAnalysis(id)!
       const continuation = directoryRemainder(prompt, firstInput!, checkpointDirectoryItems(partial))
+      assert.equal(partial.status, 'running')
+      assert.equal(partial.failure, undefined)
       assert.equal(partial.completed_chunks, 0)
       assert.deepEqual(partial.sections, [])
       assert.deepEqual(partial.work!.map(({ offset, length, depth }) => ({ offset, length, depth })), densePlan)
@@ -573,17 +579,32 @@ test('directory scope failure retries only the rejected page and stops after fiv
   } finally { await analyzer.close() }
 })
 
-test('directory output limit with no closed item does not continue and keeps earlier pages', async () => {
+test('directory output limit with no closed item shrinks once, then stops and keeps earlier pages', async () => {
   const id = project('目录无闭合条目额度失败')
-  const contracts: string[] = []
+  let pageCalls = 0
+  let fullWindow: MapInput | undefined
+  let sawRunningShrink = false
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
     const normalized = normalizationReply(prompt, contract)
     if (normalized) return normalized
-    contracts.push(contract?.name || '')
-    if (contract?.name === 'script_source_map_page') throw new Error('没有闭合条目时不能再发目录续写')
+    if (contract?.name === 'script_source_map_page') {
+      pageCalls++
+      assert.equal(pageCalls, 1, 'a slice with no closed entry is retried once, not twice')
+      const shrunk = inputFor<MapInput>(prompt, mapMarker)
+      const state = scriptSourceAnalysis(id)!
+      assert.equal(state.status, 'running')
+      assert.equal(state.failure, undefined)
+      sawRunningShrink = true
+      assert.equal(shrunk.output_window.page, fullWindow!.output_window.page)
+      assert.equal(shrunk.output_window.first_unit, fullWindow!.output_window.first_unit)
+      assert.ok(shrunk.output_window.length < fullWindow!.output_window.length)
+      assert.ok(shrunk.output_window.last_unit < fullWindow!.output_window.last_unit)
+      throw new TextOutputLimitError('{"items":[{"start_unit":', 'max_output_tokens', { output_tokens: 16384 })
+    }
     if (contract?.name === 'script_source_map') {
       const input = inputFor<MapInput>(prompt, mapMarker)
       if (input.output_window.page === 3) {
+        fullWindow = input
         throw new TextOutputLimitError('{"sections":[{"start_unit":', 'max_output_tokens', { output_tokens: 16384 })
       }
     }
@@ -592,6 +613,7 @@ test('directory output limit with no closed item does not continue and keeps ear
   try {
     analyzer.start(id, 'model')
     const failed = await terminal(id)
+    assert.equal(sawRunningShrink, true)
     assert.equal(failed.status, 'failed', failed.error || '')
     assert.equal(failed.completed_chunks, 2)
     assert.ok(failed.sections.length > 0, 'pages saved before the exhausted page stay valid')
@@ -599,49 +621,59 @@ test('directory output limit with no closed item does not continue and keeps ear
     assert.match(failed.failure?.message || '', /已达到模型输出长度上限/)
     assert.equal(JSON.stringify(failed.failure).includes('source_request_unknown'), false)
     assert.equal(failed.error?.includes('source_request_unknown'), false)
-    assert.equal(contracts.includes('script_source_map_page'), false)
+    assert.equal(pageCalls, 1)
     assert.equal(failed.work?.[2]?.output_checkpoint?.pages, undefined)
     assert.equal(failed.work?.[2]?.output_checkpoint?.raw, undefined)
   } finally { await analyzer.close() }
 })
 
-test('a second directory output limit commits newly closed items and does not send a third call', async () => {
-  const id = project('目录续写再次撞额度')
+test('truncated directory output with closed entries continues from the cursor in the same start', async () => {
+  const id = project('目录截断按游标继续')
   let pageCalls = 0
   let firstInput: MapInput | undefined
+  const statuses: string[] = []
   const analyzer = createScriptSourceAnalyzer(async (_id, _model, prompt, contract) => {
     const normalized = normalizationReply(prompt, contract)
     if (normalized) return normalized
     if (contract?.name === 'script_source_map_page') {
       pageCalls++
-      assert.equal(pageCalls, 1, 'the exhausted remainder is not lengthened into another call')
-      const retained = checkpointDirectoryItems(scriptSourceAnalysis(id)!)
-      directoryRemainder(prompt, firstInput!, retained)
-      const next = sourceMapSchema.parse(denseMap(firstInput!)).sections[retained.length]!
-      throw new TextOutputLimitError('{"items":[' + JSON.stringify(next) + ',{"start_unit":1,"title":"仍未闭合', 'max_output_tokens', { output_tokens: 16384 })
+      const state = scriptSourceAnalysis(id)!
+      statuses.push(state.status)
+      assert.equal(state.failure, undefined)
+      assert.equal(state.completed_chunks, 0)
+      assert.deepEqual(state.sections, [])
+      const retained = checkpointDirectoryItems(state)
+      const continuation = directoryRemainder(prompt, firstInput!, retained)
+      if (pageCalls === 1) {
+        assert.equal(retained.length, 1)
+        const next = sourceMapSchema.parse(denseMap(firstInput!)).sections[1]!
+        throw new TextOutputLimitError('{"items":[' + JSON.stringify(next) + ',{"start_unit":1,"title":"仍未闭合', 'max_output_tokens', { output_tokens: 16384 })
+      }
+      assert.equal(pageCalls, 2)
+      assert.equal(retained.length, 2)
+      return continuation.result
     }
     if (contract?.name === 'script_source_map') {
       const input = inputFor<MapInput>(prompt, mapMarker)
       if (input.output_window.page === 1) {
         assert.equal(firstInput, undefined)
         firstInput = input
-        throw new TextOutputLimitError(truncatedDirectory(input), 'max_output_tokens', { output_tokens: 16384 })
+        const sections = denseMap(input).sections
+        assert.ok(sections.length > 2)
+        throw new TextOutputLimitError('{"sections":[' + JSON.stringify(sections[0]) +
+          ',{"start_unit":' + sections[1]!.start_unit + ',"title":"未闭合目录条目', 'max_output_tokens', { output_tokens: 16384 })
       }
     }
     return reply(prompt)
   }, limits)
   try {
     analyzer.start(id, 'model')
-    const failed = await terminal(id)
-    assert.equal(failed.status, 'failed', failed.error || '')
-    assert.equal(pageCalls, 1)
-    assert.equal(failed.completed_chunks, 0)
-    assert.deepEqual(failed.sections, [])
-    assert.equal(failed.failure?.kind, 'output_limit')
-    assert.match(failed.failure?.message || '', /已达到模型输出长度上限/)
-    assert.equal(JSON.stringify(failed.failure).includes('source_request_unknown'), false)
-    assert.equal(checkpointDirectoryItems(failed).length, 3)
-    assert.equal(failed.work![0]!.result, undefined)
-    assert.ok(!JSON.stringify(failed.work![0]!.output_checkpoint).includes('仍未闭合'))
+    const ready = await terminal(id)
+    assertReady(id, ready)
+    assert.deepEqual(statuses, ['running', 'running'])
+    assert.equal(pageCalls, 2)
+    const expectedFirst = resolveSourceSections(sourceMapSchema.parse(denseMap(firstInput!)),
+      workPassages(scriptSourcePassages(content), densePlan[0]!)).sections.map((section, unit_id) => ({ ...section, unit_id }))
+    assert.deepEqual(ready.sections.slice(0, expectedFirst.length), expectedFirst)
   } finally { await analyzer.close() }
 })

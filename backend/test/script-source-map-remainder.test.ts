@@ -65,13 +65,21 @@ test('an output limit with closed entries continues once and omits committed sou
   assert.equal(prompts.filter((_request, index) => index > 0).length, 1)
 })
 
-test('an output limit with no closed entry does not dispatch and stays an output limit', async () => {
+test('an output limit with no closed entry shrinks the source once and stays an output limit', async () => {
   const store = storage()
   const limit = new TextOutputLimitError('{"sections":[{"start_unit":', 'max_output_tokens', { output_tokens: 16384 })
-  let calls = 0
-  await assert.rejects(generateSourceMapOutput(prompt, selected, async () => { calls++; throw limit },
+  const prompts: string[] = []
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async request => { prompts.push(request); throw limit },
     { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue === limit)
-  assert.equal(calls, 1)
+  assert.equal(prompts.length, 2)
+  const marker = '【原文片段】\n'
+  const shrunk = JSON.parse(prompts[1]!.slice(prompts[1]!.lastIndexOf(marker) + marker.length)) as { output_window: { length: number; page: number; first_unit: number } }
+  const windowLength = selected.at(-1)!.offset + selected.at(-1)!.content.length - selected[0]!.offset
+  const firstUnit = selected.flatMap(passage => passage.units)[0]!
+  assert.ok(shrunk.output_window.length > 0 && shrunk.output_window.length < windowLength)
+  assert.equal(shrunk.output_window.page, 1)
+  assert.equal(shrunk.output_window.first_unit, firstUnit.id)
+  assert.equal(prompts[1]!.includes(JSON.stringify(sections)), false)
   assert.equal(store.saved().pages, undefined)
   assert.notEqual((limit as { code?: string }).code, 'source_request_unknown')
   assert.equal(limit.delivery, 'completed')
@@ -90,18 +98,42 @@ test('an output limit whose closed entries already cover the page does not call 
   assert.deepEqual(result.sections, covered)
 })
 
-test('a second output limit commits the new closed entries and does not send a third call', async () => {
+test('a later truncated reply with a new closed entry requests the cursor again and finishes', async () => {
   const store = storage()
-  let calls = 0
-  const limit = new TextOutputLimitError('{"items":[' + JSON.stringify(sections[1]) + ',{"start_unit":1,"title":"仍未闭合', 'max_output_tokens', { output_tokens: 16384 })
-  await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
-    calls++
+  const prompts: string[] = []
+  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    prompts.push(request)
     if (contract!.name === 'script_source_map') throw new TextOutputLimitError(opened(sections.slice(0, 1)), 'length')
     assert.equal(contract!.name, 'script_source_map_page')
+    if (prompts.length === 2) {
+      assert.deepEqual(savedItems(store.saved()), sections.slice(0, 1))
+      throw new TextOutputLimitError('{"items":[' + JSON.stringify(sections[1]) + ',{"start_unit":1,"title":"仍未闭合', 'max_output_tokens', { output_tokens: 16384 })
+    }
+    assert.equal(prompts.length, 3)
+    assert.deepEqual(savedItems(store.saved()), sections.slice(0, 2))
+    assert.equal(store.saved().continuation_floor, facts[1]!.id)
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.ok(request.includes('第三场'))
+    return JSON.stringify({ items: [sections[2]], complete: true })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist })
+  assert.deepEqual(result.sections, sections)
+  assert.equal(prompts.length, 3)
+  assert.equal(store.checkpoint.raw, undefined)
+})
+
+test('a continuation with no new closed entry shrinks once and keeps the committed cursor', async () => {
+  const store = storage()
+  const lengths: number[] = []
+  const limit = new TextOutputLimitError('{"items":[{"start_unit":', 'max_output_tokens', { output_tokens: 16384 })
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(opened(sections.slice(0, 1)), 'length')
+    lengths.push(request.length)
+    assert.equal(request.includes('林舟找到钥匙'), false)
     throw limit
   }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue === limit)
-  assert.equal(calls, 2)
-  assert.deepEqual(savedItems(store.saved()), sections.slice(0, 2))
-  assert.equal(store.saved().continuation_floor, facts[1]!.id)
+  assert.equal(lengths.length, 2)
+  assert.ok(lengths[1]! < lengths[0]!)
+  assert.deepEqual(savedItems(store.saved()), sections.slice(0, 1))
+  assert.equal(store.saved().continuation_floor, facts[0]!.id)
   assert.equal(store.checkpoint.raw, undefined)
 })
