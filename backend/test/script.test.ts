@@ -466,7 +466,6 @@ test('workflow generation authors one document per task, preserves complete depe
         if (workflowStage === 'outline' && workflowOperation === 'create') {
           const types = workflowFixtureTypes(submittedPrompt)
           value.artifacts = value.artifacts.filter((item: { artifact_type: string }) => types.includes(item.artifact_type as any))
-          if (types.includes('synopsis')) value.artifacts = value.artifacts.slice(0, 1)
         }
         reply = JSON.stringify(value)
       }
@@ -483,11 +482,10 @@ test('workflow generation authors one document per task, preserves complete depe
   const project = await call<{ id: string }>('POST', '/api/projects', { name: '借光的人', brief: '改变未来就会失去记忆' })
   const request = { model_id: model.id, mode: 'script', messages: [{ role: 'user', text: '总共3集，每集60秒，先整理大纲' }], generation_options: { episode_count: 3 }, workflow: { stage: 'outline', intent: 'stage_design' } }
   const draft = await call<{ reply: string; draft: { stage: string; scenes: Scene[]; artifacts: typeof outlineArtifacts } }>('POST', `/api/projects/${project.id}/script/director/chat`, request)
-  assert.equal(generationReplies, outlineArtifacts.length, 'each document is authored once by its own task')
-  assert.deepEqual(continuedTypes, [], 'complete single-document responses require no competing continuation')
-  const structurePrompt = generationPrompts.find(prompt => workflowFixtureTypes(prompt).includes('structure'))!
-  assert.ok(structurePrompt.includes(JSON.stringify(outlineArtifacts[0])), 'the complete outline is preserved in dependent authoring input')
-  assert.ok(structurePrompt.includes(JSON.stringify(outlineArtifacts[1])), 'the complete synopsis is preserved in dependent authoring input')
+  assert.equal(generationReplies, 1, 'the outline stage is one body call')
+  assert.deepEqual(continuedTypes, [], 'a complete stage envelope does not continue into per-document blocks')
+  assert.ok(generationPrompts.some(prompt => workflowFixtureTypes(prompt).includes('structure')))
+  assert.ok(generationPrompts.some(prompt => workflowFixtureTypes(prompt).includes('synopsis')))
   assert.equal(draft.draft.stage, 'outline')
   assert.deepEqual(draft.draft.artifacts, outlineArtifacts)
   assert.deepEqual(draft.draft.scenes, [])
@@ -566,7 +564,7 @@ test('design JSON authors individual documents without rewriting dependencies an
     }
     const schema = JSON.stringify(contract.schema)
     for (const type of whole ? [...scriptStageArtifacts.locations, ...scriptStageArtifacts.props] : workflowFixtureTypes(prompt, scriptStageArtifacts[stage])) assert.ok(schema.includes(`"${type}"`), type)
-    const artifacts = attempts === 1 ? complete.slice(0, whole ? 7 : 1) : complete
+    const artifacts = whole ? (attempts === 1 ? complete.slice(0, 7) : complete) : complete
     const result = whole ? { outline: '车站主线', characters: '林：调查员', scenes: [{ heading: '车站', duration: 8 }], artifacts } : { artifacts, scenes: [] }
     return Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] })
   })
@@ -576,11 +574,10 @@ test('design JSON authors individual documents without rewriting dependencies an
     const result = await call<{ draft: { stage: string; episode_number: number; artifacts: ReturnType<typeof artifactsFor>; scenes: Scene[] } }>('POST', `/api/projects/${project.id}/script/director/chat`, {
       model_id: model.id, mode: 'script', workflow: { stage, episode_number: 7 }, messages: [{ role: 'user', text: `整理${stage === 'locations' ? '场景' : '道具'}设计` }],
     })
-    assert.equal(attempts, scriptStageArtifacts[stage].length, 'each design document has one authoring task')
+    assert.equal(attempts, 1, 'each design stage authors every column in one call')
     assert.deepEqual(continuedTypes, [])
-    const dependent = prompts.find(prompt => workflowFixtureTypes(prompt, scriptStageArtifacts[stage]).includes(stage === 'locations' ? 'location_layouts' : 'prop_functions'))!
-    assert.ok(dependent.includes(JSON.stringify(artifactsFor(stage)[0])), 'dependent design tasks receive the exact completed first document')
-    for (const type of workflowFixtureTypes(prompts[0], scriptStageArtifacts[stage])) assert.ok(prompts[0].includes(`${type}（${scriptArtifactLabels[type]}）`))
+    assert.equal(prompts.length, 1)
+    for (const type of scriptStageArtifacts[stage]) assert.ok(prompts[0].includes(`${type}（${scriptArtifactLabels[type]}）`), type)
     assert.equal(result.draft.episode_number, 0)
     assert.deepEqual(result.draft.artifacts, artifactsFor(stage))
     assert.deepEqual((await call<{ script: Script }>('GET', `/api/projects/${project.id}`)).script, before)

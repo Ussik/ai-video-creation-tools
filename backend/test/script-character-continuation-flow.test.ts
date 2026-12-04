@@ -13,7 +13,9 @@ process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { buildApp } = await import('../src/app.js')
 const { db } = await import('../src/infrastructure/database/db.js')
 const { getToolDraft } = await import('../src/modules/script/script-document-tools.js')
-const { scriptDocumentVersion } = await import('../src/modules/script/script-source-versions.js')
+const { scriptDocumentVersion, scriptSourceBeforeNormalization } = await import('../src/modules/script/script-source-versions.js')
+const { scriptSourcePassages } = await import('../src/modules/script/script-source-map.js')
+const { buildEffectiveManuscript, saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
 assert.ok(db.name.startsWith(testData), 'HTTP continuation regression must use an isolated database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(testData, { recursive: true, force: true }) })
@@ -38,11 +40,8 @@ test('HTTP character task recovers truncated output directly from the manuscript
   const retainedCharacters = { artifact_type: 'characters', title: '人物小传', content: '## 林舟\n成年修锁匠，穿旧青布外套，说话先问证据。他为查清父亲旧屋失火返乡，习惯独自承担责任；最终接受阿禾的独立判断，留乡修复旧屋。铜钥匙只用于开锁。\n\n' +
     '## 阿禾\n成年守夜人，服装便于夜间巡查，记事准确，遇到不确定的信息会明确拒绝猜测。她保管铜钥匙并主动拿出守夜记录，最终归还钥匙，与林舟成为平等盟友，二人没有恋爱关系。\n\n' +
     '## 老陈\n年长守门人，曾为保护孩子隐瞒故障记录。他的阻拦来自羞愧与保护欲；真相公开后承认隐瞒，与林舟和阿禾解除误会。' }
-  const first = { id: 'relationship:林舟:阿禾', title: '人物关系', content: '## 林舟与阿禾\n第1集由钥匙保管约定建立有限信任。阿禾坚持只提供有证据的事实，第2集主动出示守夜记录并归还铜钥匙；林舟接受她的判断，双方成为没有恋爱关系的平等盟友。', scenes: [] }
-  const second = { id: 'relationship:林舟:老陈', title: first.title, content: '## 林舟与老陈\n第1集因进入旧屋受阻产生对立。第2集记录证实老陈并非纵火者，老陈承认隐瞒，林舟理解其保护孩子的动机，两人解除误会并修复旧屋。', scenes: [] }
-  const incompleteMarker = '未闭合关系正文不得进入草稿'
+  const relationships = { artifact_type: 'relationships', title: '人物关系', content: '## 林舟与阿禾\n第1集由钥匙保管约定建立有限信任。阿禾坚持只提供有证据的事实，第2集主动出示守夜记录并归还铜钥匙；林舟接受她的判断，双方成为没有恋爱关系的平等盟友。\n\n## 林舟与老陈\n第1集因进入旧屋受阻产生对立。第2集记录证实老陈并非纵火者，老陈承认隐瞒，林舟理解其保护孩子的动机，两人解除误会并修复旧屋。' }
   let analysisCalls = 0, writerCalls = 0, reviewCalls = 0
-  const modelReply = (content: string, finish_reason = 'stop') => Response.json({ choices: [{ message: { content }, finish_reason }] })
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     assert.match(String(url), /^https:\/\/character-continuation\.invalid\//)
     const body = JSON.parse(String(init?.body))
@@ -51,52 +50,30 @@ test('HTTP character task recovers truncated output directly from the manuscript
     if (analysis) { analysisCalls++; assert.fail('the task must not analyze the uploaded original') }
     if (draftCompletenessFixtureResponse(init)) { reviewCalls++; assert.fail('the task must not add an original semantic-review loop') }
     writerCalls++
-    assert.ok(prompt.includes(JSON.stringify(sourceText)), 'each generation round keeps the full original manuscript')
-    assert.ok(prompt.includes(JSON.stringify(creatorRequest)), 'each generation round keeps exact creator requirements')
-    assert.ok(!prompt.includes(incompleteMarker), 'an unfinished block is never fed back as preserved prose')
+    assert.equal(writerCalls, 1, 'a new character stage is one body call')
+    assert.ok(prompt.includes(JSON.stringify(sourceText)), 'the stage call keeps the full original manuscript')
+    assert.ok(prompt.includes(JSON.stringify(creatorRequest)), 'the stage call keeps exact creator requirements')
     const contract = body.response_format.json_schema
-    if (writerCalls === 1) {
-      assert.equal(contract.name, 'workflow_draft')
-      const artifacts = contract.schema.properties.artifacts
-      const type = artifacts.items.properties.artifact_type
-      assert.deepEqual(type.enum || [type.const], ['characters'], 'the first model subtask authors only character biographies')
-      assert.equal(artifacts.maxItems, 1)
-      return modelReply(JSON.stringify({ artifacts: [retainedCharacters], scenes: [] }))
-    }
-    assert.ok(prompt.includes(JSON.stringify(retainedCharacters)), 'the relationship subtask and every continuation receive the completed character document verbatim')
-    if (writerCalls === 2) {
-      assert.equal(contract.name, 'workflow_draft')
-      const artifacts = contract.schema.properties.artifacts
-      const type = artifacts.items.properties.artifact_type
-      assert.deepEqual(type.enum || [type.const], ['relationships'], 'the second model subtask authors only character relationships')
-      assert.equal(artifacts.maxItems, 1)
-      return modelReply('{"artifacts":[{"artifact_type":"relationships","title":"人物关系","content":"' + incompleteMarker, 'length')
-    }
-    assert.equal(contract.name, 'script_stage_blocks')
-    const blocks = contract.schema.properties.blocks
-    assert.equal(blocks.items.properties.scenes.maxItems, 0, 'relationship blocks cannot request episode scenes')
-    if (writerCalls === 3) {
-      assert.equal(blocks.maxItems, 200)
-      return modelReply('{"blocks":[{"id":"relationships:all","title":"人物关系","content":"' + incompleteMarker.repeat(2000), 'length')
-    }
-    if (writerCalls === 4) {
-      assert.equal(blocks.maxItems, 1, 'a truncated first block focuses the next native schema')
-      assert.match(prompt, /本轮至多返回一个尚未完成的最小完整语义单元/)
-      return modelReply(JSON.stringify({ blocks: [first], complete: false }))
-    }
-    assert.equal(writerCalls, 5, 'a completed block prevents another identical stalled request')
-    assert.equal(blocks.maxItems, 200, 'successful focused progress restores batching')
-    assert.ok(prompt.includes(JSON.stringify(first)), 'the next round receives the accepted relationship block verbatim')
-    return modelReply(JSON.stringify({ blocks: [second], complete: true }))
+    assert.equal(contract.name, 'workflow_draft')
+    const artifacts = contract.schema.properties.artifacts
+    const type = artifacts.items.properties.artifact_type
+    assert.deepEqual(type.enum || [type.const], ['characters', 'relationships'])
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ artifacts: [retainedCharacters, relationships], scenes: [] }) }, finish_reason: 'stop' }] })
   })
 
   const boundary = 'character-continuation-source'
-  const uploaded = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/source?model_id=${model.id}`,
+  const uploaded = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/source`,
     headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
     payload: Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="story.md"\r\nContent-Type: text/plain\r\n\r\n${sourceText}\r\n--${boundary}--\r\n`) })
   assert.equal(uploaded.statusCode, 200, uploaded.body)
-  const source: ScriptSourceDocument = uploaded.json()
-  assert.equal(source.analysis, null)
+  const stored = scriptSourceBeforeNormalization(project.id)!
+  const passages = scriptSourcePassages(stored.content)
+  const units = passages.flatMap(passage => passage.units)
+  saveEffectiveManuscript(stored, buildEffectiveManuscript(stored.content, passages, [{
+    first_unit: 0, last_unit: units.at(-1)!.id, kind: 'other', speaker: null, scene_start: false, episode_number: null,
+  }]))
+  const source: ScriptSourceDocument = await call('GET', `/api/projects/${project.id}/script/source`)
+  assert.equal(source.analysis ?? null, null)
   assert.equal(source.content, sourceText)
   assert.equal(analysisCalls, 0)
   await call('PUT', `/api/projects/${project.id}/script/director/draft`, { stage: 'outline', source_version: scriptDocumentVersion(source),
@@ -111,14 +88,13 @@ test('HTTP character task recovers truncated output directly from the manuscript
   } })
   assert.equal(response.statusCode, 200, response.body)
   const result = response.json()
-  assert.equal(writerCalls, 5)
+  assert.equal(writerCalls, 1)
   assert.equal(reviewCalls, 0)
   assert.equal(analysisCalls, 0, 'a missing analysis pack must never be filled implicitly')
   assert.equal(result.tool_draft.status, 'pending')
   assert.deepEqual(result.tool_draft.documents.map((document: { artifact_type: string }) => document.artifact_type), ['characters', 'relationships'])
   assert.equal(result.tool_draft.documents[0].content, retainedCharacters.content)
-  assert.equal(result.tool_draft.documents[1].content, first.content + '\n\n' + second.content)
-  assert.ok(!JSON.stringify(result.tool_draft).includes(incompleteMarker))
+  assert.equal(result.tool_draft.documents[1].content, relationships.content)
   assert.deepEqual((await call('GET', `/api/projects/${project.id}`)).script, before, 'previewing the complete draft cannot write characters or replace the outline')
   const afterSource: ScriptSourceDocument = await call('GET', `/api/projects/${project.id}/script/source`)
   assert.equal(afterSource.content, sourceText)

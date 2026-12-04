@@ -50,6 +50,8 @@ test('uploaded source supports all saved stages through episode one without auto
     assert.match(String(url), /^https:\/\/no-review\.invalid\//)
     const body = JSON.parse(String(init?.body)), contract = body.response_format?.json_schema
     calls.push(contract?.name || 'unstructured')
+    if (contract?.name === 'script_location_extract') return Response.json({ choices: [{ message: { content: JSON.stringify({ locations: [] }), finish_reason: 'stop' } }] })
+    if (contract?.name === 'script_prop_extract') return Response.json({ choices: [{ message: { content: JSON.stringify({ props: [] }), finish_reason: 'stop' } }] })
     assert.equal(contract?.name, 'workflow_draft', 'ordinary creation must never dispatch audit/repair/recheck')
     const prompt: string = body.messages[0].content
     assert.ok(prompt.includes(JSON.stringify(content).slice(1, -1)), 'authoring still receives the original manuscript')
@@ -77,7 +79,8 @@ test('uploaded source supports all saved stages through episode one without auto
   assert.deepEqual(pendingScriptDraft(project.id), historical, 'historical audit candidates are preserved without blocking any production stage')
   assert.equal(final.script.artifacts.length, Object.values(scriptStageArtifacts).flat().length)
   assert.equal(final.script.scenes.length, 1); assert.equal(final.script.scenes[0].episode_number, 1)
-  assert.equal(calls.length, Object.values(scriptStageArtifacts).flat().length)
+  assert.deepEqual(calls, ['workflow_draft', 'workflow_draft', 'script_location_extract', 'workflow_draft', 'script_prop_extract', 'workflow_draft', 'workflow_draft'],
+    'each stage is one body call; locations and props add one inventory extraction')
   assert.deepEqual((await api('GET', `/api/projects/${project.id}/script/source`)).analysis.story, source.analysis.story)
   assert.equal((await api('GET', `/api/projects/${project.id}/script/source`)).content, content)
 })

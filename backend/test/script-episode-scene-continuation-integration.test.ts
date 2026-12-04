@@ -46,18 +46,15 @@ async function fixture(auto = false) {
   return { project, model, formal }
 }
 
-test('successful model responses missing episode scenes continue in the same request and preserve the complete preview', { timeout: 30000 }, async t => {
+test('one episode envelope carries the script and its scenes, and a missing scene list stops', { timeout: 30000 }, async t => {
   for (const auto of [false, true]) for (const explicitContract of [false, true]) for (const useTools of [true, false]) for (const omitted of auto ? [true] : [false, true]) {
-    await t.test(`${auto ? 'auto capacity' : 'legacy fixed65536'} / ${explicitContract ? 'stream, explicit' : 'JSON, legacy'} contract / ${useTools ? 'tool' : 'JSON'} draft / scenes ${omitted ? 'omitted' : 'empty'}`, async t => {
+    await t.test(`${auto ? 'auto capacity' : 'legacy fixed65536'} / ${explicitContract ? 'stream, explicit' : 'JSON, legacy'} contract / ${useTools ? 'tool' : 'JSON'} draft / scenes ${omitted ? 'omitted' : 'present'}`, async t => {
       const f = await fixture(auto), before = f.formal(), generationNames: string[] = []
       let reviews = 0
       t.mock.method(globalThis, 'fetch', async (url, init) => {
         assert.match(String(url), /episode-scenes-fixture\.invalid/)
         const review = draftCompletenessFixtureResponse(init)
-        if (review) {
-          if (auto) assert.equal(JSON.parse(String(init?.body)).max_output_tokens, 32768, 'review receives its actual automatic request budget')
-          reviews++; return review
-        }
+        if (review) { reviews++; return review }
         const body = JSON.parse(String(init?.body)), prompt = body.input as string
         assert.equal(body.max_output_tokens, auto ? 40000 : 65536, 'generation uses the actual request budget and preserves fixed65536')
         if (prompt.includes('本次独立调用只理解创作者意图')) return Response.json({ output_text: JSON.stringify({
@@ -67,83 +64,59 @@ test('successful model responses missing episode scenes continue in the same req
         }) })
         const name = body.text.format.name as string
         generationNames.push(name)
-        if (generationNames.length === 1) {
-          assert.equal(name, 'workflow_draft')
-          assert.ok(body.text.format.schema.required.includes('scenes'), 'episode wire schema requires scenes')
-          assert.equal(body.text.format.schema.properties.scenes.minItems, 1)
-          return Response.json({ output_text: JSON.stringify({ artifacts, ...(omitted ? {} : { scenes: [] }) }) })
-        }
-        assert.equal(generationNames.length, 2, 'no whole-document retry or unbounded repair')
-        assert.equal(name, 'script_stage_blocks')
-        assert.match(prompt, /正文文档已完整，保持正文不变/)
-        assert.ok(prompt.includes(artifacts[0]!.content) || prompt.includes(JSON.stringify(artifacts[0]!.content).slice(1, -1)), 'the scene continuation receives the preserved full prose')
-        assert.deepEqual(f.formal(), before, 'continuing scenes cannot write accepted data')
-        return Response.json({ output_text: JSON.stringify({ blocks: [{ id: 'scene:1', title: '院中归还', content: '', scenes: [scene] }], complete: true }) })
+        assert.equal(name, 'workflow_draft')
+        assert.equal(generationNames.length, 1, 'a fresh episode does not continue into another body call')
+        assert.ok(body.text.format.schema.required.includes('scenes'), 'episode wire schema requires scenes')
+        assert.equal(body.text.format.schema.properties.scenes.minItems, 1)
+        return Response.json({ output_text: JSON.stringify(omitted ? { artifacts } : { artifacts, scenes: [scene] }) })
       })
       const workflow = { stage: 'episode', scope: 'episode', episode_number: 1,
         ...(explicitContract ? { intent: 'stage_design', artifact_types: ['episode_script'] } : {}) }
       const response = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/chat${explicitContract ? '/stream' : ''}`,
         payload: { model_id: f.model.id, mode: 'script', use_tools: useTools, workflow,
           messages: [{ role: 'user', text: '按已确认资料生成第1集完整剧本及对应分场，先给我预览，不保存。' }] } })
+      assert.deepEqual(generationNames, ['workflow_draft'])
+      assert.equal(reviews, 0, 'the stage route does not add a quality-review model call')
+      assert.deepEqual(f.formal(), before, 'preview cannot write accepted documents, scenes or source')
+      if (omitted) {
+        assert.match(explicitContract ? response.body : response.body, /分场/)
+        if (!explicitContract) assert.ok(response.statusCode >= 400, response.body)
+        return
+      }
       assert.equal(response.statusCode, 200, response.body)
       const generated = explicitContract
         ? response.body.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6))).find(event => event.type === 'done')
         : response.json()
       assert.ok(generated, response.body)
-      assert.deepEqual(generationNames, ['workflow_draft', 'script_stage_blocks'])
-      assert.equal(reviews, 1, 'the completed candidate still passes the independent review')
       const draft = useTools ? generated.tool_draft?.workflow : generated.draft
       assert.ok(draft, response.body)
       assert.deepEqual(draft.artifacts, artifacts, 'original title and prose remain unchanged')
-      assert.deepEqual(draft.scenes, [scene], 'only the missing scenes are appended')
+      assert.deepEqual(draft.scenes, [scene])
       if (useTools) assert.equal(generated.tool_draft.status, 'pending')
-      assert.deepEqual(f.formal(), before, 'preview and independent review cannot write accepted documents, scenes or source')
     })
   }
 })
 
-test('a failed scene-only request retains the episode checkpoint and the real route resumes without regenerating prose', async t => {
+test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {
   for (const useTools of [true, false]) await t.test(useTools ? 'tool draft' : 'JSON draft', async t => {
     const f = await fixture(), before = f.formal(), contracts: string[] = []
-    let failSceneRequest = true, reviews = 0
     t.mock.method(globalThis, 'fetch', async (url, init) => {
       assert.match(String(url), /episode-scenes-fixture\.invalid/)
-      const review = draftCompletenessFixtureResponse(init)
-      if (review) { reviews++; return review }
       const body = JSON.parse(String(init?.body)), name = body.text.format.name as string
       contracts.push(name)
-      if (name === 'workflow_draft') {
-        assert.equal(contracts.length, 1, 'an explicit resume cannot regenerate the retained episode')
-        return Response.json({ output_text: JSON.stringify({ artifacts, scenes: [] }) })
-      }
-      assert.equal(name, 'script_stage_blocks')
-      assert.match(body.input, /模式：scenes/)
-      if (failSceneRequest) return Response.json({ error: { type: 'invalid_request_error', message: '离线补场故障' } }, { status: 400 })
-      return Response.json({ output_text: JSON.stringify({ blocks: [{ id: 'scene:1', title: '院中归还', content: '', scenes: [scene] }], complete: true }) })
+      assert.equal(name, 'workflow_draft')
+      return Response.json({ output_text: JSON.stringify({ artifacts, scenes: [] }) })
     })
     const payload = { model_id: f.model.id, mode: 'script', use_tools: useTools,
       workflow: { stage: 'episode', scope: 'episode', episode_number: 1, intent: 'stage_design', artifact_types: ['episode_script'] },
       messages: [{ role: 'user', text: '生成第1集完整正文和分场，先给我预览。' }] }
-    const url = `/api/projects/${f.project.id}/script/director/chat`
-    const failed = await app.inject({ method: 'POST', url, payload })
+    const failed = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/chat`, payload })
     assert.ok(failed.statusCode >= 400, failed.body)
-    assert.match(failed.body, /离线补场故障/)
-    assert.deepEqual(contracts, ['workflow_draft', 'script_stage_blocks'])
-    assert.equal(reviews, 0, 'an incomplete scene delivery cannot reach review or publish a candidate')
+    assert.match(failed.body, /分场/)
+    assert.deepEqual(contracts, ['workflow_draft'])
+    assert.equal(JSON.parse(failed.body).code, 'stage_partial_documents')
     const checkpoints = all<{ payload: string }>('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', f.project.id)
-    assert.equal(checkpoints.length, 1)
-    const retained = JSON.parse(checkpoints[0]!.payload).steps['work:episode:episode/draft:stream:state'].value
-    assert.deepEqual(retained.artifacts, artifacts)
-    assert.deepEqual(retained.scenes, [])
-    assert.equal(retained.mode, 'scenes')
-    assert.deepEqual(f.formal(), before)
-    failSceneRequest = false
-    const resumed = await api('POST', url, payload)
-    assert.deepEqual(contracts, ['workflow_draft', 'script_stage_blocks', 'script_stage_blocks'])
-    assert.equal(reviews, 1)
-    const draft = useTools ? resumed.tool_draft.workflow : resumed.draft
-    assert.deepEqual(draft.artifacts, artifacts)
-    assert.deepEqual(draft.scenes, [scene])
+    for (const row of checkpoints) assert.equal(JSON.parse(row.payload).steps['work:episode:episode/draft:stream:state'], undefined)
     assert.deepEqual(f.formal(), before)
   })
 })

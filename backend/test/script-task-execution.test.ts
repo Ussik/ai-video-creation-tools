@@ -24,34 +24,31 @@ function workspace() {
     snapshot: () => structuredClone(checkpoint),
   }
 }
+function keepDocumentScheduler(steps: ReturnType<typeof createGenerationSteps>) {
+  steps.retain('work:outline:story/draft', '旧分组', { stale: true }, { note: 'document scheduler' }, value => value)
+}
 
 test('fresh writers retain every source, requirement and dependency byte while separating facts from examples and draft designs', async () => {
   const source = '早期规划：第5集扛三箱。\n已写正文第5集：救小九；对白：“跟我走。”\n'
   const taskText = `技能合成示例：共享厨房。\n当前有效稿完整原文：\n${JSON.stringify(source)}\n创作者要求：无瓶颈；保持已写正文。`
   const selected = workflowRequest.parse({ ...request, artifact_types: ['outline', 'world', 'constraints'] })
-  const dependencies = new Map<string, string>()
   let calls = 0
   const draft = await executeScriptWorkPlan({ request: selected, steps: createGenerationSteps(),
     contextSource: { content: source, version: 'source-v1' },
-    prompt: (task, supplied) => { dependencies.set(task.id, JSON.stringify(supplied)); return taskText },
+    prompt: () => taskText,
     generate: task => async text => {
       calls++
+      assert.deepEqual(task.artifact_types, ['outline', 'world', 'constraints'])
       assert.ok(text.includes(taskText), 'task, source and skill bytes are preserved instead of being summarized or filtered')
       const boundary = text.indexOf('【本轮资料与写作边界】')
       assert.ok(boundary > taskText.length)
-      if (task.artifact_types[0] === 'constraints') {
-        const dependencyBytes = dependencies.get(task.id)!
-        assert.ok(text.includes(dependencyBytes), 'complete dependency prose and metadata stay intact')
-        assert.ok(text.indexOf(dependencyBytes) < boundary, 'the active writing boundaries follow all dependency prose')
-        assert.match(text, /依赖候选尚待独立复核及创作者确认/)
-      }
       assert.match(text, /已写正文的具体事实优先/)
       assert.match(text, /保留正文已有事件、对白、集数和先后关系/)
       assert.match(text, /合成示例[\s\S]*不构成本剧事实/)
       assert.match(text, /补齐原稿未说明的新虚构细节，无需每项都已有原文依据/)
       return result(task)
     } })
-  assert.equal(calls, 3, 'fact boundaries do not add model calls')
+  assert.equal(calls, 1, 'one stage sends one body call')
   assert.deepEqual(draft.artifacts.map(item => item.artifact_type), ['outline', 'world', 'constraints'])
 
   await executeScriptWorkPlan({ request: workflowRequest.parse({ stage: 'outline', intent: 'source_outline', artifact_types: ['outline'] }),
@@ -161,37 +158,25 @@ test('preserved and migrated documents are reused without inventing authoring ti
   }
 })
 
-test('full design follows narrative dependencies while independent world and narrative tasks run together', { timeout: 5000 }, async () => {
-  const narrativeStarted = deferred(), worldStarted = deferred(), release = deferred()
-  const succeeded = new Set<string>()
-  const dependencyInputs = new Map<string, string[]>()
+test('full design authors every column in one body call while the plan still lists each document', async () => {
   const plan = scriptWorkPlan(request)
-  const running = executeScriptWorkPlan({ request, steps: createGenerationSteps(),
+  let calls = 0
+  const draft = await executeScriptWorkPlan({ request, steps: createGenerationSteps(),
     prompt: (task, dependencies) => {
-      assert.ok(task.depends_on.every(id => succeeded.has(id)), `${task.id} must wait for every declared dependency`)
-      dependencyInputs.set(task.id, dependencies.flatMap(draft => draft.artifacts.map(item => item.artifact_type)))
+      if (task.id === 'outline:stage') assert.deepEqual(task.artifact_types, [...scriptStageArtifacts.outline])
       return prompt(task, dependencies)
     },
-    generate: task => async () => {
-      if (task.id === 'outline:synopsis') { narrativeStarted.resolve(); await release.promise }
-      if (task.id === 'outline:world') { worldStarted.resolve(); await release.promise }
-      return result(task)
-    },
-    onTask: (task, status) => { if (status === 'succeeded') succeeded.add(task.id) },
+    generate: task => async () => { calls++; assert.equal(task.id, 'outline:stage'); return result(task) },
   })
-  await Promise.all([narrativeStarted.promise, worldStarted.promise])
-  assert.deepEqual([...succeeded], ['outline:outline'], 'both independent tasks start before either one completes')
-  release.resolve()
-  const draft = await running
+  assert.equal(calls, 1)
   assert.deepEqual(plan.map(task => task.id), scriptStageArtifacts.outline.map(type => `outline:${type}`))
-  assert.ok(plan.every(task => task.artifact_types.length === 1))
-  assert.deepEqual(dependencyInputs.get('outline:hooks'), ['outline', 'synopsis', 'world', 'structure', 'constraints'])
-  assert.deepEqual(dependencyInputs.get('outline:episode_outline'), ['outline', 'synopsis', 'world', 'structure', 'constraints', 'hooks', 'foreshadowing', 'reversals'])
+  assert.ok(plan.every(task => task.artifact_types.length === 1 && task.depends_on.every(id => plan.some(item => item.id === id))))
   assert.deepEqual(draft.artifacts.map(item => item.artifact_type), [...scriptStageArtifacts.outline])
 })
 
 test('a failed branch retains its successful sibling and resume calls only unfinished model work', { timeout: 5000 }, async () => {
   const state = workspace(), narrativeGate = deferred(), worldFailed = deferred()
+  keepDocumentScheduler(state.runner())
   const calls = new Map<string, number>()
   let failWorld = true
   const generate = (task: ScriptWorkTask) => async () => {
@@ -231,17 +216,20 @@ test('changed dependency output invalidates affected descendants even with other
     },
   })
   await executeScriptWorkPlan(options())
+  assert.equal(calls.get('outline:stage'), 1, 'a fresh stage is one body call')
   revision = '已明确新转折'
   await executeScriptWorkPlan(options())
-  assert.equal(calls.get('outline:outline'), 1, 'the upstream story is unchanged')
-  assert.equal(calls.get('outline:world'), 1, 'the independent world branch is unchanged')
-  assert.equal(calls.get('outline:synopsis'), 2)
-  assert.equal(calls.get('outline:hooks'), 2, 'payoffs must use the revised narrative')
-  assert.equal(calls.get('outline:episode_outline'), 2, 'episodes must use the revised narrative and payoffs')
+  assert.equal(calls.get('outline:stage'), 1, 'matching checkpoints stay on the document scheduler')
+  assert.equal(calls.get('outline:outline'), undefined, 'the upstream story is unchanged')
+  assert.equal(calls.get('outline:world'), undefined, 'the independent world branch is unchanged')
+  assert.equal(calls.get('outline:synopsis'), 1)
+  assert.equal(calls.get('outline:hooks'), 1, 'payoffs must use the revised narrative')
+  assert.equal(calls.get('outline:episode_outline'), 1, 'episodes must use the revised narrative and payoffs')
 })
 
 test('changed dependencies also invalidate unfinished continuation prose from the earlier dependency version', async () => {
   const state = workspace()
+  keepDocumentScheduler(state.runner())
   let revision = '旧转折'
   const payoffsContracts: string[] = []
   const options = () => ({ request, steps: state.runner(),
@@ -290,6 +278,7 @@ test('scoped continuation and evidence checkpoints cannot read, overwrite or for
 
 test('parallel truncated task streams resume their own retained documents without cross-task contamination', async () => {
   const state = workspace(), initialCalls = new Map<string, number>(), continuationTargets: string[] = []
+  keepDocumentScheduler(state.runner())
   let interrupted = true
   const generate = (task: ScriptWorkTask) => async (text: string, contract?: { name: string }, onPartial?: (raw: string) => void) => {
     if (task.id === 'outline:synopsis' || task.id === 'outline:world') {
@@ -327,6 +316,7 @@ test('parallel truncated task streams resume their own retained documents withou
 
 test('onTask exposes each complete result before a later failure and those previews survive restart', async () => {
   const state = workspace(), previews = new Map<string, WorkflowDraft>(), events: string[] = []
+  keepDocumentScheduler(state.runner())
   await assert.rejects(executeScriptWorkPlan({ request, steps: state.runner(), prompt,
     generate: task => async () => {
       if (task.id === 'outline:episode_outline') {
@@ -343,7 +333,7 @@ test('onTask exposes each complete result before a later failure and those previ
   assert.equal(previews.size, 8)
   assert.equal([...previews.values()].flatMap(draft => draft.artifacts).length, 8)
   assert.equal(events.at(-1), 'outline:episode_outline:failed')
-  assert.equal(Object.keys(state.snapshot().steps).filter(key => key.endsWith('/draft')).length, 8)
+  assert.equal(Object.keys(state.snapshot().steps).filter(key => key.startsWith('work:document:') && key.endsWith('/draft')).length, 8)
   const restoredPreviews: string[] = []
   let modelCalls = 0
   await executeScriptWorkPlan({ request, steps: state.runner(), prompt,
@@ -380,6 +370,7 @@ test('supplementing a design preserves existing titles and prose while generatin
 
 test('supplement recovery retains exact accepted bytes in cached partial groups and their later dependencies', async () => {
   const state = workspace()
+  keepDocumentScheduler(state.runner())
   const preserved = [
     { artifact_type: 'outline' as const, title: '原有主线  ', content: '\n林舟返乡，调查旧约，归还钥匙。\n  ' },
     { artifact_type: 'synopsis' as const, title: '原有故事简述\t', content: '  林舟先返乡，再调查，最后归还钥匙。\n' },
@@ -423,7 +414,9 @@ test('a fully saved design needs no model calls and republishes every retained d
 
 test('a ready dependent fills a free slot before an unrelated slow branch completes', { timeout: 5000 }, async () => {
   const worldStarted = deferred(), structureStarted = deferred(), releaseWorld = deferred()
-  const running = executeScriptWorkPlan({ request, steps: createGenerationSteps(), prompt,
+  const steps = createGenerationSteps()
+  keepDocumentScheduler(steps)
+  const running = executeScriptWorkPlan({ request, steps, prompt,
     generate: task => async () => {
       if (task.id === 'outline:world') { worldStarted.resolve(); await releaseWorld.promise }
       if (task.id === 'outline:structure') structureStarted.resolve()

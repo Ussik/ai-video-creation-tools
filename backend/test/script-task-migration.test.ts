@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { scriptArtifactLabels, scriptStageArtifacts, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
+import { TextProviderError } from '../src/infrastructure/providers/text-errors.js'
 import { scriptTaskAcceptance } from '@video-studio/shared/script/script-task-contract'
 import { createGenerationSteps, type GenerationSteps } from '../src/modules/script/script-generation-steps.js'
 import { executeScriptWorkPlan, retainedLegacyStageWork, scriptWorkPlan, type ScriptWorkTask } from '../src/modules/script/script-task-execution.js'
@@ -28,20 +29,20 @@ function legacyGroup(steps: GenerationSteps, id: string, types: StageArtifactTyp
   return draft
 }
 
-test('every project stage authors each document separately and keeps episodes and scenes atomic', async () => {
+test('every project stage authors its columns in one body call and keeps episodes and scenes atomic', async () => {
   for (const stage of ['outline', 'characters', 'locations', 'props'] as const) {
     const selected = workflowRequest.parse({ stage, intent: 'stage_design' })
-    const plan = scriptWorkPlan(selected), calls: string[] = []
+    const plan = scriptWorkPlan(selected)
     assert.equal(plan.length, scriptStageArtifacts[stage].length)
     assert.ok(plan.every(task => task.artifact_types.length === 1))
+    const seen: StageArtifactType[][] = []
     const draft = await executeScriptWorkPlan({ request: selected, steps: createGenerationSteps(), prompt,
-      generate: task => async text => {
-        calls.push(task.artifact_types[0]!)
-        if (task.artifact_types[0] === 'relationships') assert.ok(text.includes(artifact('characters').content))
+      generate: task => async () => {
+        seen.push([...task.artifact_types])
         return result(task)
       } })
     assert.deepEqual(draft.artifacts.map(item => item.artifact_type), [...scriptStageArtifacts[stage]])
-    assert.equal(calls.length, plan.length)
+    assert.deepEqual(seen, [[...scriptStageArtifacts[stage]]], 'a fresh stage sends one body call for every column')
   }
   const episode = workflowRequest.parse({ stage: 'episode', episode_number: 3 })
   assert.deepEqual(scriptWorkPlan(episode).map(task => task.id), ['episode:episode'])
@@ -71,7 +72,7 @@ test('old grouped artifacts and semantic blocks survive migration, a later failu
         assert.ok(text.includes(block.content))
         return JSON.stringify({ blocks: [{ id: 'structure:remaining', title: block.title, content: '未完成分段的新正文。', scenes: [] }], complete: true })
       }
-      if (type === 'hooks' && failHooks) throw new Error('后续钩子暂不可用')
+      if (type === 'hooks' && failHooks) throw Object.assign(new TextProviderError('后续钩子暂不可用', false), { delivery: 'rejected' as const })
       return result(task)
     } })
   await assert.rejects(run(), /后续钩子暂不可用/)
