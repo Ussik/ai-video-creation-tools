@@ -217,7 +217,7 @@ test('typed and intent-selected episodes use structured redesign with full sourc
     assert.equal(done.tool_draft.documents[0].id, source.id)
     assert.equal(intentCalls, typed ? 0 : 1, 'typed targets bypass reinterpretation in both transports')
     assert.equal(turns, 1, 'one controlled writing request replaces read/decide/write model rounds')
-    assert.equal(reviews, 1, 'the complete redesigned episode still receives an independent audit')
+    assert.equal(reviews, 0, 'a complete stage envelope is previewed without a separate quality-review model call')
     assert.equal(one('SELECT * FROM script_generation_checkpoints WHERE project_id=?', project.id), undefined)
     assert.deepEqual(script(), before)
     assert.deepEqual(references(), originalReferences)
@@ -254,7 +254,7 @@ test('redesign context keeps global settings, previous episode, complete uploade
     const analysis = await analyzer.ensure(project.id, model.id).finally(() => analyzer.close())
     assert.ok(analysis)
     assert.equal(analysis.source_version, scriptSourceVersion(uploaded))
-    assert.equal(analysis.quality?.status, 'passed', 'the real analyzer establishes the current quality proof before testing redesign context')
+    assert.equal(analysis.status, 'ready', 'source preparation finishes before the redesign context is tested')
     const before = script(), userMarker = `创作者原始要求_${project.id}`, assistantMarker = `导演历史原文_${project.id}`
     const redesigned = { artifacts: [{ artifact_type: 'episode_script', title: '第二集新设计', content: '第二集完整新正文，揭示车站钥匙的归属。' }],
       scenes: [{ source_scene_id: scene.id, heading: scene.heading, location: scene.location, time_of_day: scene.time_of_day, characters: scene.characters,
@@ -328,20 +328,14 @@ test('intent-selected episode redesign resumes with an explicit workflow and ret
     if (completenessReply) { reviews++; return completenessReply }
     assert.ok(prompt.includes(source.content))
     for (const scene of sources) assert.ok(prompt.includes(scene.id))
-    if (contract === 'workflow_draft') {
-      writes++
-      assert.equal(writes, 1, 'a partially received candidate cannot be replaced with a second full candidate')
+    assert.equal(contract, 'workflow_draft')
+    writes++
+    if (writes === 1) {
       const partial = '{"artifacts":' + JSON.stringify(request.artifacts) + ',"scenes":['
         + request.scenes.slice(0, 2).map(scene => JSON.stringify(scene)).join(',') + ',{"heading":"DISCONNECTED_TAIL'
       return sse([{ type: 'response.output_text.delta', delta: partial }])
     }
-    assert.equal(contract, 'script_stage_blocks')
-    assert.match(prompt, /模式：scenes/)
-    assert.ok(prompt.includes(request.artifacts[0].content))
-    assert.ok(!prompt.includes('DISCONNECTED_TAIL'))
-    const raw = JSON.stringify({ blocks: request.scenes.slice(2).map((scene, index) => ({
-      id: `remaining-scene:${index + 2}`, title: request.artifacts[0].title, content: '', scenes: [scene],
-    })), complete: true })
+    const raw = JSON.stringify({ artifacts: request.artifacts, scenes: request.scenes })
     return sse([{ type: 'response.output_text.delta', delta: raw }, { type: 'response.completed', response: { status: 'completed', output_text: raw } }])
   })
   const payload = { model_id: model.id, mode: 'script', use_tools: true, messages: [{ role: 'user', text: '重新设计第一集，保留所有已有场次和原有镜头引用' }] }
@@ -358,16 +352,14 @@ test('intent-selected episode redesign resumes with an explicit workflow and ret
   assert.equal(writes, 1); assert.equal(reviews, 0)
   assert.equal(getToolDraft(project.id), null)
   const checkpoint = JSON.parse(one<{ payload: string }>('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', project.id)!.payload)
-  const streamState = checkpoint.steps['work:episode:episode/draft:stream:state']
-  assert.ok(streamState, 'continuation belongs to the individual episode work item')
-  assert.deepEqual(streamState.value.artifacts, request.artifacts)
-  assert.deepEqual(streamState.value.scenes, request.scenes.slice(0, 2))
+  assert.equal(checkpoint.steps['work:episode:episode/draft:stream:state'], undefined, 'a truncated stage envelope does not become a per-document continuation')
+  assert.ok(!contracts.includes('script_stage_blocks'))
   assert.ok(!JSON.stringify(checkpoint).includes('DISCONNECTED_TAIL'))
   assert.deepEqual(script(), before); assert.deepEqual(references(), originalReferences)
   const second = await stream(true), done = second.find(event => event.type === 'done')
   assert.ok(done?.tool_draft, JSON.stringify(second))
-  assert.deepEqual(contracts, ['script_intent', 'workflow_draft', 'script_stage_blocks', 'script_draft_completeness'])
-  assert.equal(reviews, 1)
+  assert.deepEqual(contracts, ['script_intent', 'workflow_draft', 'workflow_draft'])
+  assert.equal(reviews, 0, 'the completed episode stays a preview without a separate quality review')
   assert.equal(done.tool_draft.documents[0].id, source.id)
   assert.deepEqual(done.tool_draft.workflow.scenes, request.scenes)
   assert.equal(one('SELECT * FROM script_generation_checkpoints WHERE project_id=?', project.id), undefined)
@@ -434,15 +426,10 @@ test('episode redesign continues bare scenes into an audited versioned draft wit
         result = { matches: [], unresolved: request.scenes.slice(1).map(scene => ({
           source_scene_id: scene.source_scene_id, reason: '当前候选对应不明确，不能按序号补关联。',
         })) }
-      } else if (contracts.length === 1) {
-        assert.equal(contract, 'workflow_draft')
-        result = array ? scenes : first
       } else {
-        assert.equal(contract, 'script_stage_blocks')
-        assert.ok(prompt.includes(JSON.stringify(first)), 'the original complete scene guides the remaining prose')
+        assert.equal(contract, 'workflow_draft')
         assert.doesNotMatch(prompt, /【一次格式修正】/)
-        result = { blocks: scenes.map((scene, index) => ({ id: `scene:${index}`, title: request.artifacts[0]!.title,
-          content: `第${index + 1}场完整正文：${scene.action}；${scene.dialogue}；${scene.narration}`, scenes: [scene] })), complete: true }
+        result = { artifacts: request.artifacts, scenes }
       }
       return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }] })
     })
@@ -450,7 +437,7 @@ test('episode redesign continues bare scenes into an audited versioned draft wit
       model_id: model.id, mode: 'script', use_tools: true, workflow: { stage: 'episode', episode_number: 1, operation: 'regenerate' },
       messages: [{ role: 'user', text: '重新设计第一集完整正文和分场，保留全部原场次关联，按剧情重新估时。' }],
     } })
-    assert.deepEqual(contracts, ['workflow_draft', 'script_stage_blocks', ...(missingIds ? ['script_episode_scene_identity_mapping'] : [])])
+    assert.deepEqual(contracts, ['workflow_draft', ...(missingIds ? ['script_episode_scene_identity_mapping'] : [])])
     if (missingIds) {
       assert.equal(response.statusCode, 422, response.body)
       assert.match(response.body, /对应|关联|已有场次|原ID/)
@@ -460,7 +447,7 @@ test('episode redesign continues bare scenes into an audited versioned draft wit
       const result = response.json()
       assert.equal(result.tool_draft.documents[0].id, source.id)
       assert.deepEqual(result.tool_draft.workflow.scenes, scenes)
-      assert.equal(reviews, 1, 'a recovered envelope still receives the independent complete-episode review')
+      assert.equal(reviews, 0, 'a complete episode envelope is previewed without a separate quality review')
       assert.equal(one('SELECT * FROM script_generation_checkpoints WHERE project_id=?', project.id), undefined)
     }
     assert.deepEqual(script(), before, 'a recovered response is still a preview until the creator confirms it')
@@ -529,9 +516,9 @@ test('missing episode source IDs are repaired as metadata after semantic review 
   resolve = true
   const retried = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload })
   assert.equal(retried.statusCode, 200, retried.body)
-  assert.deepEqual(contracts, ['workflow_draft', 'script_episode_scene_identity_mapping', 'script_episode_scene_identity_mapping', 'script_episode_scene_identity_review'])
+  assert.deepEqual(contracts, ['workflow_draft', 'script_episode_scene_identity_mapping', 'workflow_draft', 'script_episode_scene_identity_mapping', 'script_episode_scene_identity_review'])
   const candidate = retried.json().tool_draft
-  assert.equal(reviews, 1, 'the repaired metadata must still pass independent complete-episode review')
+  assert.equal(reviews, 0, 'scene-identity repair does not add a separate draft-completeness model call')
   assert.deepEqual(candidate.workflow.artifacts, request.artifacts)
   assert.deepEqual(candidate.workflow.scenes.map(({ source_scene_id: _id, ...scene }: any) => scene), scenes)
   assert.deepEqual(candidate.workflow.scenes.map((scene: any) => scene.source_scene_id || null), original.map(scene => scene.source_scene_id || null))
@@ -712,14 +699,14 @@ test('natural-language redesign resolves the old stage before tools over JSON an
     assert.equal(done.tool_draft.documents.length, 4)
     assert.equal(done.stage_context.stage, 'locations')
     assert.equal(intentCalls, 1)
-    assert.equal(turns, 4, 'location design generates its four documents as separate work items')
+    assert.equal(turns, 1, 'location redesign writes every column in one body call')
     assert.deepEqual(script(), before)
     discardToolDraft(project.id, done.tool_draft.id, done.tool_draft.version)
     turns = 0
     const typed = await call('POST', `/api/projects/${project.id}/script/director/chat`, { ...payload, workflow: { stage: 'locations', operation: 'regenerate' } })
     assert.equal(typed.tool_draft.workflow.operation, 'regenerate')
     assert.equal(intentCalls, 1, 'a typed target is not reinterpreted by the model')
-    assert.equal(turns, 4)
+    assert.equal(turns, 1)
     t.mock.restoreAll()
   }
 })

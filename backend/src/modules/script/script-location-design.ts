@@ -8,7 +8,7 @@ import { outputContract, type StructuredGenerator } from '../generation/model-ou
 import type { EffectiveManuscript } from './script-effective-manuscript.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { scriptSourcePassages } from './script-source-map.js'
-import { batchBy, designModelCall, hash, sourcePassages, type Passage } from './script-design-units.js'
+import { batchBy, designModelCall, hash, sourcePassages, textSlices, type Passage } from './script-design-units.js'
 import type { WorkflowDraft } from './script-workflow.js'
 
 type LocationType = typeof scriptStageArtifacts.locations[number]
@@ -331,6 +331,51 @@ export function createLocationDesign(base: Omit<Options, 'type' | 'steps' | 'gen
     options.assertCurrent()
     return { artifact_type: type, title: scriptArtifactLabels[type], content }
   }
+}
+
+const inventoryEntry = z.object({
+  name: z.string().trim().min(1).max(120),
+  setting: z.string().trim().min(1).max(240),
+  use: z.string().trim().min(1).max(240),
+  quote: z.string().trim().min(1).max(400),
+}).strict()
+const inventorySchema = z.object({ locations: z.array(inventoryEntry) }).strict()
+export type LocationInventoryItem = { name: string; setting: string; use: string; quotes: string[] }
+
+/** One extraction for the manuscript, plus independent slices only when it
+ * exceeds a single context. Locations are merged locally, not one call each. */
+export async function extractLocationInventory(options: {
+  source: Source; stageSteps: GenerationSteps; instructions: string; confirmedList?: string
+  assertCurrent: () => void; signal?: AbortSignal; fixedThinkingTokens?: number; generate: Options['generate']
+  onProgress?: (message: string) => void
+}): Promise<LocationInventoryItem[]> {
+  const call = designModelCall(options, options.stageSteps, 'location-inventory', '提取场景清单')
+  const slices = [
+    ...textSlices(options.source.manuscript.content).map(text => ({ source: 'manuscript' as const, text })),
+    ...textSlices(options.confirmedList ?? '').map(text => ({ source: 'confirmed_list' as const, text })),
+  ]
+  const found: z.infer<typeof inventoryEntry>[] = []
+  for (const [index, slice] of slices.entries()) {
+    options.onProgress?.(`提取场景清单 · 已完成 ${index}/${slices.length} 段`)
+    const prompt = options.instructions + (slice.source === 'confirmed_list'
+      ? '\n从这段已确认场景清单中提取正式地点，沿用名称。quote 必须是本段原文的连续摘录。\n'
+      : '\n只提取这段正文实际用作场景的地点，填写名称、可区分的空间特征和剧情用途。quote 必须是本段原文的连续摘录。没有地点时返回空数组。台词里顺带提到的地名不自动列入。\n') +
+      '【本段正文】\n' + slice.text
+    const value = await call('script_location_extract', inventorySchema, prompt, slice.source === 'manuscript' ? slice.text.length : 0, parsed => {
+      if (parsed.locations.some(item => !slice.text.includes(item.quote))) throw new Error('地点摘录必须逐字来自本段正文')
+      if (slice.source === 'confirmed_list' && parsed.locations.some(item => !item.quote.includes(item.name))) throw new Error('已确认地点必须沿用清单中的名称')
+    })
+    found.push(...value.locations)
+  }
+  if (slices.length) options.onProgress?.(`提取场景清单 · 已完成 ${slices.length}/${slices.length} 段`)
+  const merged = new Map<string, LocationInventoryItem>()
+  for (const item of found) {
+    const key = item.name.normalize('NFKC')
+    const current = merged.get(key)
+    if (!current) merged.set(key, { name: item.name, setting: item.setting, use: item.use, quotes: [item.quote] })
+    else if (!current.quotes.includes(item.quote)) current.quotes.push(item.quote)
+  }
+  return [...merged.values()]
 }
 
 const locationCatalog = z.array(z.object({ id: z.string(), name: z.string(), candidates: z.array(candidateSchema.omit({ evidence: true }).extend({

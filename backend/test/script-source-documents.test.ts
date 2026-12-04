@@ -172,7 +172,7 @@ test('first chat reads the complete source directly and preserves the exact crea
   const response = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload: {
     model_id: model.id, mode: 'script', use_tools: true, messages: [{ role: 'user', text: request }] } })
   assert.equal(response.statusCode, 200, response.body)
-  assert.equal(calls, 4)
+  assert.equal(calls, 2, 'intent resolution plus one outline body call')
   assert.ok(response.json().tool_draft)
 })
 
@@ -363,24 +363,27 @@ test('every stage writer receives the unified manuscript independently of chat h
       const analysis = sourceAnalysisFixture(prompt); if (analysis) return Response.json({ choices: [{ message: { content: analysis }, finish_reason: 'stop' }] })
       if (!prompt.includes('本次独立调用只理解创作者意图')) {
         assert.match(prompt, /SOURCE_SCRIPT_FINAL_FACT/, `${stage} must receive the manuscript text`)
-        assert.match(prompt, /有效稿结构/, `${stage} must receive the manuscript structure`)
       }
       const reviewed = draftCompletenessFixtureResponse(init); if (reviewed) return reviewed
       const intent = prompt.includes('本次独立调用只理解创作者意图')
+      const contractName = body.response_format?.json_schema?.name as string | undefined
+      if (!intent && contractName !== 'script_location_extract' && contractName !== 'script_prop_extract') assert.match(prompt, /有效稿结构|【当前有效稿】/, `${stage} must receive the manuscript structure`)
       if (!intent) writerCalls++
       if (useTools && !intent) assert.equal(body.tools, undefined)
       const content = intent ? { action: 'draft', authorization: 'explicit', operation: 'create', workflow: { stage, episode_number: stage === 'episode' ? 1 : 0 }, creative_brief: '根据原剧本整理指定阶段', settings_patch: {} }
+        : contractName === 'script_location_extract' ? { locations: [] }
+        : contractName === 'script_prop_extract' ? { props: [] }
         : { artifacts: workflowFixtureTypes(prompt, scriptStageArtifacts[stage]).map(artifact_type => ({ artifact_type, title: scriptArtifactLabels[artifact_type], content: '主角回家，保持原文事实。' })), scenes: stage === 'episode' ? [{ heading: '第1场 家中', action: '主角回家', dialogue: '我回来了。', duration: 10 }] : [] }
       return Response.json({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] })
     })
-    const artifactTypes = stage === 'outline' ? ['outline'] : scriptStageArtifacts[stage]
+    const artifactTypes = stage === 'outline' ? ['outline'] as const : scriptStageArtifacts[stage]
     const response = await app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat${useTools ? '/stream' : ''}`, payload: { model_id: model.id, mode: 'script', use_tools: useTools,
       workflow: { stage, episode_number: stage === 'episode' ? 1 : 0, artifact_types: artifactTypes, ...(stage === 'outline' ? { intent: 'source_outline' } : {}) },
       messages: [{ role: 'user', text: '基于已上传剧本生成本阶段草稿' }] } })
     assert.equal(response.statusCode, 200, `${stage}: ${response.body}`)
     const result = useTools ? response.body.split('\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5))).find(event => event.type === 'done') : response.json()
     assert.ok(useTools ? result?.tool_draft : result?.draft, `${stage}: ${response.body}`)
-    assert.equal(writerCalls, artifactTypes.length, stage)
+    assert.equal(writerCalls, stage === 'locations' || stage === 'props' ? 2 : 1, stage)
   }
 })
 

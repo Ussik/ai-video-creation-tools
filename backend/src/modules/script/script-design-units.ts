@@ -31,6 +31,18 @@ export function sourcePassages(manuscript: EffectiveManuscript): Passage[] {
   })
 }
 
+/** Inventory extraction stays one submission until the manuscript itself exceeds
+ * a single context. Further cuts are independent slices, never one item each. */
+export const designInventorySliceChars = 12_000
+
+export function textSlices(text: string, size = designInventorySliceChars): string[] {
+  if (!text) return []
+  if (text.length <= size) return [text]
+  const slices: string[] = []
+  for (let offset = 0; offset < text.length; offset += size) slices.push(text.slice(offset, offset + size))
+  return slices
+}
+
 export function batchBy<T>(values: readonly T[], max: number, size: (value: T) => number): T[][] {
   const batches: T[][] = []
   let used = 0

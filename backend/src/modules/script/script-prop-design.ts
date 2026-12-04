@@ -5,7 +5,7 @@ import { TextProviderError, TextOutputLimitError } from '../../infrastructure/pr
 import { TextContextCapacityError } from '../../infrastructure/providers/text-context.js'
 import { executeGenerationUnits } from '../generation/generation-unit-execution.js'
 import type { StructuredGenerator } from '../generation/model-output.js'
-import { batchBy, designModelCall, hash, sourcePassages, type Passage } from './script-design-units.js'
+import { batchBy, designModelCall, hash, sourcePassages, textSlices, type Passage } from './script-design-units.js'
 import type { EffectiveManuscript } from './script-effective-manuscript.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { scriptSourcePassages } from './script-source-map.js'
@@ -271,6 +271,52 @@ async function writeDocument(options: Options, task: DocumentTask, catalog: Prop
   })
   return catalog.map(prop => `## ${headings.get(prop.id)}\n\n` +
     [...jobs].filter(([, job]) => job.prop.id === prop.id).map(([id]) => parts.get(id)!.content).join('\n\n')).join('\n\n')
+}
+
+const propInventoryEntry = z.object({
+  name: z.string().trim().min(1).max(120), category: z.string().trim().max(80),
+  identifying_feature: z.string().trim().min(1).max(180),
+  people: z.array(z.string().trim().min(1).max(80)).max(20),
+  importance: z.enum(['关键', '普通']),
+  quote: z.string().trim().min(1).max(400),
+}).strict()
+const propInventorySchema = z.object({ props: z.array(propInventoryEntry) }).strict()
+export type PropInventoryItem = { name: string; category: string; identifying_feature: string; people: string[]; importance: '关键' | '普通'; quotes: string[] }
+
+/** One extraction for the manuscript, plus independent slices only when it
+ * exceeds a single context. Props are merged locally, not one call each. */
+export async function extractPropInventory(options: Options & { generate: DocumentTask['generate']; onProgress?: DocumentTask['onProgress'] }): Promise<PropInventoryItem[]> {
+  const call = designModelCall(options, options.stageSteps, 'prop-inventory', '提取道具清单')
+  const slices = [
+    ...textSlices(options.source.manuscript.content).map(text => ({ source: 'manuscript' as const, text })),
+    ...textSlices(options.confirmedList ?? '').map(text => ({ source: 'confirmed_list' as const, text })),
+  ]
+  const found: z.infer<typeof propInventoryEntry>[] = []
+  for (const [index, slice] of slices.entries()) {
+    options.onProgress?.(`提取道具清单 · 已完成 ${index}/${slices.length} 段`)
+    const prompt = options.instructions + (slice.source === 'confirmed_list'
+      ? '\n按这段已确认道具清单提取已列出的物件，沿用名称。quote 必须是本段原文的连续摘录。\n'
+      : '\n提取这段正文里剧情或制作需要辨认的道具。保留类别、辨识特征、关联人物和重要程度。quote 必须是本段原文的连续摘录。没有道具时返回空数组。\n') +
+      '【本段正文】\n' + slice.text
+    const value = await call('script_prop_extract', propInventorySchema, prompt, slice.source === 'manuscript' ? slice.text.length : 0, parsed => {
+      if (parsed.props.some(item => !slice.text.includes(item.quote))) throw new Error('道具摘录必须逐字来自本段正文')
+      if (slice.source === 'confirmed_list' && parsed.props.some(item => !item.quote.includes(item.name))) throw new Error('已确认道具须沿用清单中的名称')
+    })
+    found.push(...value.props)
+  }
+  if (slices.length) options.onProgress?.(`提取道具清单 · 已完成 ${slices.length}/${slices.length} 段`)
+  const merged = new Map<string, PropInventoryItem>()
+  for (const item of found) {
+    const key = item.name.normalize('NFKC')
+    const current = merged.get(key)
+    if (!current) merged.set(key, { ...item, people: [...item.people], quotes: [item.quote] })
+    else {
+      if (!current.quotes.includes(item.quote)) current.quotes.push(item.quote)
+      for (const person of item.people) if (!current.people.includes(person)) current.people.push(person)
+      if (item.importance === '关键') current.importance = '关键'
+    }
+  }
+  return [...merged.values()]
 }
 
 export function createPropDesign(options: Options) {
