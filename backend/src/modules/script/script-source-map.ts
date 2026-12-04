@@ -36,20 +36,37 @@ export function scriptSourcePassages(content: string): SourcePassage[] {
   return passages
 }
 
-const sourceOutputPageTarget = 8000
-const sourceOutputPageMaximum = 12000
-const sourceSinglePageLimit = 16000
 const sourceHeadingStart = /^[ \t]{0,8}(?:#{1,2}[ \t]+|第[一二三四五六七八九十百千万零两〇\d]+[集场幕章回]|(?:INT|EXT)[. \t])/
 
-/** These ranges bound the directory output, not the source context supplied to
- * the model. Every page still reads the whole manuscript. Prefer semantic
- * headings near the target; long uninterrupted scenes use passage boundaries.
- * All boundaries retain the original stable evidence units. */
+/** Measured directory calls: about 4000 source characters already wrote at
+ * least 12000 output tokens. At that rate a 16384-token cap holds about 5400
+ * characters. A slice asks for that span, so one call covers several episodes.
+ * A tighter fraction collapsed a 59-episode manuscript into one episode per
+ * call and turned the analysis into 59 serial requests. Dense manuscripts
+ * stay a little under the cap. The cursor, not this length, finishes a slice
+ * whose reply is cut off. */
+export const sourceDirectoryOutputTokenBudget = 16_384
+const sourceDirectoryTokensPerChar = 12_000 / 4_000
+
+export function sourceDirectorySliceBounds(dense = false): { target: number; maximum: number } {
+  const budgetChars = Math.floor(sourceDirectoryOutputTokenBudget / sourceDirectoryTokensPerChar)
+  const margin = dense ? 0.72 : 0.85
+  const cap = dense ? 0.9 : 1
+  return {
+    target: Math.floor(budgetChars * margin),
+    maximum: Math.floor(budgetChars * cap),
+  }
+}
+
+/** Initial directory slices. Prefer semantic headings near the target; long
+ * uninterrupted scenes use passage boundaries. A slice is only how much
+ * source the next call receives. The cursor commits a closed prefix and
+ * continues, so a slice does not have to be finished in one response. */
 export function sourceWorkPlan(passages: SourcePassage[], dense = false): SourceWork[] {
   const length = passages.at(-1) ? passages.at(-1)!.offset + passages.at(-1)!.content.length : 0
   if (!length) return []
-  const target = dense ? 3000 : sourceOutputPageTarget, maximum = dense ? 4500 : sourceOutputPageMaximum
-  if (length <= (dense ? 4500 : sourceSinglePageLimit)) return [{ offset: 0, length, depth: 0 }]
+  const { target, maximum } = sourceDirectorySliceBounds(dense)
+  if (length <= maximum) return [{ offset: 0, length, depth: 0 }]
   const stableStarts = new Set(passages.flatMap(passage => passage.units.map(unit => unit.offset)))
   const headings = dense ? sourcePositionIndex(passages.map(p => p.content).join('')).entries.map(entry => entry.offset).filter(offset => stableStarts.has(offset))
     : passages.filter(passage => sourceHeadingStart.test(passage.content)).map(passage => passage.offset)
@@ -184,67 +201,9 @@ export function sourceMapBoundaryProblems(result: SourceMapResult, passages: Sou
   return problems
 }
 
-/** Auto-fix common boundary alignment issues before throwing errors.
- * Based on industry best practice: constraint post-processing instead of strict validation.
- * Reference: "LLMs struggle to enforce external constraints" - use external logic to enforce them. */
-function autoFixBoundaryProblems(result: SourceMapResult, passages: SourcePassage[], problems: SourceBoundaryProblem[]): SourceMapResult | null {
-  const fixed = structuredClone(result)
-  const units = passages.flatMap(p => p.units)
-  const unitIds = new Set(units.map(u => u.id))
-  const first = units[0]!.id
-
-  for (const problem of problems) {
-    const section = fixed.sections[problem.section_index]
-    if (!section) return null
-
-    if (problem.kind === 'missing_first' && problem.section_index === 0) {
-      // Auto-fix: First section doesn't start at window first_unit
-      // This is the most common issue - just adjust to window start
-      section.start_unit = first
-    } else if (problem.kind === 'not_increasing') {
-      // Auto-fix: Section start_unit not increasing
-      // Find next valid unit after previous section
-      const prevSection = fixed.sections[problem.section_index - 1]
-      if (!prevSection) return null
-
-      const nextUnit = units.find(u => u.id > prevSection.start_unit)
-      if (nextUnit && unitIds.has(nextUnit.id)) {
-        section.start_unit = nextUnit.id
-      } else {
-        return null // Cannot auto-fix: no valid next unit
-      }
-    } else if (problem.kind === 'out_of_window') {
-      // Cannot auto-fix: unit ID not in current window
-      // This requires regeneration or window adjustment
-      return null
-    }
-  }
-
-  return fixed
-}
-
 export function sourceSectionRanges(result: SourceMapResult, passages: SourcePassage[]): SourceWork[] {
   const units = passages.flatMap(passage => passage.units)
-  let problems = sourceMapBoundaryProblems(result, passages)
-
-  // Try auto-fix before throwing error (industry best practice: constraint post-processing)
-  if (problems.length) {
-    const fixed = autoFixBoundaryProblems(result, passages, problems)
-    if (fixed) {
-      // Verify fix was successful
-      const newProblems = sourceMapBoundaryProblems(fixed, passages)
-      if (newProblems.length === 0) {
-        // Auto-fix succeeded, use fixed result
-        result = fixed
-        problems = []
-      } else {
-        // Auto-fix didn't resolve all issues, proceed to throw
-        problems = newProblems
-      }
-    }
-    // If auto-fix failed or problems remain, throw original error
-  }
-
+  const problems = sourceMapBoundaryProblems(result, passages)
   if (problems.length) {
     const outside = problems.find(problem => problem.kind === 'out_of_window')
     const detail = problems.map(problem => `${problem.path}=${problem.actual}: ${problem.kind}` +

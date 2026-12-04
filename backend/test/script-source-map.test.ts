@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canonicalizeSourceMapEvidence, resolveSourceSections, scriptSourcePassages, settleSourceMapPage, sourceMapSchema,
+import { canonicalizeSourceMapEvidence, resolveSourceSections, scriptSourcePassages, settleSourceMapPage, sourceDirectorySliceBounds, sourceMapSchema,
   sourcePromptUnits, sourceWorkPlan, validateSourceCoverage, workPassages } from '../src/modules/script/script-source-map.js'
 
 test('canonicalizes duplicate supporting evidence without changing primary evidence', () => {
@@ -51,7 +51,7 @@ test('dense headings, long paragraphs, episodes and Unicode retain exact source 
     assert.equal(passages.map(passage => sourcePromptUnits(passage.units).map(unit => unit.text).join('')).join(''), content)
     assert.equal(work.map(item => workPassages(passages, item).map(p => p.content).join('')).join(''), content)
     assert.ok(work.length > 1)
-    assert.ok(work.every(item => item.length > 0 && item.length <= 12000 && item.depth === 0))
+    assert.ok(work.every(item => item.length > 0 && item.length <= sourceDirectorySliceBounds().maximum && item.depth === 0))
     const starts = new Set(passages.flatMap(passage => passage.units.map(unit => unit.offset)))
     let end = 0
     for (const item of work) {
@@ -66,14 +66,15 @@ test('dense headings, long paragraphs, episodes and Unicode retain exact source 
 })
 
 test('short manuscripts keep one output page and long manuscripts have deterministic bounded output windows', () => {
-  for (const length of [1, 8000, 12000, 16000]) {
+  const bounds = sourceDirectorySliceBounds()
+  for (const length of [1, bounds.target, bounds.maximum]) {
     assert.deepEqual(sourceWorkPlan(scriptSourcePassages('文'.repeat(length))), [{ offset: 0, length, depth: 0 }])
   }
   assert.deepEqual(sourceWorkPlan([]), [])
-  const content = '文'.repeat(16001), passages = scriptSourcePassages(content)
+  const content = '文'.repeat(bounds.maximum + 1), passages = scriptSourcePassages(content)
   const work = sourceWorkPlan(passages)
   assert.ok(work.length > 1)
-  assert.ok(work.every(item => item.length <= 12000))
+  assert.ok(work.every(item => item.length <= bounds.maximum))
   assert.deepEqual(work, sourceWorkPlan(passages))
 })
 
@@ -87,12 +88,12 @@ test('a 65,594-character 59-episode manuscript uses episode boundaries and every
     return heading + '林舟与沈月沿旧城寻找信物。\n'.repeat(100).slice(0, bodyLength - suffix.length) + suffix
   }).join('')
   assert.equal(content.length, 65594)
-  const passages = scriptSourcePassages(content), work = sourceWorkPlan(passages)
-  assert.ok(work.length >= 6 && work.length <= 10)
+  const passages = scriptSourcePassages(content), work = sourceWorkPlan(passages), bounds = sourceDirectorySliceBounds()
+  assert.ok(work.length >= Math.ceil(content.length / bounds.maximum))
   assert.equal(work.map(item => workPassages(passages, item).map(passage => passage.content).join('')).join(''), content)
   const sections = work.flatMap(item => {
     assert.match(content.slice(item.offset), /^第\d+集\n/, 'pages prefer a complete episode heading over a nearby arbitrary passage')
-    assert.ok(item.length <= 12000)
+    assert.ok(item.length <= bounds.maximum)
     const selected = workPassages(passages, item), units = selected.flatMap(passage => passage.units)
     const lastEvidence = units.filter(unit => unit.text.trim()).at(-1)!
     const resolved = resolveSourceSections(sourceMapSchema.parse({ sections: [{
@@ -110,20 +111,25 @@ test('a 65,594-character 59-episode manuscript uses episode boundaries and every
 
 test('one very long episode pages on existing passage boundaries without cutting Unicode or whitespace', () => {
   const content = `\n \t第1集\n${'😀连续对白。\n\n \t'.repeat(4000)}终章，完整保留。\n\n`
-  const passages = scriptSourcePassages(content), work = sourceWorkPlan(passages)
+  const passages = scriptSourcePassages(content), work = sourceWorkPlan(passages), maximum = sourceDirectorySliceBounds().maximum
   const starts = new Set(passages.map(passage => passage.offset))
   assert.ok(work.length >= 3)
   assert.equal(work.map(item => workPassages(passages, item).map(passage => passage.content).join('')).join(''), content)
   for (const item of work) {
     assert.ok(starts.has(item.offset))
-    assert.ok(item.length > 0 && item.length <= 12000)
+    assert.ok(item.length > 0 && item.length <= maximum)
     assert.doesNotMatch(content.slice(item.offset, item.offset + item.length), /^[\udc00-\udfff]|[\ud800-\udbff]$/)
   }
 })
 
 test('a heading at the target boundary starts the following output page with its body', () => {
-  const opening = '序幕。\n'.repeat(2000)
-  assert.equal(opening.length, 8000)
+  const target = sourceDirectorySliceBounds().target
+  const line = '序幕。\n'
+  const whole = line.repeat(Math.floor(target / line.length))
+  const rest = target - whole.length
+  const opening = whole + (rest ? `${'幕'.repeat(rest - 1)}\n` : '')
+  assert.equal(opening.length, target)
+  assert.equal(opening.endsWith('\n'), true)
   const content = `${opening}第2集\n${'河岸行动。\n'.repeat(3000)}`
   const passages = scriptSourcePassages(content), work = sourceWorkPlan(passages)
   assert.equal(work[0]!.length, opening.length)
@@ -188,7 +194,7 @@ test('dense output windows retain exact UTF-16 coverage and stable unit boundari
   const starts = new Set(passages.flatMap(p => p.units.map(u => u.offset)))
   assert.ok(windows.length > sourceWorkPlan(passages).length)
   assert.deepEqual(sourceWorkPlan(passages, true), windows)
-  assert.ok(windows.every(w => w.length > 0 && w.length <= 4500 && starts.has(w.offset)))
+  assert.ok(windows.every(w => w.length > 0 && w.length <= sourceDirectorySliceBounds(true).maximum && starts.has(w.offset)))
   assert.equal(windows.map(w => workPassages(passages, w).map(p => p.content).join('')).join(''), content)
   let end = 0
   for (const window of windows) { assert.equal(window.offset, end); end += window.length }

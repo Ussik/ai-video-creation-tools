@@ -114,13 +114,13 @@ for (const problem of ['duplicate', 'outside', 'missing-first'] as const) {
       if (contract!.name === 'script_source_map') throw new TextOutputLimitError(seed.length ? partial(seed) : '', 'length')
       pageCalls++
       return JSON.stringify({ items: [invalid], complete: true })
-    }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), problem === 'missing-first' ? (issue: unknown) => issue instanceof TextOutputLimitError : /script_source_map_page|章节|原文范围|目录/)
-    assert.equal(pageCalls, problem === 'missing-first' ? 0 : 1)
+    }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), /script_source_map_page|章节|原文范围|目录/)
+    assert.equal(pageCalls, 1)
     assert.deepEqual(savedItems(store.saved()), seed)
   })
 }
 
-test('directory output with no complete item fails as an output limit and does not call the model again', async () => {
+test('directory output with no complete item shrinks once and still fails as an output limit', async () => {
   const store = storage(), sizes: number[] = []
   let wholeCalls = 0
   await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
@@ -134,7 +134,7 @@ test('directory output with no complete item fails as an output limit and does n
     return true
   })
   assert.equal(wholeCalls, 1)
-  assert.deepEqual(sizes, [])
+  assert.equal(sizes.length, 1)
   assert.deepEqual(savedItems(store.saved()), [])
   assert.equal(store.saved().pages, undefined)
 })
@@ -185,27 +185,25 @@ test('a truncated continuation normalizes supported aliases in closed items befo
     events: expected[1]!.events.map(({ summary, ...event }) => ({ ...event, description: summary })),
   }
   let wholeCalls = 0, pageCalls = 0
-  await assert.rejects(generateSourceMapOutput(prompt, selected, async (request, contract) => {
+  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
     if (contract!.name === 'script_source_map') { wholeCalls++; throw new TextOutputLimitError(partial(expected.slice(0, 1)), 'length') }
     assert.equal(contract!.name, 'script_source_map_page')
     pageCalls++
     assert.equal(request.includes('林舟找到钥匙'), false)
     assert.equal(request.includes(JSON.stringify(expected[0])), false)
-    throw new TextOutputLimitError('{"items":[' + JSON.stringify(aliased) + ',{"start_unit":' +
-      expected[2]!.start_unit + ',"title":"continuation half section', 'length')
-  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue instanceof TextOutputLimitError)
-  assert.equal(wholeCalls, 1)
-  assert.equal(pageCalls, 1, 'a second output limit does not buy a longer third call')
-  assert.deepEqual(savedItems(store.saved()), expected.slice(0, 2), 'closed items are saved with canonical fields')
-  assert.ok(!JSON.stringify(store.saved()).includes('continuation half section'))
-  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
-    assert.equal(contract!.name, 'script_source_map_page')
-    pageCalls++
+    if (pageCalls === 1) {
+      throw new TextOutputLimitError('{"items":[' + JSON.stringify(aliased) + ',{"start_unit":' +
+        expected[2]!.start_unit + ',"title":"continuation half section', 'length')
+    }
+    assert.deepEqual(savedItems(store.saved()), expected.slice(0, 2), 'closed items are saved with canonical fields before the cursor continues')
+    assert.ok(!JSON.stringify(store.saved()).includes('continuation half section'))
+    assert.ok(!JSON.stringify(store.saved()).includes('"details"'))
     assert.equal(request.includes('沈月接过钥匙'), false)
     assert.equal(request.includes(JSON.stringify(expected[1])), false)
     assert.ok(request.includes('第三场'))
     return JSON.stringify({ items: [expected[2]], complete: true })
-  }, { signal: signal(), checkpoint: store.saved(), persist: () => {} })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist })
+  assert.equal(wholeCalls, 1)
   assert.equal(pageCalls, 2)
   assert.deepEqual(result.sections, expected)
   assert.equal(resolveSourceSections(result, selected).problems.length, 0)
