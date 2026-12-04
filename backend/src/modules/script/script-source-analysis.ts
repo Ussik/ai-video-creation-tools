@@ -10,7 +10,7 @@ import { buildEffectiveManuscript, manuscriptBlockContext, manuscriptFromSnapsho
 import { generateSourceMapOutput, sourceMapOutputPrompt } from './script-source-map-output.js'
 import { recoverSourceHeadingTail } from './script-source-page-transfer.js'
 import { recoverAdjacentSourceMapScope, sourceMapEvidenceFailure } from './script-source-map-scope-recovery.js'
-import { sourceModelRecovery, sourceModelCompletedReader, sourceModelRecoveryBlocked, sourceBlockedDirectoryRunIds, hasSourceModelRun, markSourceModelRun, initSourceModelRecovery } from './source-model-recovery.js'
+import { sourceModelRecovery, sourceModelCompletedReader, sourceModelRecoveryBlocked, sourceBlockedDirectoryRunIds, hasSourceModelRun, markSourceModelRun, initSourceModelRecovery, directoryPageSilentTransport, type DirectoryPageSilentTransport } from './source-model-recovery.js'
 import { supersedePreparedSourceEpochs } from './source-request-recovery.js'
 import { admitSourceRequestRecovery, preparedSourceInitialRetry, assertSourceRequestRecoveryBinding, sourceRequestRecoveryBinding, sourceRequestRecoveryDetails,
   type SourceRequestRecoveryDecision, type SourceRequestLocalRecoveryDecision } from './source-request-recovery-admission.js'
@@ -108,6 +108,37 @@ function analysisRunHasUnknownAttempt(runId: string) {
     return !!db.prepare(`SELECT 1 FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
       WHERE t.run_id=? AND m.status='unknown' LIMIT 1`).get(runId)
   } catch { return false }
+}
+
+function directoryPageSilent(issue: unknown): DirectoryPageSilentTransport | undefined {
+  const seen = new Set<unknown>()
+  const queue = [issue]
+  while (queue.length) {
+    const current = queue.shift()
+    if (!current || typeof current !== 'object' || seen.has(current)) continue
+    seen.add(current)
+    if (directoryPageSilentTransport in current) {
+      const value = (current as { [directoryPageSilentTransport]?: DirectoryPageSilentTransport })[directoryPageSilentTransport]
+      if (value?.action === 'retry' || value?.action === 'stop') return value
+    }
+    const linked = current as { cause?: unknown; error?: unknown }
+    if ('cause' in linked) queue.push(linked.cause)
+    if ('error' in linked) queue.push(linked.error)
+  }
+}
+
+/** Failed attempts for this directory page on the same manuscript revision.
+ * Two failures end the automatic purchase; an explicit continue can still proceed. */
+function directoryPageTransportFailures(state: ScriptSourceAnalysis, pageIndex: number) {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0) return 2
+  try {
+    const row = db.prepare(`SELECT count(*) AS n FROM model_attempts m
+      JOIN analysis_tasks t ON t.id=m.task_id
+      JOIN analysis_runs r ON r.id=t.run_id
+      WHERE t.task_key=? AND m.status='failed'
+        AND r.source_revision_id=(SELECT source_revision_id FROM analysis_runs WHERE id=?)`).get(`directory:${pageIndex}`, state.id) as { n: number } | undefined
+    return row?.n ?? 2
+  } catch { return 2 }
 }
 
 function preparedKey(projectId: string, modelId: string, sourceVersion: string, configuration?: unknown) {
@@ -372,6 +403,7 @@ async function processSource(document: Source, state: ScriptSourceAnalysis, gene
       return adapted.payload
     }
     const tagUnknownDirectory = (error: unknown, revisionId: string, taskKey: string, normalizedInput: unknown) => {
+      if (directoryPageSilent(error)) throw error
       const previous = findAttemptForInput(revisionId, taskKey, normalizedInput)
       if (previous?.status !== 'unknown') throw error
       const failure = error instanceof Error ? error : new Error(String(error))
@@ -998,9 +1030,12 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
             const attemptId = currentAnalysisAttempt()
             // A caller that already aborted this run, such as deleting the
             // manuscript, is not an unknown provider result and must not block
-            // a later analysis of the same page.
-            const unknown = details.unknown && !controller.signal.aborted
-            if (attemptId) recordModelAttemptState(attemptId, unknown ? 'unknown' : !details.sent && ['not_sent', 'rejected'].includes(details.delivery) ? 'failed' : 'settled', { delivery: details.delivery,
+            // a later analysis of the same page. A directory page that was
+            // rejected or disconnected before any body is failed, not unknown,
+            // so the next attempt is not refused as an unreconciled request.
+            const unknown = details.unknown && !controller.signal.aborted && !details.releaseUnknown
+            const released = details.releaseUnknown && !unknown
+            if (attemptId) recordModelAttemptState(attemptId, unknown ? 'unknown' : released || !details.sent && ['not_sent', 'rejected'].includes(details.delivery) ? 'failed' : 'settled', { delivery: details.delivery,
               ...(unknown ? { reason: 'provider result requires reconciliation' } : {}) })
           },
           onLedgerPartial: (payload, delivery) => {
@@ -1139,7 +1174,8 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       if (current(projectId, state)) {
         if (one<Row>('SELECT * FROM script_source_analyses WHERE project_id=?', projectId)?.status === 'paused') return
         const failureCode = sourceFailureCode(issue)
-        if (!stopped && (failureCode === 'source_request_unknown' || analysisRunHasUnknownAttempt(state.id))) {
+        const silentDirectory = directoryPageSilent(issue)
+        if (!stopped && !silentDirectory && (failureCode === 'source_request_unknown' || analysisRunHasUnknownAttempt(state.id))) {
           if (state.controlled_recovery) {
             state.controlled_recovery.closed_at = now(); state.controlled_recovery.outcome = 'stopped'
           }
@@ -1168,8 +1204,12 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
           else if (isStructuredOutputError(issue) && independentOutputFailure(issue)) state.failure.recovery = 'replace_response'
         }
         persist(projectId, state)
+        const silentPage = silentDirectory?.taskKey && /^directory:(\d+)$/.test(silentDirectory.taskKey)
+          ? Number(silentDirectory.taskKey.slice('directory:'.length)) : state.completed_chunks
+        const directoryFailures = silentDirectory?.action === 'retry' ? directoryPageTransportFailures(state, silentPage) : 0
+        const directoryAuto = silentDirectory?.action === 'retry' && directoryFailures >= 1 && directoryFailures < 2
         return options.automaticRetries && !stopped && !controller.signal.aborted && state.analysis_mode === 'extract' &&
-          canAutomaticallyRetrySource(planSourceCheckpointRetry(state, document.content), state.automatic_retry_attempt ?? 0)
+          (directoryAuto || (!silentDirectory && canAutomaticallyRetrySource(planSourceCheckpointRetry(state, document.content), state.automatic_retry_attempt ?? 0)))
       }
     } finally { scope.close(); releaseClaim(projectId, state.id) }
   }

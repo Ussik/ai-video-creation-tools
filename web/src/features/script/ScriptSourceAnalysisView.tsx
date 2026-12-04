@@ -103,6 +103,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const needsManuscript = analysis?.status === 'ready' && source.manuscript_status === 'pending' && !analysis.effective_manuscript_ready
   const phaseLabel = (extractionOnly ? ['全文分析', '全剧整合'] : ['全文分析', '全剧整合', '质量核对'])[step]
   const responseUnknown = interrupted && (reconcile || analysis?.completion === 'request_unconfirmed' || !!analysis?.story_progress?.pending.some(item => item.status === 'unknown_response'))
+  const continuePage = extractionOnly && interrupted && resume.action === 'continue'
   const stateLabel = recovering ? '恢复中' : pending ? pollError ? '状态待更新' : analysis!.status === 'queued' ? '等待执行' : '处理中'
     : responseUnknown ? '请求结果未知' : extractionOnly && analysis?.completion === 'partial' ? '部分完成' : extractionOnly && analysis?.failure ? '分析失败'
       : analysis?.status === 'paused' ? extractionOnly ? analysis.pause_reason === 'user' ? '已暂停' : analysis.pause_reason === 'service_restart' ? '执行中断' : '待继续' : '已暂停'
@@ -253,7 +254,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       {needsManuscript && <Button variant="light" size="compact-xs" loading={starting} disabled={unavailable}
         onClick={() => onStart()}>生成统一稿</Button>}
       {onRetry && !pending && analysis?.status !== 'ready' && <Button variant="light" size="compact-xs" loading={starting}
-        disabled={unavailable && !interrupted} onClick={interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : interrupted ? '重试' : '开始分析'}</Button>}
+        disabled={unavailable && !interrupted} onClick={interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : continuePage ? '继续这一页' : interrupted ? '重试' : '开始分析'}</Button>}
       {!onRetry && !pending && analysis?.status !== 'ready' && recovery?.state !== 'risk_required' && <Button variant="light" size="compact-xs" loading={starting}
         disabled={canRetry ? unavailable : actionUnavailable} leftSection={analysis?.status === 'failed' && !resumeBlocked ? <RotateCcw size={12} /> : undefined}
         onClick={act}>{actionLabel}</Button>}

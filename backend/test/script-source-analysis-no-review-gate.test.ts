@@ -431,3 +431,93 @@ test('identical upload during synthesis keeps the active request and checkpoint 
     assert.equal(mapCalls, 1)
   } finally { release(); await app.close() }
 })
+
+test('a rejected directory page with no body stays continuable and is not reconciled', async () => {
+  const source = project(), app = Fastify()
+  let calls = 0
+  const analyzer = registerScriptSourceRoutes(app, { generateText: async (_project, _model, prompt, contract) => {
+    if (contract?.name !== 'script_source_map' && contract?.name !== 'script_source_map_page') return sourceAnalysisFixture(prompt)!
+    calls++
+    notifyTextRequest('dispatch', { request_id: `reject-${calls}`, delivery: 'unknown' })
+    notifyTextRequest('metrics', { request_id: `reject-${calls}`, delivery: 'rejected', http_status: 404, output_started: false, response_chars: 0, output_tokens: 0 })
+    const error = new TextProviderError('模型接口返回 404', false, 'upstream_error', 404)
+    error.delivery = 'rejected'
+    throw error
+  } })
+  await app.ready()
+  try {
+    const execution = analyzer.start(source.project_id, 'model')
+    const failed = await terminal(source.project_id)
+    assert.equal(failed.status, 'failed', failed.error || '')
+    assert.equal(failed.id, execution.id)
+    assert.equal(calls, 1)
+    const document = scriptSourceDocument(source.project_id)!
+    assert.equal(document.analysis?.resume.action, 'continue')
+    assert.notEqual(document.analysis?.completion, 'request_unconfirmed')
+    assert.equal((db.prepare(`SELECT count(*) AS n FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
+      JOIN analysis_runs r ON r.id=t.run_id WHERE r.project_id=? AND m.status='unknown'`).get(source.project_id) as { n: number }).n, 0)
+    const retry = await app.inject({ method: 'POST', url: `/api/projects/${source.project_id}/script/source/analysis/retry`,
+      payload: { analysis_id: failed.id, source_updated_at: source.updated_at } })
+    assert.equal(retry.statusCode, 200, retry.body)
+    const continued = await terminal(source.project_id)
+    assert.notEqual(continued.status, 'paused')
+    assert.equal(scriptSourceDocument(source.project_id)?.analysis?.resume.action, 'continue')
+  } finally { await app.close() }
+})
+
+test('a directory page that disconnects before any text retries only that page twice', async () => {
+  const source = project(), app = Fastify()
+  let calls = 0
+  const analyzer = registerScriptSourceRoutes(app, { generateText: async (_project, _model, prompt, contract) => {
+    if (contract?.name !== 'script_source_map' && contract?.name !== 'script_source_map_page') return sourceAnalysisFixture(prompt)!
+    calls++
+    notifyTextRequest('dispatch', { request_id: `drop-${calls}`, delivery: 'unknown' })
+    notifyTextRequest('metrics', { request_id: `drop-${calls}`, delivery: 'accepted', http_status: 200, output_started: false, response_chars: 0, output_tokens: 0 })
+    const error = new TextProviderError('模型连接已断开', true, 'stream_disconnected', 200)
+    error.delivery = 'accepted'
+    throw error
+  } })
+  await app.ready()
+  try {
+    analyzer.start(source.project_id, 'model')
+    const failed = await terminal(source.project_id)
+    assert.equal(failed.status, 'failed', failed.error || '')
+    assert.equal(calls, 2)
+    const document = scriptSourceDocument(source.project_id)!
+    assert.equal(document.analysis?.resume.action, 'continue')
+    assert.notEqual(document.analysis?.completion, 'request_unconfirmed')
+    const attempts = db.prepare(`SELECT m.status FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
+      JOIN analysis_runs r ON r.id=t.run_id WHERE r.project_id=? AND t.task_key LIKE 'directory:%' AND m.status='failed'`).all(source.project_id) as Array<{ status: string }>
+    assert.equal(attempts.length, 2)
+    assert.equal((db.prepare(`SELECT count(*) AS n FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id
+      JOIN analysis_runs r ON r.id=t.run_id WHERE r.project_id=? AND t.task_key LIKE 'directory:%' AND m.status='unknown'`).get(source.project_id) as { n: number }).n, 0)
+    const again = await app.inject({ method: 'POST', url: `/api/projects/${source.project_id}/script/source/analysis/retry`,
+      payload: { analysis_id: failed.id, source_updated_at: source.updated_at } })
+    assert.equal(again.statusCode, 200, again.body)
+    await terminal(source.project_id)
+  } finally { await app.close() }
+})
+
+test('directory output that already started still stops for reconciliation', async () => {
+  const source = project(), app = Fastify()
+  let calls = 0
+  const analyzer = registerScriptSourceRoutes(app, { generateText: async (_project, _model, prompt, contract) => {
+    if (contract?.name !== 'script_source_map' && contract?.name !== 'script_source_map_page') return sourceAnalysisFixture(prompt)!
+    calls++
+    notifyTextRequest('dispatch', { request_id: `started-${calls}`, delivery: 'unknown' })
+    notifyTextRequest('metrics', { request_id: `started-${calls}`, delivery: 'output_started', http_status: 200, output_started: true, response_chars: 12, output_tokens: 4 })
+    const error = new TextProviderError('模型连接已断开', true, 'stream_disconnected', 200)
+    error.delivery = 'output_started'
+    error.outputStarted = true
+    error.partialText = '已写出的正文'
+    throw error
+  } })
+  await app.ready()
+  try {
+    analyzer.start(source.project_id, 'model')
+    const failed = await terminal(source.project_id)
+    assert.equal(calls, 1)
+    assert.ok(failed.status === 'paused' || failed.status === 'failed', failed.error || failed.status)
+    assert.equal(scriptSourceDocument(source.project_id)?.analysis?.resume.action, 'reconcile_request')
+  } finally { await app.close() }
+})

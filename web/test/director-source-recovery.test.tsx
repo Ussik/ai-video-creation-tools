@@ -137,7 +137,9 @@ test('safe user pause offers continuation while failure remains visibly distinct
     try {
       const card = view.container.querySelector('[aria-label="剧本分析状态"]')!
       assert.match(card.textContent!, status === 'paused' ? /已暂停/ : /分析失败/)
-      assert.ok(button('重试'))
+      assert.ok(button('继续这一页'))
+      assert.equal(button('重试'), undefined)
+      assert.equal(button('核对请求'), undefined)
       assert.equal(button('处理未完成请求'), undefined)
       assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
     } finally { await view.destroy() }
@@ -176,13 +178,33 @@ test('safe paused extraction continues through the normal analysis API with sour
     return Response.json({ ...archived.analysis, status: 'queued' })
   }, archived)
   try {
-    await act(() => button('重试')!.click()); await settle()
+    await act(() => button('继续这一页')!.click()); await settle()
     assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
     assert.ok(button('暂停分析'))
     assert.equal(view.requests.filter(r => r.path.includes('request-recovery')).length, 0)
   } finally { await view.destroy() }
 })
 
+
+test('an unconfirmed request and an unknown saved answer stay on reconciliation', async t => {
+  const unconfirmed = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const, status: 'failed' as const,
+    completion: 'request_unconfirmed' as const, error: '上次请求结果仍待核对。已保存的结果可继续复用。',
+    resume: { available: true, action: 'continue' as const, message: '已保存的结果可继续复用。' } } }
+  const view = await mount(t, () => Response.json(unconfirmed.analysis), unconfirmed)
+  try {
+    assert.ok(button('核对请求'))
+    assert.equal(button('继续这一页'), undefined)
+  } finally { await view.destroy() }
+  const unknown = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const, status: 'paused' as const,
+    story_progress: { completed: 1, total: 2, protected_keys: [], pending: [{ key: 'overview', label: '全剧总览', status: 'unknown_response' as const }] },
+    resume: { available: false, action: 'reconcile_request' as const, message: '上次请求结果仍待核对。已保存的结果可继续复用。' } } }
+  const second = await mount(t, () => Response.json(unknown.analysis), unknown)
+  try {
+    assert.ok(button('核对请求'))
+    assert.equal(button('继续这一页'), undefined)
+    assert.equal(second.requests.filter(r => r.method === 'POST').length, 0)
+  } finally { await second.destroy() }
+})
 
 test('local validation requiring a model offers one normal generation action without another replay', async t => {
   const archived = { ...source, analysis: { ...analysis, analysis_mode: 'extract' as const, status: 'paused' as const,
@@ -197,7 +219,7 @@ test('local validation requiring a model offers one normal generation action wit
   try {
     assert.equal(button('重新校验保存回答'), undefined)
     assert.match(view.container.querySelector('[aria-label="分析状态说明"]')!.textContent!, /会产生用量/)
-    await act(() => { button('重试')!.click(); button('重试')!.click() }); await settle()
+    await act(() => { button('继续这一页')!.click(); button('继续这一页')!.click() }); await settle()
     assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
     assert.equal(view.requests.some(r => /revalidate|request-recovery/.test(r.path)), false)
     assert.ok(button('暂停分析'))
