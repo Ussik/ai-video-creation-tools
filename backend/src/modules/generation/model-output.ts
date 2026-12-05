@@ -6,7 +6,7 @@ import { recoverDirectoryQuotedLines, recoverUniqueQuotedLines } from './model-o
 import { currentStructuredOutputCheckpointFactory, type StructuredOutputCheckpoint, type StructuredOutputPersistence } from './model-output-checkpoints.js'
 export type { StructuredOutputCheckpoint } from './model-output-checkpoints.js'
 import { reportModelResult, type ModelResultStatus } from './model-result-observation.js'
-import { TextProviderError } from '../../infrastructure/providers/text-errors.js'
+import { TextOutputLimitError, TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { z } from 'zod'
 import { createHash, randomUUID } from 'node:crypto'
 import { isLocalModelAdmissionDenied, isLocalModelReplayOnly, structuredDispatchMayHaveSent, withStructuredDispatchIntent, type StructuredDispatchIntent } from './model-request-admission.js'
@@ -431,6 +431,18 @@ function pendingInitialDelivery(): Error {
     statusCode: 409, code: 'structured_initial_delivery_pending', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
   })
 }
+const storyListOutputContracts = new Set(['script_source_story_timeline', 'script_source_story_threads', 'script_source_story_uncertainties'])
+/** Provider finished and the text is in hand, but the output budget cut it off. */
+function retainCompletedTruncation(name: string, error: unknown): error is TextOutputLimitError {
+  return storyListOutputContracts.has(name) && error instanceof TextOutputLimitError && error.delivery === 'completed'
+    && error.outputLimitKind === 'text' && error.partialText.trim().length > 0
+}
+function keepTruncatedBody(checkpoint: StructuredOutputCheckpoint, error: TextOutputLimitError) {
+  checkpoint.raw = error.partialText
+  checkpoint.original_raw ??= error.partialText
+  checkpoint.output_limit = true
+  delete checkpoint.initial_started
+}
 /** Unknown, accepted, or already-started output can be settled from a stored body. Known not-sent and rejection stay on the retry path. */
 function unknownStructuredDelivery(error: unknown): boolean {
   if (!(error instanceof TextProviderError) || error.delivery === 'not_sent' || error.delivery === 'rejected') return false
@@ -490,9 +502,17 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     if (checkpoint && !correction && options.guardInitialDispatch && !options.completedOnly) {
       if (checkpoint.initial_started) {
         // Unknown delivery is not a fresh purchase. Replay a stored completion first.
-        const replayed = await readSettledStructuredOutput(generate, text, requestContract)
+        let replayed: string | undefined
+        try { replayed = await readSettledStructuredOutput(generate, text, requestContract) }
+        catch (error) {
+          if (retainCompletedTruncation(name, error)) {
+            keepTruncatedBody(checkpoint, error)
+            persistCheckpoint()
+          }
+          throw error
+        }
         if (replayed !== undefined) {
-          checkpoint.raw = replayed; checkpoint.original_raw ??= replayed; delete checkpoint.initial_started
+          checkpoint.raw = replayed; checkpoint.original_raw ??= replayed; delete checkpoint.initial_started; delete checkpoint.output_limit
           persistCheckpoint(); reusedOutput = true; return replayed
         }
         throw pendingInitialDelivery()
@@ -545,6 +565,11 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       if (replayed !== undefined) value = replayed
       else {
         finishRecovery?.()
+        if (checkpoint && sameAttempt && !correction && retainCompletedTruncation(name, error)) {
+          keepTruncatedBody(checkpoint, error)
+          persistCheckpoint()
+          throw error
+        }
         const producedText = error instanceof TextProviderError && modelCallProducedText(error)
         const terminatedBeforeText = error instanceof TextProviderError && (error.responseTerminated || error.delivery === 'completed') && !producedText
         const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&
@@ -565,7 +590,7 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
           base_input_hash: inputHash!, input_hash: key!, prompt: text, contract: structuredClone(requestContract),
         }
       }
-      else { checkpoint.raw = value; checkpoint.original_raw ??= value; delete checkpoint.initial_started }
+      else { checkpoint.raw = value; checkpoint.original_raw ??= value; delete checkpoint.initial_started; delete checkpoint.output_limit }
       persistCheckpoint()
     }
     finishRecovery?.(value)
@@ -576,6 +601,7 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     if (!checkpoint) return
     checkpoint.raw = JSON.stringify(contract.wrapped ? { result: value } : value)
     delete checkpoint.local_repair
+    delete checkpoint.output_limit
     // Canonical replay and the actual paid responses have separate roles. Keep
     // original bytes and the used correction allowance even after validation.
     persistCheckpoint()

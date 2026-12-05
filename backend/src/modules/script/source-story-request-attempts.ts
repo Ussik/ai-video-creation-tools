@@ -57,6 +57,23 @@ export function sourceStoryAttemptMatchesTask(projectId: string, scope: string, 
   return !attempt?.task_key || attempt.task_key === taskKey
 }
 
+/** Earliest settled output-limit body for one story task. A miss never dispatches. */
+export function settledStoryListPartial(runId: string, taskKey: string): string | undefined {
+  if (!/^(timeline|threads|uncertainties):/.test(taskKey)) return
+  try {
+    const rows = db.prepare(`SELECT r.result FROM source_model_requests r
+      JOIN source_story_request_attempts a
+        ON a.project_id = r.project_id AND a.scope = r.scope AND a.request_key = r.request_key
+      WHERE r.run_id = ? AND a.task_key = ? AND r.state = 'settled' AND r.delivery = 'completed'
+      ORDER BY r.updated_at ASC`).all(runId, taskKey) as Array<{ result: string | null }>
+    for (const row of rows) {
+      if (!row.result) continue
+      const parsed = JSON.parse(row.result) as { partialText?: unknown }
+      if (typeof parsed.partialText === 'string' && parsed.partialText.trim()) return parsed.partialText
+    }
+  } catch { /* Ledger tables are absent until recovery is initialized. */ }
+}
+
 export function sourceStoryOutputLimit(error: TextOutputLimitError): string {
   const { partialText, reason, usage, outputLimit } = error
   return JSON.stringify({ partialText, reason, usage, outputLimit })
