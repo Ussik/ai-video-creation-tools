@@ -109,7 +109,7 @@ function assertCoverage(actual: number[], expected: number[]) {
   }
 }
 
-function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, evidence: ReturnType<typeof createSourceCharacterEvidence>, taskPlan?: Task[], roleOptions?: { sections?: ReadonlySet<number>; legacy?: boolean; pending?: ScriptSourceCharacterEvidenceIssue[]; deferFacts?: boolean }): Result {
+function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, evidence: ReturnType<typeof createSourceCharacterEvidence>, taskPlan?: Task[], roleOptions?: { sections?: ReadonlySet<number>; legacy?: boolean; deferFacts?: boolean }): Result {
   const allIds = state.sections.map((_, id) => id)
   if (task.kind === 'overview') {
     const value = overviewSchema.parse(input)
@@ -122,40 +122,24 @@ function validatePart(task: Task, input: unknown, state: ScriptSourceAnalysis, e
     const known = new Map<string, number[]>()
     state.sections.forEach((section, id) => section.characters.forEach(character => known.set(nameKey(character.name), [...known.get(nameKey(character.name)) || [], id])))
     assertIds(state, value.characters)
-    const roleIssues: ScriptSourceCharacterEvidenceIssue[] = []
     for (const character of value.characters) {
-      if (!character.roles) continue
-      if (roleOptions?.deferFacts) {
-        assertIds(state, character.roles)
-        if (roleOptions.sections && character.roles.some(role => role.section_ids.some(id => !roleOptions.sections!.has(id)))) {
-          throw new Error('人物身份引用了本批尚未读取的章节')
-        }
-        continue
+      if (!character.roles?.length) continue
+      // Drop a role that is not a locatable sentence. Unread or nonexistent
+      // chapter citations still fail the batch; names and coverage are unchanged.
+      assertIds(state, character.roles)
+      if (roleOptions?.sections && character.roles.some(role => role.section_ids.some(id => !roleOptions.sections!.has(id)))) {
+        throw new Error('人物身份引用了本批尚未读取的章节')
       }
-      character.roles = character.roles.filter(role => {
-        if (roleOptions?.legacy) {
-          assertIds(state, [role])
-          if (evidence.supports(role.text, role.section_ids)) return true
-        } else {
-          const located = evidence.locateRole(character, role, roleOptions?.sections)
-          if (located) {
-            role.section_ids = [located.section_id]
-            return true
-          }
-        }
-        const issue = evidence.issue(task.key, character.name, role.text, role.section_ids).details
-        if (roleOptions?.pending) {
-          roleOptions.pending.push(issue)
-          return false
-        }
-        roleIssues.push(issue)
+      const kept = character.roles.filter(role => {
+        if (roleOptions?.legacy) return evidence.supports(role.text, role.section_ids)
+        const located = evidence.locateRole(character, role, roleOptions?.sections)
+        if (!located) return false
+        role.section_ids = [located.section_id]
         return true
       })
+      if (kept.length) character.roles = kept
+      else delete character.roles
     }
-    const firstRoleIssue = roleIssues[0]
-    if (firstRoleIssue) throw Object.assign(new Error(`人物任务「${task.key}」中「${firstRoleIssue.character_name}」的身份描述「${firstRoleIssue.name}」没有所引章节的原文证据`), {
-      sourceEvidenceIssue: firstRoleIssue, sourceRoleEvidenceIssues: roleIssues,
-    })
     const represented = new Set<string>()
     const nameCounts = new Map<string, number>()
     for (const character of value.characters) for (const name of [character.name, ...character.aliases].map(nameKey)) {
@@ -596,9 +580,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       return { responseSchema, prompt: withReferences, wireSchema, normalize }
     }
-    let pendingRoles: ScriptSourceCharacterEvidenceIssue[] = []
-    const validateResponse = (input: Result, local: boolean, legacyRoleCheck = false, retainPendingRoles = false) => {
-      pendingRoles = []
+    const clearPendingRoles = () => {
+      if (!state.story_pending_roles?.some(item => item.task_key === task.key)) return
+      const remaining = state.story_pending_roles.filter(item => item.task_key !== task.key)
+      if (remaining.length) state.story_pending_roles = remaining
+      else delete state.story_pending_roles
+    }
+    const validateResponse = (input: Result, local: boolean, legacyRoleCheck = false) => {
       if (usesEvidence && !overviewEvidence) {
         const read = new Set(task.kind === 'timeline'
           ? state.sections.map((_, id) => id)
@@ -626,8 +614,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         ? new Set(evidenceInput()!.selected_section_ids)
         : local ? new Set(scoped!.selected_section_ids) : undefined
       const validated = validatePart(task, local ? { characters: (input as z.infer<typeof charactersSchema>).characters } : input,
-        state, evidence, tasks, { sections: allowedRoleSections, legacy: legacyRoleCheck, deferFacts: !!facts,
-          ...(retainPendingRoles ? { pending: pendingRoles } : {}) })
+        state, evidence, tasks, { sections: allowedRoleSections, legacy: legacyRoleCheck, deferFacts: !!facts })
       if ('characters' in input && 'characters' in validated) {
         if (local) validateCharacterScope({ ...input, characters: validated.characters } as z.infer<typeof scopedCharactersSchema>, scoped!)
         input.characters = validated.characters
@@ -832,7 +819,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                     leaseVersion = acquired
                   }
                   if (ledgerTaskId) updateAnalysisTaskStatus(state.id, task.key, 'validating')
-                  validateResponse(input, useScoped, spent && original && !candidate.role_reference_input && replayAttempt === 1, spent && replayAttempt > 1)
+                  validateResponse(input, useScoped, spent && original && !candidate.role_reference_input && replayAttempt === 1)
                   if (ledgerTaskId && ledgerAttemptId && candidate.checkpoint.raw) {
                     const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
                     if (responseArtifact) {
@@ -872,9 +859,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           if (task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties') value = retainSourceScopeTransfers(state, task, value, tasks) as Result
           saved.result = value
           if (saved.context?.strategy === 'whole-source-v1') saved.context.input_hash = stableFullHash
-          if (pendingRoles.length || state.story_pending_roles?.some(item => item.task_key === task.key)) {
-            state.story_pending_roles = [...(state.story_pending_roles || []).filter(item => item.task_key !== task.key), ...pendingRoles]
-          }
+          clearPendingRoles()
           if (!candidate.checkpoint.correction_started || candidate.checkpoint.correction) delete saved.output_candidate
           delete saved.output_checkpoint; delete saved.failure; delete saved.recovery
           persist()
@@ -1087,7 +1072,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                   try {
                     expansion = parseExpansion(input)
                     if (expansion) throw new EvidenceExpansionRequested(expansion)
-                    validateResponse(input, local, false, !!retained.checkpoint.correction && formatRound > 1)
+                    validateResponse(input, local, false)
                     if (durableStoryTask && ledgerTaskId && ledgerAttemptId) {
                       updateAnalysisTaskStatus(state.id, task.key, 'validating')
                       const responseArtifact = responseArtifactForAttempt(ledgerAttemptId)
@@ -1189,9 +1174,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       if (task.kind === 'timeline' || task.kind === 'threads' || task.kind === 'uncertainties') value = retainSourceScopeTransfers(state, task, value, tasks) as Result
       saved.result = value
       if (saved.context?.strategy === 'whole-source-v1') saved.context.input_hash = stableFullHash
-      if (pendingRoles.length || state.story_pending_roles?.some(item => item.task_key === task.key)) {
-        state.story_pending_roles = [...(state.story_pending_roles || []).filter(item => item.task_key !== task.key), ...pendingRoles]
-      }
+      clearPendingRoles()
       if (!saved.output_candidate?.checkpoint.correction_started || saved.output_candidate.checkpoint.correction) delete saved.output_candidate
       delete saved.output_checkpoint
       delete saved.failure
