@@ -1,4 +1,6 @@
+import { sourceMapSectionSchema } from '../script/script-source-map.js'
 import { isSourceAnalysisContract } from './source-analysis-contracts.js'
+import { z } from 'zod'
 
 type RecordValue = Record<string, unknown>
 const record = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -35,6 +37,50 @@ function trimFields(value: unknown, fields: readonly string[]): unknown {
   return result
 }
 
+type JsonSchema = Record<string, unknown>
+let directoryEntryWire: JsonSchema | undefined
+const directoryEntryWireSchema = (): JsonSchema => directoryEntryWire ??= z.toJSONSchema(sourceMapSectionSchema, { io: 'input', unrepresentable: 'any' }) as JsonSchema
+
+function dereferenceDirectorySchema(schema: JsonSchema, root: JsonSchema): JsonSchema {
+  if (typeof schema.$ref !== 'string' || !schema.$ref.startsWith('#/')) return schema
+  let value: unknown = root
+  for (const key of schema.$ref.slice(2).split('/')) value = value && typeof value === 'object' ? (value as JsonSchema)[key.replace(/~1/g, '/').replace(/~0/g, '~')] : undefined
+  return value && typeof value === 'object' && !Array.isArray(value) ? dereferenceDirectorySchema(value as JsonSchema, root) : schema
+}
+
+function directorySchemaBranch(branches: JsonSchema[], value: unknown, root: JsonSchema): JsonSchema | undefined {
+  return branches.find(item => {
+    const resolved = dereferenceDirectorySchema(item, root)
+    if (Array.isArray(value)) return resolved.type === 'array'
+    if (value === null) return resolved.type === 'null' || Array.isArray(resolved.type) && (resolved.type as unknown[]).includes('null')
+    if (typeof value === 'number') return resolved.type === 'integer' || resolved.type === 'number' || Array.isArray(resolved.type) && (resolved.type as unknown[]).some(kind => kind === 'integer' || kind === 'number')
+    if (typeof value !== 'object') return resolved.type === typeof value || Array.isArray(resolved.type) && (resolved.type as unknown[]).includes(typeof value)
+    return resolved.type === 'object' || !!resolved.properties
+  })
+}
+
+/** Drop keys the closed directory-entry schema does not define, including nested
+ * objects. Aliases are already applied. An entry's own complete flag is removed
+ * here and is never copied onto the page. */
+function stripDirectoryEntry(value: unknown, schema: JsonSchema, root: JsonSchema): unknown {
+  schema = dereferenceDirectorySchema(schema, root)
+  const branches = (schema.anyOf || schema.oneOf) as JsonSchema[] | undefined
+  if (branches?.length) {
+    const branch = directorySchemaBranch(branches, value, root)
+    return branch ? stripDirectoryEntry(value, branch, root) : value
+  }
+  if (Array.isArray(value)) {
+    const items = schema.items
+    return items && typeof items === 'object' && !Array.isArray(items) ? value.map(item => stripDirectoryEntry(item, items as JsonSchema, root)) : value
+  }
+  if (!value || typeof value !== 'object') return value
+  const properties = schema.properties as Record<string, JsonSchema> | undefined
+  if (!properties || schema.additionalProperties !== false) return value
+  const result: RecordValue = {}
+  for (const key of Object.keys(properties)) if (Object.hasOwn(value as RecordValue, key)) result[key] = stripDirectoryEntry((value as RecordValue)[key], properties[key]!, root)
+  return result
+}
+
 /** A character-only occurrence alias equal to an event's primary evidence
  * carries no extra location. Remove only this exact numeric duplicate, never
  * a differing location that could hide an out-of-chapter event. Original wire
@@ -66,7 +112,7 @@ export function normalizeSourceOutput(name: string, value: unknown): unknown {
   if (!key || !Array.isArray(value[key])) return value
   return { ...value, [key]: value[key].map(section => {
     if (!record(section)) return section
-    return { ...trimFields(section, ['title', 'summary']) as RecordValue,
+    const normalized: RecordValue = { ...trimFields(section, ['title', 'summary']) as RecordValue,
       // These are the only optional defaulted directory fields. Wire null is
       // already treated as omitted by restoreOptionalNulls, then defaulted by
       // Zod; perform that same deterministic step before repair comparison.
@@ -78,5 +124,11 @@ export function normalizeSourceOutput(name: string, value: unknown): unknown {
       ...(Array.isArray(section.events) ? { events: section.events.map(event =>
         normalizeEventEvidence(trimFields(alias(event, 'description', 'summary'), ['summary']))) } : {}),
     }
+    // The full directory keeps unknown keys for its repair planner. A page
+    // entry is strict and has no local repair, so undefined keys are removed
+    // before that schema runs. The page object's own complete flag stays put.
+    if (name !== 'script_source_map_page') return normalized
+    const wire = directoryEntryWireSchema()
+    return stripDirectoryEntry(normalized, wire, wire)
   }) }
 }

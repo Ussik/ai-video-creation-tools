@@ -262,7 +262,9 @@ export type ScriptSourceAnalysis = {
       /** Last source unit referenced by the original continuation prefix. */
       continuation_floor?: number
       /** Closed directory items stay private until this entire output window completes. */
-      pages?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> } }
+      pages?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> }
+      /** Exact directory-slice reply. Re-entry rechecks these bytes and does not buy the same answer again. */
+      slice_reply?: ScriptSourcePartOutputCheckpoint }
     /** Complete original candidate retained until the current page is validated and appended. */
     scope_recovery?: { candidate: unknown; next_page: number; next_input_hash: string }
     boundary_repair?: { candidate_hash: string; diagnosis_hash: string; status: 'prepared' | 'completed' | 'failed';
