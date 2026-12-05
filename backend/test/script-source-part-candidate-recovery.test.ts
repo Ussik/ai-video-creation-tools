@@ -5,7 +5,6 @@ import { CompletedOutputReplayMiss, generateStructuredOutput, type StructuredGen
 import { sourceStorySchema, synthesizeSourceStoryParts } from '../src/modules/script/script-source-story-parts.js'
 import { z } from 'zod'
 import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
-import { sourceAnalysisRecoveryCheckpoints } from '../src/modules/script/script-source-checkpoints.js'
 
 function fixture() {
   const source = { filename: 'original.txt', content: '甲辰和乙巳一起回来。' }
@@ -220,48 +219,181 @@ test('an evidence-first character page resumes its exact saved response and veri
   assert.equal(pageCalls, 1)
 })
 
-test('a saved character page repairs only its unsupported roles and replays the frozen correction', async () => {
+test('a later character page drops an unmatched role and does not buy a repair', async () => {
   const f = fixture()
   f.source.content = '甲辰是守灯人。乙巳是领航员。'
   const section = f.state.sections[0]!
   section.length = f.source.content.length
   section.events = []
-  const person = (name: string, text: string) => ({ name, roles: [{ text, section_ids: [0] }], aliases: [], description: '原稿人物', section_ids: [0] })
-  const first = person('甲辰', '守灯人'), last = person('乙巳', '领航员')
-  let correctionKey: string | undefined, pageCalls = 0, correctionCalls = 0
-  const runPart = () => f.state.story_work!.tasks.find(task => task.key === 'characters:0')!
-  const replies = new Map<string, string>()
+  const person = (name: string, text?: string) => ({ name, ...(text ? { roles: [{ text, section_ids: [0] }] } : {}), aliases: [], description: '原稿人物', section_ids: [0] })
+  const first = person('甲辰', '守灯人')
+  let pageCalls = 0, correctionCalls = 0
   const generate: StructuredGenerator = async (prompt, contract) => {
     if (contract?.name === 'script_source_story_characters') {
       throw new TextOutputLimitError('{"characters":[' + JSON.stringify(first) + ',{"name":"cut', 'length')
     }
     if (contract?.name === 'script_source_story_characters_page') {
       pageCalls++
-      return JSON.stringify({ items: [person(last.name, '图书管理员')], complete: true })
+      return JSON.stringify({ items: [person('乙巳', '图书管理员')], complete: true })
     }
-    if (contract?.name === 'script_source_story_characters_page_local_repair') {
-      correctionCalls++
-      correctionKey = JSON.stringify([prompt, contract])
-      assert.deepEqual(Object.keys((contract.schema.properties as { repairs: { properties: object } }).repairs.properties), ['characters_0_roles'])
-      throw Object.assign(new Error('correction delivery unknown'), { delivery: 'unknown', statusCode: 409 })
-    }
+    if (contract?.name?.endsWith('_local_repair')) correctionCalls++
     return JSON.stringify(contract?.name === 'script_source_story_timeline' ? { timeline: [], covered_section_ids: [0] } : reply(prompt))
   }
-  await assert.rejects(run(f, generate), /correction delivery unknown/)
-  const pending = sourceAnalysisRecoveryCheckpoints(f.state).find(entry => entry.story_task_key === 'characters:0' && entry.phase === 'correction')
-  assert.ok(pending?.checkpoint?.correction_started?.intent_id)
-  assert.equal(runPart().result, undefined)
-
-  const resume: StructuredGenerator = async (prompt, contract) => {
-    assert.ok(!contract?.name.startsWith('script_source_story_characters'), 'the unknown correction must never be resent')
-    return JSON.stringify(contract?.name === 'script_source_story_timeline' ? { timeline: [], covered_section_ids: [0] } : reply(prompt))
-  }
-  resume.readCompleted = async (prompt, contract) => replies.get(JSON.stringify([prompt, contract]))
-  await assert.rejects(run(f, resume), /尚无完整响应/)
-  assert.deepEqual(sourceAnalysisRecoveryCheckpoints(f.state).find(entry => entry.phase === 'correction')?.checkpoint, pending.checkpoint)
-  replies.set(correctionKey!, JSON.stringify({ repairs: { characters_0_roles: last.roles } }))
-  const story = await run(f, resume)
-  assert.deepEqual(story.characters, [first, last])
+  const story = await run(f, generate)
+  assert.deepEqual(story.characters, [first, person('乙巳')])
   assert.equal(pageCalls, 1)
-  assert.equal(correctionCalls, 1)
+  assert.equal(correctionCalls, 0)
+  assert.equal(f.state.story_work, undefined)
+})
+
+function sentenceSource(f: ReturnType<typeof fixture>) {
+  f.source.content = '甲辰是守灯人。乙巳是领航员。'
+  const section = f.state.sections[0]!
+  section.length = f.source.content.length
+  section.characters.forEach(person => { person.evidence = { offset: 0, quote: f.source.content } })
+  section.events = []
+  return f
+}
+
+function storyPart(prompt: string) {
+  const marker = '【全剧整合资料】\n'
+  const at = prompt.lastIndexOf(marker)
+  return at < 0 ? undefined : input(prompt).part as { kind: string; section_ids?: number[]; target_names?: string[] }
+}
+
+function characterPayload(roles: Record<string, string[]>, mutate?: (character: { name: string; aliases: string[]; description: string; section_ids: number[] }) => void) {
+  return {
+    characters: ['甲辰', '乙巳'].map(name => {
+      const character = {
+        name, aliases: [] as string[], description: '原稿人物' + name, section_ids: [0],
+        ...(roles[name]?.length ? { roles: roles[name]!.map(text => ({ text, section_ids: [0] })) } : {}),
+      }
+      mutate?.(character)
+      return character
+    }),
+  }
+}
+
+function storyReply(prompt: string, characters?: unknown) {
+  const part = storyPart(prompt)
+  if (!part) throw new Error('unexpected model prompt')
+  if (part.kind === 'characters') return JSON.stringify(characters)
+  if (part.kind === 'timeline') return JSON.stringify({ timeline: [], covered_section_ids: part.section_ids })
+  if (part.kind === 'overview') return JSON.stringify({ summary: '甲辰和乙巳回来', ending: { summary: '两人回来', section_ids: [0] }, covered_section_ids: part.section_ids ?? [0] })
+  return JSON.stringify(reply(prompt))
+}
+
+test('one unmatched role is dropped and the matching role is kept without a second character call', async () => {
+  const f = sentenceSource(fixture())
+  let characterCalls = 0
+  const generate: StructuredGenerator = async (prompt, contract) => {
+    if (contract?.name?.startsWith('script_source_story_characters')) characterCalls++
+    return storyReply(prompt, characterPayload({ 甲辰: ['守灯人', '阳间镇守者'], 乙巳: ['领航员'] }))
+  }
+  const story = await run(f, generate)
+  assert.deepEqual(story.characters.find(character => character.name === '甲辰')?.roles, [{ text: '守灯人', section_ids: [0] }])
+  assert.deepEqual(story.characters.find(character => character.name === '乙巳')?.roles, [{ text: '领航员', section_ids: [0] }])
+  assert.equal(characterCalls, 1)
+  assert.equal(f.state.story_work, undefined)
+})
+
+test('a character task completes when every role fails to match the cited sentence', async () => {
+  const f = sentenceSource(fixture())
+  let characterCalls = 0
+  const generate: StructuredGenerator = async (prompt, contract) => {
+    if (contract?.name?.startsWith('script_source_story_characters')) characterCalls++
+    return storyReply(prompt, characterPayload({ 甲辰: ['阳间镇守者'], 乙巳: ['图书管理员'] }))
+  }
+  const story = await run(f, generate)
+  assert.deepEqual(story.characters.map(character => character.name), ['甲辰', '乙巳'])
+  assert.ok(story.characters.every(character => character.roles === undefined))
+  assert.equal(story.characters[0]!.description, '原稿人物甲辰')
+  assert.equal(characterCalls, 1)
+  assert.equal(f.state.story_work, undefined)
+})
+
+test('a saved unmatched-role answer is rechecked and submitted without buying it again', async () => {
+  const f = sentenceSource(fixture())
+  let purchases = 0
+  await assert.rejects(run(f, async (prompt, contract) => {
+    if (contract?.name === 'script_source_story_characters') purchases++
+    return storyReply(prompt, characterPayload({ 甲辰: ['守灯人', '阳间镇守者'], 乙巳: ['领航员'] }))
+  }, () => {
+    const candidate = f.state.story_work?.tasks.find(task => task.key === 'characters:0')?.output_candidate
+    if (candidate?.checkpoint.raw) throw new Error('stop after the complete character answer')
+  }), /检查点保存失败/)
+  assert.equal(purchases, 1)
+  const parent = f.state.story_work!.tasks.find(task => task.key === 'characters:0')!
+  assert.ok(parent.output_candidate?.checkpoint.raw)
+  parent.failure = { message: '无法安全定位一次局部纠正目标；已保留完整回答，未重发全文。原因：人物任务「characters:0」中「甲辰」的身份描述「阳间镇守者」没有所引章节的原文证据' }
+  const resume: StructuredGenerator = async (prompt, contract) => {
+    assert.ok(!contract?.name?.startsWith('script_source_story_characters'), contract?.name)
+    return storyReply(prompt)
+  }
+  const story = await run(f, resume)
+  assert.deepEqual(story.characters.find(character => character.name === '甲辰')?.roles, [{ text: '守灯人', section_ids: [0] }])
+  assert.equal(purchases, 1)
+  assert.equal(f.state.story_work, undefined)
+})
+
+test('invented aliases and missing directory names still fail the character task', async () => {
+  const invented = sentenceSource(fixture())
+  await assert.rejects(run(invented, async (prompt, contract) => {
+    if (contract?.name?.endsWith('_local_repair')) return '{"repairs":{"characters_0_aliases":["虚构别名"]}}'
+    const part = storyPart(prompt)
+    if (part?.kind !== 'characters') return storyReply(prompt)
+    return JSON.stringify(characterPayload({ 甲辰: ['守灯人'], 乙巳: ['领航员'] }, character => {
+      if (character.name === '甲辰') character.aliases = ['虚构别名']
+    }))
+  }), /虚构别名.*没有所引章节的原文或目录证据/)
+  assert.equal(invented.state.story, undefined)
+  assert.equal(invented.state.story_work!.tasks.find(task => task.key === 'characters:0')!.result, undefined)
+
+  const missing = sentenceSource(fixture())
+  await assert.rejects(run(missing, async prompt => {
+    const part = storyPart(prompt)
+    if (part?.kind !== 'characters') return storyReply(prompt)
+    return JSON.stringify({ characters: characterPayload({ 甲辰: ['守灯人'] }).characters.filter(character => character.name === '甲辰') })
+  }), /遗漏了目录已有证据的姓名或别名/)
+  assert.equal(missing.state.story, undefined)
+  assert.equal(missing.state.story_work!.tasks.find(task => task.key === 'characters:0')!.result, undefined)
+})
+
+test('a role that cites a missing or unread chapter still stops the character task', async () => {
+  const missingChapter = sentenceSource(fixture())
+  await assert.rejects(run(missingChapter, async prompt => {
+    const part = storyPart(prompt)
+    if (part?.kind !== 'characters') return storyReply(prompt)
+    const payload = characterPayload({ 甲辰: ['守灯人'], 乙巳: ['领航员'] })
+    payload.characters[0]!.roles![0]!.section_ids = [99]
+    return JSON.stringify(payload)
+  }), /真实且不重复的章节ID/)
+  assert.equal(missingChapter.state.story, undefined)
+
+  // The first name batch reads the whole manuscript. A later batch reads only
+  // the sections that contain its names, plus their immediate neighbors.
+  const unread = fixture()
+  const names = Array.from({ length: 13 }, (_, index) => `人${String(index + 1).padStart(2, '0')}`)
+  const parts = [names.map(name => `${name}是守灯人。`).join(''), '邻章只写天气。', '远处没有这两人。']
+  unread.source.content = parts.join('')
+  const offsets = [0, parts[0]!.length, parts[0]!.length + parts[1]!.length]
+  unread.state.sections = parts.map((text, index) => ({
+    offset: offsets[index]!, length: text.length, title: `第${index + 1}章`, summary: text,
+    characters: index === 0 ? names.map(name => ({ name, description: name, evidence: { offset: offsets[index]!, quote: text } })) : [],
+    events: [], open_threads: [],
+  }))
+  unread.materials = unread.state.sections.map((section, id) => ({ covered_section_ids: [id], section }))
+  const covered = unread.state.sections.map((_, id) => id)
+  await assert.rejects(run(unread, async prompt => {
+    const part = storyPart(prompt)
+    if (part?.kind === 'overview') return JSON.stringify({ summary: '众人回来', ending: { summary: '众人回来', section_ids: [0] }, covered_section_ids: covered })
+    if (part?.kind !== 'characters') return storyReply(prompt)
+    const targets = part.target_names || []
+    const characters = targets.map(name => ({
+      name, aliases: [] as string[], description: '原稿人物' + name, section_ids: [0],
+      ...(name === '人13' ? { roles: [{ text: '守灯人', section_ids: [2] }] } : {}),
+    }))
+    return JSON.stringify({ characters })
+  }), /人物身份引用了本批尚未读取的章节/)
+  assert.equal(unread.state.story, undefined)
 })

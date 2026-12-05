@@ -226,16 +226,23 @@ test('a pre-dispatch denial can resume one exact reservation without adding to t
   assert.equal(budget.requests[0]!.status, 'completed')
 })
 
-test('multiple unsupported character roles target the role lists and preserve unrelated character fields', () => {
+test('unsupported character roles do not open a model repair or abandon other targets', () => {
   const role = { text: '推断职位', section_ids: [0] }
-  const candidate = { characters: ['甲辰', '乙巳'].map(name => ({ name, aliases: [name + '的称呼'], roles: [role] })) }
   const schema = z.object({ characters: z.array(z.object({ name: z.string(), aliases: z.array(z.string()),
-    roles: z.array(z.object({ text: z.string(), section_ids: z.array(z.number()) })).optional() })) })
-  const issues = candidate.characters.map(character => ({ task_key: 'characters:0', character_name: character.name, name: role.text,
-    section_ids: [0], evidence_section_ids: [] }))
-  const failure = { issues: [], error: { sourceEvidenceIssue: issues[0], sourceRoleEvidenceIssues: issues } }
-  const plan = storyPartLocalRepair(schema, 1, {})(candidate, failure)!
-  assert.deepEqual(plan.apply({ repairs: { characters_0_roles: [], characters_1_roles: [] } }),
-    { characters: candidate.characters.map(character => ({ ...character, roles: [] })) })
+    roles: z.array(z.object({ text: z.string(), section_ids: z.array(z.number()) })).optional(),
+    section_ids: z.array(z.number()) })) })
+  const present = { name: '乙巳', aliases: ['乙巳的称呼'], roles: [role], section_ids: [4] }
+  const candidate = { characters: [present] }
+  const missing = { task_key: 'characters:0', character_name: '甲辰', name: role.text, section_ids: [0], evidence_section_ids: [] as number[] }
+  const failure = { issues: [] as [], error: { sourceEvidenceIssue: missing, sourceRoleEvidenceIssues: [missing] } }
+  const kept = storyPartLocalRepair(schema, 1, {}, { retainedCharacterNames: new Set(['甲辰']) })(candidate, failure)
+  const absent = storyPartLocalRepair(schema, 1, {})(candidate, failure)
+  const replaced = { ...present, section_ids: [0] }
+  for (const plan of [kept, absent]) {
+    assert.ok(plan)
+    assert.deepEqual(plan!.apply({ repairs: { characters_0: replaced } }), { characters: [replaced] })
+  }
+  assert.equal(storyPartLocalRepair(schema, 1, {})(
+    { characters: [{ name: '甲辰', aliases: [], roles: [role], section_ids: [0] }] }, failure), undefined)
   assert.throws(() => storyPartLocalRepair(schema, 1, {}, { legacyRoleRepair: true, rejectLegacyRoleRepair: true })(candidate, failure), /旧纠正请求只允许修改别名/)
 })
