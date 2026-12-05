@@ -33,12 +33,24 @@ export type ScriptSourceAnnotation = { first_unit: number; last_unit: number; ki
 export type ScriptSourcePartOutputCheckpoint = {
   automatic_next?: ScriptSourcePartOutputCheckpoint
   input_hash?: string; raw?: string; original_raw?: string; correction?: { input_hash: string; raw: string }
+  /** Completed provider text retained after an output-limit truncation. */
+  output_limit?: true
   initial_started?: { input_hash: string; intent_id?: string }; correction_started?: { input_hash: string; intent_id?: string }
   syntax_repair?: { policy: 'quoted-lines-v1' | 'quoted-lines-v2-deterministic' | 'quoted-lines-v3-local' | 'stage-content-v1-insertion-only'; original_hash: string; repaired_hash: string; escape_offsets: number[] }
   correction_request?: { base_input_hash: string; input_hash: string; prompt: string;
     contract: { name: string; schema: Record<string, unknown>; wrapped?: boolean; request_policy?: 'script_review' | 'script_review_answer' | 'script_evidence' } }
   local_repair?: { input_hash: string; correction_hash: string; candidate_hash: string; candidate: unknown;
     remaining_target_keys: string[]; retained_target_keys: string[]; diagnostics: string }
+}
+/** Closed story-list items adopted from a truncated reply, plus the windows still owed. */
+export type ScriptSourceStoryListProgress = {
+  items: unknown[]
+  /** Index into the original batch. -1 means nothing in that batch is committed yet. */
+  cursor: number
+  replies: Array<{ section_ids: number[]; raw: string; complete?: true }>
+  windows?: Record<string, ScriptSourcePartOutputCheckpoint>
+  consumed?: string[]
+  stopped?: 'identity' | 'empty'
 }
 export type ScriptSourceQualityFinding = {
   kind: 'omission' | 'unsupported' | 'causality'; explanation: string; unit_ids: number[]
@@ -149,6 +161,7 @@ export type ScriptSourceAnalysis = {
     output_candidate?: { context_hash: string; replay_version?: number; role_reference_input?: true; constrained_evidence_selection?: true;
       previous_failure?: { message: string; evidence?: ScriptSourceCharacterEvidenceIssue };
       checkpoint: ScriptSourcePartOutputCheckpoint }
+    list_progress?: ScriptSourceStoryListProgress
     output_checkpoint?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> }
     recovery?: 'character-coverage-v1'
     context?: { strategy: 'whole-source-v1' | 'character-evidence-v1'; input_hash: string; fallback_from_hash?: string; reason?: string }

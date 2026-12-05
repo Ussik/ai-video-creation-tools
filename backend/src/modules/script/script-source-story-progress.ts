@@ -3,6 +3,7 @@ import { isStructuredOutputError } from '../generation/model-output.js'
 import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
+import { settledStoryListPartial } from './source-story-request-attempts.js'
 export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
@@ -14,16 +15,33 @@ export function sourceStoryTaskCheckpoints(task: StoryTask) {
   const pages = Object.entries(task.output_checkpoint?.steps || {})
     .flatMap(([key, entry]) => key.startsWith(sourceStoryPageResponsePrefix)
       ? [{ checkpoint: sourceCheckpointLeaf(entry.value as ScriptSourcePartOutputCheckpoint), binding: entry.input_hash }] : [])
-  return [{ checkpoint: sourceCheckpointLeaf(task.output_candidate?.checkpoint), binding: task.output_candidate?.context_hash }, ...pages]
+  const windows = Object.values(task.list_progress?.windows || {})
+    .map(checkpoint => ({ checkpoint: sourceCheckpointLeaf(checkpoint), binding: undefined }))
+  return [{ checkpoint: sourceCheckpointLeaf(task.output_candidate?.checkpoint), binding: task.output_candidate?.context_hash }, ...pages, ...windows]
 }
 
-export function sourceStoryTaskResponseFact(task: StoryTask) {
+function storyListRetained(task: StoryTask, state?: ScriptSourceAnalysis): boolean {
+  if (task.result !== undefined || !/^(timeline|threads|uncertainties):/.test(task.key)) return false
+  if (task.list_progress?.replies?.some(reply => reply.raw.trim())) return true
+  if (sourceStoryTaskCheckpoints(task).some(({ checkpoint }) => checkpoint?.output_limit === true && typeof checkpoint.raw === 'string' && checkpoint.raw.trim().length > 0)) return true
+  return !!state && !!settledStoryListPartial(state.id, task.key)
+}
+
+export function sourceStoryTaskResponseFact(task: StoryTask, state?: ScriptSourceAnalysis) {
   const responses = sourceStoryTaskCheckpoints(task).map(({ checkpoint }) => sourceCheckpointResponseFact(checkpoint))
-  const saved = responses.some(fact => fact.saved)
-  const initial_unknown = responses.some(fact => fact.initial_unknown)
+  let saved = responses.some(fact => fact.saved)
+  let initial_unknown = responses.some(fact => fact.initial_unknown)
   const correction_unknown = responses.some(fact => fact.correction_unknown)
+  const windowUnknown = Object.values(task.list_progress?.windows || {}).some(checkpoint => sourceCheckpointResponseFact(checkpoint).response === 'unknown_response')
+  const retained = storyListRetained(task, state)
+  if (retained && !windowUnknown && !correction_unknown) {
+    saved = true
+    initial_unknown = false
+  }
+  const truncated = retained && !windowUnknown && !correction_unknown
   return { saved, initial_unknown, correction_unknown,
-    response: initial_unknown || correction_unknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const }
+    response: initial_unknown || correction_unknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const,
+    ...(truncated ? { truncated: true as const } : {}) }
 }
 
 export function rejectedSourceStoryResponse(task: StoryTask, issue: unknown): { rejected_response?: true } {
@@ -57,12 +75,12 @@ export function sourceEvidenceSelectionRetry(state: ScriptSourceAnalysis, task: 
 export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAnalysis['story_progress'] {
   if (state.story || !state.story_work?.tasks.length) return
   const tasks = state.story_work.tasks
-  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => sourceStoryTaskResponseFact(task).correction_unknown).map(task => task.key),
+  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => sourceStoryTaskResponseFact(task, state).correction_unknown).map(task => task.key),
     pending: tasks.filter(task => task.result === undefined).map(task => {
       const cp = sourceCheckpointLeaf(task.output_candidate?.checkpoint)
-      const fact = sourceStoryTaskResponseFact(task)
-      const status = fact.response === 'unknown_response' ? 'unknown_response' : cp?.correction ? 'correction_exhausted'
-        : fact.saved ? 'saved_response' : 'pending'
+      const fact = sourceStoryTaskResponseFact(task, state)
+      const status = fact.response === 'unknown_response' ? 'unknown_response' : fact.truncated ? 'pending'
+        : cp?.correction ? 'correction_exhausted' : fact.saved ? 'saved_response' : 'pending'
       const batch = /^\w+:(\d+)$/.exec(task.key)
       const dependencyBlocked = (state.story_work?.plan_version ?? 1) < 3 && /^characters:[1-9]\d*$/.test(task.key) && !task.failure && !task.output_candidate &&
         tasks.some(parent => ['overview', 'characters:0'].includes(parent.key) && parent.result === undefined)
@@ -113,7 +131,7 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     available: true, action: 'continue', message: '重试会重新请求失败批次，已完成结果直接复用。',
   }
   if (state.story_fact_policy === 'evidence-first' &&
-    !pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response') &&
+    !pending.some(task => sourceStoryTaskResponseFact(task, state).response === 'unknown_response') &&
     pending.some(task => task.key.startsWith('timeline:') && task.event_batches !== undefined)) {
     return { available: true, action: 'continue', message: '已核对的事件有独立记录，重试会从剩余事件继续。' }
   }
@@ -140,8 +158,12 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   }
   if (pending.some(task => task.failure?.code === 'source_request_sibling_pending' && !hasSourceStoryCorrectionContinuation(state, task))) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '其他子任务的请求仍待核对；已保存回答可复用，但其恢复许可不能用于当前子任务。' }
-  if (pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
+  if (pending.some(task => sourceStoryTaskResponseFact(task, state).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '有请求已开始但尚无完整回答，请核对对应请求；其他子任务不能使用它的恢复许可。' }
+  if (pending.some(task => sourceStoryTaskResponseFact(task, state).truncated && !task.list_progress?.stopped)) return {
+    available: true, action: 'continue',
+    message: prefix + '输出上限截断且正文已在手里，这是进度：闭合条目会提交，只继续请求剩下的内容。核对请求只用于正文没回来的请求。',
+  }
   if (pending.some(task => task.failure && task.output_candidate?.replay_version !== sourceStoryReplayVersion)) return {
     available: true, action: 'revalidate', message: prefix + '可先重新校验已保存回答并查找精确完成记录；不会刷新纠正额度或转用其他任务的恢复许可。',
   }

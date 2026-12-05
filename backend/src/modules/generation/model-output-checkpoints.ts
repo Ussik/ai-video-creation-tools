@@ -23,6 +23,8 @@ export const structuralRepairAuditSchema = z.object({ candidate: z.unknown(), ca
  * never represent validated/applied business content. */
 export type StructuredOutputCheckpoint = {
   input_hash?: string; raw?: string; original_raw?: string
+  /** Completed provider text that stopped at the output limit. Not an unknown delivery. */
+  output_limit?: true
   /** Untrusted complete catalog root; retained for one field correction only. */
   correction_candidate?: z.infer<typeof catalogCorrectionCandidateSchema>
   correction?: { input_hash: string; raw: string }

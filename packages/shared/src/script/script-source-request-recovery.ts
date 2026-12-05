@@ -11,11 +11,15 @@ export function sourceCheckpointLeaf(checkpoint?: ScriptSourcePartOutputCheckpoi
 }
 export function sourceCheckpointResponseFact(checkpoint?: ScriptSourcePartOutputCheckpoint) {
   checkpoint = sourceCheckpointLeaf(checkpoint)
-  const initialUnknown = !!checkpoint?.initial_started && typeof checkpoint.raw !== 'string'
+  // A completed output-limit body is progress. Unknown means the request
+  // started and no body came back to keep.
+  const truncated = checkpoint?.output_limit === true && typeof checkpoint.raw === 'string' && checkpoint.raw.trim().length > 0
+  const initialUnknown = !!checkpoint?.initial_started && typeof checkpoint.raw !== 'string' && !truncated
   const correctionUnknown = !!checkpoint?.correction_started && typeof checkpoint.correction?.raw !== 'string'
   const saved = typeof checkpoint?.raw === 'string' || typeof checkpoint?.correction?.raw === 'string'
   return { saved, initial_unknown: initialUnknown, correction_unknown: correctionUnknown,
-    response: initialUnknown || correctionUnknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const }
+    response: initialUnknown || correctionUnknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const,
+    ...(truncated ? { truncated: true as const } : {}) }
 }
 
 export type SourceRequestReconciliation = {

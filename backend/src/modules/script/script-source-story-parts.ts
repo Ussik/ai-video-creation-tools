@@ -28,6 +28,8 @@ import { groups, sourceStoryTasks, type SourceStoryTask } from './script-source-
 import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
 import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStoryReplayVersion, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
+import { isStoryListKind, readClosedStoryItems, shrinkStoryWindow, storyListCursor, type StoryListKind } from './script-source-story-list-cursor.js'
+import { settledStoryListPartial } from './source-story-request-attempts.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
@@ -355,7 +357,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   // has an unknown delivery. Do not dispatch queued siblings during this pass.
   const localValidationOnly = isLocalModelReplayOnly()
   const deliveryUnknown = (task: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]) =>
-    task.result === undefined && sourceStoryTaskResponseFact(task).response === 'unknown_response'
+    task.result === undefined && sourceStoryTaskResponseFact(task, state).response === 'unknown_response'
   const interruptedTasks = checkpoint.tasks.filter(deliveryUnknown)
   const hasUnknownDelivery = () => interruptedTasks.some(deliveryUnknown)
   const pendingRequest = () => {
@@ -392,7 +394,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       ? { ...task, recovery_round: retryRound }
       : task
     if (hasUnknownDelivery() && saved.result === undefined && !generate.readCompleted &&
-      (!sourceStoryTaskResponseFact(saved).saved || deliveryUnknown(saved))) throw pendingRequest()
+      (!sourceStoryTaskResponseFact(saved, state).saved || deliveryUnknown(saved))) throw pendingRequest()
     // Scoped tasks can request distant evidence through the global locator index.
     const localThreadEvidence = (scopedThreads || state.story_work?.policy === 'source-story-v7' && saved.scoped_retry === true) &&
       (task.kind === 'threads' || task.kind === 'uncertainties')
@@ -771,6 +773,17 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         candidates.push({ context_hash: candidateHash(useScoped), checkpoint: {} })
       }
       for (const candidate of candidates) {
+        if (isStoryListKind(task.kind)) {
+          const checkpointRaw = typeof candidate.checkpoint.raw === 'string' ? candidate.checkpoint.raw : undefined
+          const truncatedCheckpoint = candidate.checkpoint.output_limit === true && !!checkpointRaw?.trim()
+          const listed = saved.list_progress?.replies.some(reply => reply.raw.trim())
+          const ledgerPartial = !checkpointRaw && !listed ? settledStoryListPartial(state.id, task.key) : undefined
+          const retainedRaw = truncatedCheckpoint ? checkpointRaw : listed ? saved.list_progress?.replies.find(reply => reply.raw.trim())?.raw : ledgerPartial
+          if (retainedRaw?.trim()) {
+            limitedResponse = new TextOutputLimitError(retainedRaw, 'length')
+            break
+          }
+        }
         ledgerAttemptId = undefined
         let failure: unknown
         let replayAttempt = 1
@@ -966,6 +979,119 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       try {
         value = !evidenceMode && saved.recovery === 'character-coverage-v1' ? await recoverCoverage() : await runModelStep(`script_source_story_${task.kind}`, signal, async () => {
           const stepSignal = modelStepSignal(signal)!
+          const sameIds = (left: readonly number[], right: readonly number[]) => left.length === right.length && left.every((id, index) => id === right[index])
+          const scopeStop = () => Object.assign(new Error('这一批的章节或单元号对不上，已停住这一批'), { code: 'source_story_scope_invalid', retryable: false })
+          const emptyStop = () => Object.assign(new Error('缩小这一批后仍没有闭合条目，已停住这一批'), { code: 'source_story_output_limit', retryable: false })
+          const continueStoryList = async (seed?: string): Promise<Result> => {
+            const batch = [...(task.section_ids || [])]
+            if (!batch.length || !isStoryListKind(task.kind)) throw emptyStop()
+            const kind: StoryListKind = task.kind
+            const progress = saved.list_progress ??= { items: [], cursor: -1, replies: [] }
+            if (progress.stopped === 'identity') throw scopeStop()
+            if (progress.stopped === 'empty') throw emptyStop()
+            const seeded = (seed?.trim()
+              || (saved.output_candidate?.checkpoint.output_limit === true && typeof saved.output_candidate.checkpoint.raw === 'string' ? saved.output_candidate.checkpoint.raw : '')
+              || (!progress.replies.some(reply => reply.raw.trim()) ? settledStoryListPartial(state.id, task.key) || '' : '')).trim()
+            if (seeded && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
+            const held = saved.output_candidate?.checkpoint
+            if (held && (held.output_limit || seeded)) {
+              delete held.raw; delete held.original_raw; delete held.output_limit; delete held.initial_started
+            }
+            saved.list_progress = progress
+            persist()
+            const unitIds = new Set(scriptSourcePassages(source.content).flatMap(passage => passage.units.map(unit => unit.id)))
+            const remember = (window: number[], raw: string, complete: boolean) => {
+              const existing = progress.replies.find(reply => sameIds(reply.section_ids, window))
+              if (existing) { existing.raw = raw; if (complete) existing.complete = true; return }
+              progress.replies.push({ section_ids: [...window], raw, ...(complete ? { complete: true as const } : {}) })
+            }
+            const textFor = async (window: number[]): Promise<{ raw: string; complete: boolean }> => {
+              const existing = progress.replies.find(reply => sameIds(reply.section_ids, window))
+              if (existing?.raw.trim()) return { raw: existing.raw, complete: existing.complete === true }
+              const windowKey = JSON.stringify(window)
+              const windowCheckpoint = (progress.windows ??= {})[windowKey] ??= {}
+              const narrowed: Task = { ...requestTask, section_ids: window }
+              const prompt = `这一批只续写尚未提交的章节 ${window.join('、')}。已经闭合的 ${progress.items.length} 条不再输出。只写本窗口里新的闭合条目；游标从最后一条继续，输出被截断时已闭合的条目会提交。\n` +
+                partPrompt(narrowed, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source)
+              const schema = (kind === 'timeline' ? timelineSchema : kind === 'threads' ? threadsSchema : uncertaintiesSchema) as z.ZodType<Result>
+              try {
+                const value = await generateStructuredOutput(`script_source_story_${kind}`, schema, ledgerGenerate, prompt, {
+                  signal: stepSignal, checkpoint: windowCheckpoint, guardInitialDispatch: true, preserveInputIdentity: true,
+                  maxAttempts: 1, stopOnBusinessError: true, persistCheckpoint: () => { saved.list_progress = progress; persist() },
+                })
+                const raw = JSON.stringify(value)
+                delete windowCheckpoint.raw; delete windowCheckpoint.original_raw; delete windowCheckpoint.output_limit; delete windowCheckpoint.initial_started
+                remember(window, raw, true)
+                saved.list_progress = progress
+                persist()
+                return { raw, complete: true }
+              } catch (error) {
+                if (error instanceof TextOutputLimitError && error.outputLimitKind === 'text' && error.delivery === 'completed' && error.partialText.trim()) {
+                  const raw = typeof windowCheckpoint.raw === 'string' && windowCheckpoint.raw.trim() ? windowCheckpoint.raw : error.partialText
+                  delete windowCheckpoint.raw; delete windowCheckpoint.original_raw; delete windowCheckpoint.output_limit; delete windowCheckpoint.initial_started
+                  remember(window, raw, false)
+                  saved.list_progress = progress
+                  persist()
+                  return { raw, complete: false }
+                }
+                saved.list_progress = progress
+                persist()
+                throw error
+              }
+            }
+            const settle = async (window: number[]): Promise<'advanced' | 'identity' | 'empty'> => {
+              const key = JSON.stringify(window)
+              if (progress.consumed?.includes(key)) return 'empty'
+              const reply = await textFor(window)
+              const read = readClosedStoryItems(reply.raw, kind, state.sections.length, window, unitIds)
+              if (read.halt === 'identity') {
+                if (read.items.length) progress.items.push(...read.items)
+                progress.stopped = 'identity'
+                saved.list_progress = progress
+                persist()
+                return 'identity'
+              }
+              const next = storyListCursor(batch, read.items, progress.cursor, kind, task.scope_version)
+              if (read.items.length && next > progress.cursor) {
+                progress.items.push(...read.items)
+                progress.cursor = next
+                progress.consumed = [...(progress.consumed || []), key]
+                saved.list_progress = progress
+                persist()
+                return 'advanced'
+              }
+              if (reply.complete) {
+                const at = batch.indexOf(window[window.length - 1]!)
+                if (at > progress.cursor) {
+                  if (read.items.length) progress.items.push(...read.items)
+                  progress.cursor = at
+                  progress.consumed = [...(progress.consumed || []), key]
+                  saved.list_progress = progress
+                  persist()
+                  return 'advanced'
+                }
+              }
+              progress.consumed = [...(progress.consumed || []), key]
+              saved.list_progress = progress
+              persist()
+              return 'empty'
+            }
+            while (progress.cursor < batch.length - 1) {
+              const window = batch.slice(progress.cursor + 1)
+              const outcome = await settle(window)
+              if (outcome === 'identity') throw scopeStop()
+              if (outcome === 'advanced') continue
+              const smaller = shrinkStoryWindow(window)
+              if (!smaller) { progress.stopped = 'empty'; saved.list_progress = progress; persist(); throw emptyStop() }
+              const shrunk = await settle(smaller)
+              if (shrunk === 'identity') throw scopeStop()
+              if (shrunk !== 'advanced') { progress.stopped = 'empty'; saved.list_progress = progress; persist(); throw emptyStop() }
+            }
+            const envelope = kind === 'timeline' ? { timeline: progress.items, covered_section_ids: batch } : { [kind]: progress.items }
+            const normalized = kind === 'uncertainties' ? normalizeSourceUncertainties(envelope, batch, state.sections.length) : envelope
+            validateResponse(normalized as Result, false)
+            return normalized as Result
+          }
           const pageList = async (partialText = ''): Promise<Result> => {
             if (task.kind === 'overview') throw new Error('全剧概览不能当作列表分页')
             const listKey = task.kind === 'characters' || task.kind === 'characters_merge' ? 'characters' : task.kind
@@ -1014,10 +1140,14 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             }))
             return validatePage(items)
           }
+          if (isStoryListKind(task.kind) && (limitedResponse || saved.list_progress?.replies.length || saved.list_progress?.stopped || saved.output_candidate?.checkpoint.output_limit || settledStoryListPartial(state.id, task.key))) {
+            if (limitedResponse && !(limitedResponse.outputLimitKind === 'text' && limitedResponse.delivery === 'completed' && limitedResponse.partialText.trim())) throw limitedResponse
+            return continueStoryList(limitedResponse?.partialText)
+          }
           if (limitedResponse && !useScoped && task.kind !== 'overview') return pageList(limitedResponse.partialText)
           if (limitedResponse && task.kind === 'overview') throw limitedResponse
           const request = async (local: boolean): Promise<Result> => {
-            if (!local && saved!.output_checkpoint && task.kind !== 'overview') return pageList()
+            if (!local && saved!.output_checkpoint && task.kind !== 'overview' && !isStoryListKind(task.kind)) return pageList()
             let scopeRequired: CharacterScopeRequired | undefined
             let expansion: z.infer<typeof requestedEvidenceSchema> | undefined
             const binding = candidateHash(local)
@@ -1129,6 +1259,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                   }
                   if (task.kind === 'overview') throw error
                   if (local) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
+                  if (isStoryListKind(task.kind)) {
+                    if (error.outputLimitKind === 'text' && error.delivery === 'completed' && error.partialText.trim()) return continueStoryList(error.partialText)
+                    throw error
+                  }
                   return pageList(error.partialText)
                 }
                 throw error
@@ -1325,7 +1459,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     if (reconciling || localValidationOnly) {
       const priority = (task: Task) => {
         const saved = checkpoint.tasks.find(t => t.key === task.key)
-        return saved?.result !== undefined ? 3 : saved && sourceStoryTaskResponseFact(saved).saved ? 2 : saved?.output_candidate ? 1 : 0
+        return saved?.result !== undefined ? 3 : saved && sourceStoryTaskResponseFact(saved, state).saved ? 2 : saved?.output_candidate ? 1 : 0
       }
       stage.sort((a, b) => priority(b) - priority(a))
     }
