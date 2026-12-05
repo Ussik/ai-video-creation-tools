@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ScriptSourceAnalysis } from '@video-studio/shared/script/script-source-document'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
-import { generateStructuredOutput, outputContract, restoreOptionalNulls, type StructuredGenerator } from '../generation/model-output.js'
+import { generateStructuredOutput, isStructuredOutputError, outputContract, restoreOptionalNulls, type StructuredGenerator } from '../generation/model-output.js'
 import { normalizeSourceOutput } from '../generation/source-output-normalization.js'
 import { createGenerationSteps } from './script-generation-steps.js'
 import { normalizePagedResponse } from './script-review-pagination.js'
@@ -55,22 +55,38 @@ function adoptClosedSections(partial: string, selected: SourcePassage[]): Sectio
   return adopted
 }
 
-function adoptClosedItems(partial: string, prefix: Section[], selected: SourcePassage[], floor: number): Section[] {
+/** Closed items in order. Schema failure stops the walk. A boundary or unit
+ * failure is reported separately so a bad unit does not become a shorter retry. */
+function readClosedItems(candidates: unknown[], prefix: Section[], selected: SourcePassage[], floor: number): { added: Section[]; halt: 'schema' | 'boundary' | 'end' } {
   const wire = z.toJSONSchema(sourceMapSectionSchema, { io: 'input', unrepresentable: 'any' })
   const added: Section[] = []
-  for (const candidate of recoverArrayStream(partial, 'items')) {
+  for (const candidate of candidates) {
     let item: Section
     try {
       const normalized = (normalizeSourceOutput('script_source_map_page', { items: [candidate] }) as { items: unknown[] }).items[0]
       item = sourceMapSectionSchema.parse(restoreOptionalNulls(normalized, wire))
-    } catch { break }
-    if (item.start_unit <= floor) break
+    } catch { return { added, halt: 'schema' } }
+    if (item.start_unit <= floor) return { added, halt: 'boundary' }
     const merged = [...prefix, ...added, item]
-    const problems = sourceMapBoundaryProblems({ sections: merged }, selected)
-    if (problems.length || !sourceMapSchema.safeParse({ sections: merged }).success) break
+    if (sourceMapBoundaryProblems({ sections: merged }, selected).length || !sourceMapSchema.safeParse({ sections: merged }).success) return { added, halt: 'boundary' }
     added.push(item)
   }
-  return added
+  return { added, halt: 'end' }
+}
+
+function adoptClosedItems(partial: string, prefix: Section[], selected: SourcePassage[], floor: number): Section[] {
+  return readClosedItems(recoverArrayStream(partial, 'items'), prefix, selected, floor).added
+}
+
+const omittedDirectoryReply = '…（中间内容已省略）…'
+
+/** A frozen page reply still holds the provider bytes. A clipped diagnostic is
+ * not a safe prefix. Boundary failures use their own error and are not salvaged. */
+function savedDirectoryReply(issue: unknown): string | undefined {
+  if (!isStructuredOutputError(issue) || !issue.message.startsWith('无法安全定位一次局部纠正目标')) return undefined
+  const raw = (issue as { raw_output?: unknown }).raw_output
+  if (typeof raw !== 'string' || raw.includes(omittedDirectoryReply)) return undefined
+  return raw
 }
 
 function directoryPageMeta(prompt: string): { page?: number; total?: number; filename?: string } {
@@ -200,18 +216,28 @@ export async function generateSourceMapOutput(prompt: string, selected: SourcePa
   const readSlice = async (floor: number, endUnitId: number | undefined, prefix: Section[]): Promise<SliceRead> => {
     const slicePrompt = directorySlicePrompt(selected, floor, meta, endUnitId, options.allPassages)
     if (!slicePrompt) return { added: [], complete: true }
+    const reply = (checkpoint.slice_reply ??= {})
     try {
       const page = await generateStructuredOutput('script_source_map_page', pageSchema, generate, slicePrompt, {
         signal, budgetMs: options.budgetMs, maxAttempts: 1, structuralRepair: false, stopOnBusinessError: true,
         localRepairOnly: true, planSyntaxRepair: undefined, planLocalRepair: undefined, normalize: normalizePagedResponse,
+        checkpoint: reply, persistCheckpoint: options.persist,
         validate: value => { assertRemainder(prefix, value.items, value.complete, floor, selected) },
       })
       assertRemainder(prefix, page.items, page.complete, floor, selected)
       return { added: page.items, complete: page.complete }
     } catch (issue) {
       signal.throwIfAborted()
-      if (!(issue instanceof TextOutputLimitError) || issue.outputLimitKind !== 'text') throw issue
-      return { added: adoptClosedItems(issue.partialText, prefix, selected, floor), complete: false, limit: issue }
+      if (issue instanceof TextOutputLimitError && issue.outputLimitKind === 'text') {
+        return { added: adoptClosedItems(issue.partialText, prefix, selected, floor), complete: false, limit: issue }
+      }
+      const saved = savedDirectoryReply(issue)
+      if (saved !== undefined) {
+        const salvaged = readClosedItems(recoverArrayStream(saved, 'items'), prefix, selected, floor)
+        if (salvaged.halt === 'boundary') throw issue
+        return { added: salvaged.added, complete: false }
+      }
+      throw issue
     }
   }
   if (checkpoint.seed) {

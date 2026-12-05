@@ -225,3 +225,104 @@ test('replays a complete saved directory response with bare speech quotes inside
   assert.equal(store.checkpoint.original_raw, malformed)
   assert.equal(store.checkpoint.syntax_repair?.escape_offsets.length, 4)
 })
+
+test('directory entries with complete and undefined fields are deleted once and the cursor continues', async () => {
+  const store = storage()
+  const expected = structuredClone(sections)
+  expected[1]!.characters = [{ name: '沈月', description: '接过钥匙的人', evidence: { unit_id: facts[1]!.id } }]
+  const noisy = {
+    ...expected[1], complete: true, __drop_ignore: true, made_up: 'x',
+    characters: [{ name: '沈月', description: '接过钥匙的人', nickname: '月', evidence: { unit_id: facts[1]!.id, note: 'drop' } }],
+  }
+  const pageCalls: string[] = []
+  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length')
+    assert.equal(contract!.name, 'script_source_map_page')
+    pageCalls.push(request)
+    if (pageCalls.length === 1) return JSON.stringify({ items: [noisy] })
+    assert.equal(request.includes('__drop_ignore'), false)
+    assert.equal(request.includes('第二场'), false)
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.ok(request.includes('第三场'))
+    return JSON.stringify({ items: [sections[2]], complete: true })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist })
+  assert.equal(pageCalls.length, 2)
+  assert.deepEqual(result.sections, expected)
+  assert.equal(Object.hasOwn(result.sections[1]!, 'complete'), false)
+  assert.equal(JSON.stringify(result).includes('__drop_ignore'), false)
+  assert.equal(JSON.stringify(result).includes('nickname'), false)
+})
+
+test('a page that stays invalid after dropping fields keeps the closed prefix and continues', async () => {
+  const store = storage()
+  const prompts: string[] = []
+  const broken = { ...sections[2], title: '', complete: true, __drop_ignore: 1 }
+  const result = await generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length')
+    prompts.push(request)
+    if (prompts.length === 1) return JSON.stringify({ items: [{ ...sections[1], complete: true, __drop_ignore: 1 }, broken], complete: true })
+    assert.equal(request.includes('第二场'), false)
+    assert.equal(request.includes('沈月接过钥匙'), false)
+    assert.ok(request.includes('第三场'))
+    return JSON.stringify({ items: [sections[2]], complete: true })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist })
+  assert.equal(prompts.length, 2)
+  assert.deepEqual(result.sections, sections)
+})
+
+test('undefined fields do not relax a fabricated unit or a duplicate boundary', async () => {
+  for (const problem of ['fabricated', 'duplicate'] as const) {
+    const store = storage()
+    let pageCalls = 0
+    const invalid = structuredClone(problem === 'duplicate' ? sections[0]! : sections[1]!)
+    if (problem === 'duplicate') invalid.summary = 'same boundary with a different description'
+    if (problem === 'fabricated') invalid.start_unit = 999999
+    Object.assign(invalid, { complete: true, __drop_ignore: 1 })
+    await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
+      if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length')
+      pageCalls++
+      const items = problem === 'fabricated' ? [sections[1], invalid] : [invalid]
+      return JSON.stringify({ items, complete: true })
+    }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), /章节|原文范围|目录/)
+    assert.equal(pageCalls, 1, problem)
+    assert.deepEqual(savedItems(store.saved()), sections.slice(0, 1), problem)
+  }
+})
+
+test('a page with no closed entry after dropping fields shrinks once and stops', async () => {
+  const store = storage()
+  const lengths: number[] = []
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async (request, contract) => {
+    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length')
+    lengths.push(request.length)
+    return JSON.stringify({ items: [{ complete: true, __drop_ignore: 1, made_up: 'x' }], complete: false })
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: store.persist }), issue => issue instanceof TextOutputLimitError)
+  assert.equal(lengths.length, 2)
+  assert.ok(lengths[1]! < lengths[0]!)
+  assert.deepEqual(savedItems(store.saved()), sections.slice(0, 1))
+})
+
+test('a saved directory reply with undefined fields is rechecked without another purchase', async () => {
+  const store = storage()
+  let pageCalls = 0
+  const noisyPage = JSON.stringify({
+    items: [{ ...sections[1], complete: true, __drop_ignore: true }, { ...sections[2], debug: 1 }],
+    complete: true,
+  })
+  await assert.rejects(generateSourceMapOutput(prompt, selected, async (_request, contract) => {
+    if (contract!.name === 'script_source_map') throw new TextOutputLimitError(partial(sections.slice(0, 1)), 'length')
+    pageCalls++
+    return noisyPage
+  }, {
+    signal: signal(), checkpoint: store.checkpoint, persist: () => {
+      if (store.checkpoint.slice_reply?.raw?.includes('__drop_ignore')) throw new Error('stop after the complete directory answer')
+    },
+  }), /结构输出检查点保存失败/)
+  assert.equal(pageCalls, 1)
+  assert.match(store.checkpoint.slice_reply?.raw || '', /__drop_ignore/)
+  const result = await generateSourceMapOutput(prompt, selected, async () => {
+    assert.fail('saved response must not be purchased again')
+  }, { signal: signal(), checkpoint: store.checkpoint, persist: () => {} })
+  assert.equal(pageCalls, 1)
+  assert.deepEqual(result.sections, sections)
+})
