@@ -38,6 +38,7 @@ const requestCorrelations = new WeakMap<FastifyRequest, string>()
 const requestStartedAt = new WeakMap<FastifyRequest, number>()
 const requestStableKeys = new WeakMap<FastifyRequest, StableKeys>()
 const requestRejections = new WeakSet<FastifyRequest>()
+const preexistingCorrelations = new WeakSet<FastifyRequest>()
 const canvasCommitCodes = new WeakMap<FastifyRequest, string>()
 type StableKeys = { signature?: string; designId?: string; shotIds?: string[]; draftId?: string }
 const runtimeId = operationCorrelationRuntimeId
@@ -148,9 +149,7 @@ function sourceFacts(input: { analysisId?: string; operationId?: string; operati
     const context = safeJson(item.trace_context) as { local_replay?: unknown; replay?: unknown; legacy_checkpoint_replay?: unknown; local_projection?: unknown; completed_request_read?: unknown } | undefined
     return context?.local_replay === true || context?.replay === true || context?.legacy_checkpoint_replay === true || context?.local_projection === true || context?.completed_request_read === true
   }).length
-  const terminal: OperationTerminalState = run.status === 'ready' ? 'succeeded' : run.status === 'failed' ? 'failed'
-    : run.status === 'cancelled' ? 'cancelled' : run.status === 'paused' ? 'interrupted'
-      : ['queued', 'running'].includes(run.status) ? 'running' : 'unknown'
+  const terminal = statusTerminal(run.status)?.terminal || 'unknown'
   return { terminal, trace: trace || attemptTrace, modelTaskIds: [`source:${analysisId}`],
     resultCount: artifacts, reuseCount: reuse, contractVersion: safeOperationVersion(run.schema_version),
     validationVersion: safeOperationVersion(run.validator_version), attemptCount: attempts.length, dispatchCount: dispatch,
@@ -167,10 +166,12 @@ function directorFacts(input: { taskId?: string; operationResult?: Record<string
   if (!task) return { modelTaskIds: [`director:${taskId}`], unknown: ['director_task_not_persisted'] }
   const snapshot = safeJson(task.snapshot)
   const status = String(snapshot?.status || task.status)
-  const terminal: OperationTerminalState = status === 'succeeded' ? 'succeeded' : status === 'failed' ? 'failed'
-    : status === 'cancelled' ? 'cancelled' : status === 'paused' || status === 'interrupted' ? 'interrupted'
-      : status === 'running' ? 'running' : 'unknown'
-  return { terminal, modelTaskIds: [`director:${taskId}`], unknown: [] }
+  const terminal = statusTerminal(status)?.terminal || 'unknown'
+  const events = Array.isArray(snapshot?.events) ? snapshot!.events as Array<Record<string, unknown>> : []
+  const done = events.find(event => event?.type === 'done')
+  const classification = done?.classification_version
+  const validationVersion = safeOperationVersion(typeof classification === 'number' ? String(classification) : classification)
+  return { terminal, ...(validationVersion ? { validationVersion } : {}), modelTaskIds: [`director:${taskId}`], unknown: [] }
 }
 
 function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
@@ -191,9 +192,7 @@ function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operat
   const snapshot = state?.snapshot && typeof state.snapshot === 'object' ? state.snapshot as Record<string, unknown> : undefined
   const id = taskId || safeOperationId(snapshot?.id)
   const status = String(snapshot?.status || '')
-  const terminal: OperationTerminalState | undefined = !snapshot ? undefined
-    : status === 'succeeded' ? 'succeeded' : status === 'failed' ? 'failed'
-      : status === 'cancelled' ? 'cancelled' : status === 'interrupted' ? 'interrupted' : status === 'running' ? 'running' : 'unknown'
+  const terminal: OperationTerminalState | undefined = !snapshot ? undefined : statusTerminal(status)?.terminal || 'unknown'
   const resultObject = snapshot?.result && typeof snapshot.result === 'object' ? snapshot.result as Record<string, unknown> : undefined
   const scenes = Array.isArray(resultObject?.scenes) ? resultObject.scenes.length : undefined
   const modelTaskIds = id ? [`storyboard:${id}`] : []
@@ -221,10 +220,7 @@ function canvasFacts(input: { runId?: string; projectId: string; operationResult
     const found = runs.find(item => item.id === runId)
     if (found) { status = String(found.state || ''); const profiles = (found.plan as { profiles?: unknown[] } | undefined)?.profiles; resultCount = Array.isArray(profiles) ? profiles.length : undefined; break }
   }
-  const terminal: OperationTerminalState | undefined = !status ? undefined
-    : status === 'complete' ? 'succeeded' : status === 'failed' ? 'failed'
-      : status === 'cancelled' ? 'cancelled' : status === 'partial' ? 'partial' : status === 'unknown' ? 'unknown' : status === 'interrupted' ? 'interrupted'
-        : status === 'running' || status === 'idle' ? 'running' : 'unknown'
+  const terminal: OperationTerminalState | undefined = !status ? undefined : statusTerminal(status)?.terminal || 'unknown'
   return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [],
     unknown: status === 'unknown' ? ['unknown_delivery'] : status ? [] : ['canvas_run_not_persisted'] }
 }
@@ -540,6 +536,18 @@ function stableKeysFrom(value: Record<string, unknown> | undefined): StableKeys 
     .filter((item): item is string => typeof item === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(item)))].sort()
   return { ...(signature ? { signature } : {}), ...(designId ? { designId } : {}), ...(shotIds.length ? { shotIds } : {}), ...(draftId ? { draftId } : {}) }
 }
+function payloadVersion(value: unknown): string | undefined {
+  return safeOperationVersion(typeof value === 'number' ? String(value) : value)
+}
+
+function businessResultCount(payload: Record<string, unknown> | undefined): number | undefined {
+  if (!payload) return
+  const nested = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : undefined
+  for (const value of [payload.created_shots, payload.result_count]) { const count = safeOperationCount(value); if (count !== undefined) return count }
+  for (const list of [payload.shots, payload.documents, payload.artifacts, nested(payload.tool_draft)?.documents, nested(payload.result)?.documents])
+    if (Array.isArray(list)) return list.length
+}
+
 function stableCanvasKey(keys: StableKeys): string | undefined {
   if (keys.designId) return `design:${keys.designId}`
   if (keys.shotIds?.length) return `shots:${keys.shotIds.join(',')}`
@@ -706,7 +714,7 @@ function safe(work: () => void) {
   try { work() } catch { /* Observation never owns business execution. */ }
 }
 
-function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; once: (event: string, listener: () => void) => unknown } }, target: OperationCorrelationRow) {
+function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; once: (event: string, listener: () => void) => unknown; writableEnded?: boolean } }, target: OperationCorrelationRow, durable: () => boolean) {
   if (typeof reply.raw.write !== 'function' || typeof reply.raw.once !== 'function') return
   let done = false, failed = false, buffer = ''
   const record = (event: Record<string, unknown>) => {
@@ -716,7 +724,9 @@ function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; o
       const keys = stableKeysFrom(event)
       if (keys.draftId) recordOperationKey(target.id, 'director_tool_draft', keys.draftId)
       recordOperationOutcome(target.id, { terminalState: 'succeeded', termination: 'completed', confirmation: 'not_requested',
-        persistence: 'not_requested', propagate: false, unknownFacts: keys.draftId ? ['candidate_ready'] : ['reply_completed'] })
+        persistence: 'not_requested', propagate: false, ...(businessResultCount(event) !== undefined ? { resultCount: businessResultCount(event) } : {}),
+        ...(payloadVersion(event.classification_version) ? { validationVersion: payloadVersion(event.classification_version) } : {}),
+        unknownFacts: keys.draftId ? ['candidate_ready'] : ['reply_completed'] })
     } else if (type === 'error') {
       failed = true
       recordOperationOutcome(target.id, { terminalState: 'failed', termination: 'failed', propagate: false, unknownFacts: ['stream_error'] })
@@ -736,8 +746,12 @@ function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; o
   const write = reply.raw.write.bind(reply.raw)
   reply.raw.write = ((chunk: unknown, ...args: unknown[]) => { inspect(chunk); return write(chunk, ...args) })
   reply.raw.once('close', () => {
-    if (!done && !failed) recordOperationOutcome(target.id, { terminalState: 'unknown', termination: 'unknown',
-      propagate: false, unknownFacts: ['stream_terminal_unobserved'] })
+    if (done || failed) return
+    if (durable()) { recordOperationOutcome(target.id, { propagate: false, historicalFacts: ['stream_view_disconnected'] }); return }
+    // A viewer that goes away before the server ends the response is an
+    // explicit cancellation, not an unknown execution. A clean close still
+    // has no done/error receipt and remains unknown in onResponse.
+    if (!reply.raw.writableEnded) recordOperationOutcome(target.id, { terminalState: 'cancelled', termination: 'cancelled', propagate: false })
   })
 }
 
@@ -755,22 +769,24 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       const headerValue = request.headers[aiOperationHeader]
       const headerId = safeOperationId(Array.isArray(headerValue) ? headerValue[0] : headerValue)
       const stable = stableRequestId(domain, request, headerId)!
+      const creation = { created: false }
       let correlation: OperationCorrelationRow | undefined
       if (stable.parentId) {
         const parent = resolveOperationCorrelation(stable.parentId, projectId)
         if (parent && stable.roundKind !== 'business') {
           correlation = beginOperationRound(parent.id, { domain, operationId: headerId, stage: stageForRoute(domain, route),
             roundKind: stable.roundKind, roundKey: safeOperationId(`${domain}:${request.method}:${route}`) || undefined,
-            projectId, quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) })
+            projectId, quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) }, creation)
         } else {
           correlation = beginBusinessOperation({ id: stable.id, projectId, domain, operationId: headerId,
-            stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) })
+            stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) }, creation)
         }
       } else {
         correlation = beginBusinessOperation({ id: stable.id, projectId, domain, operationId: headerId,
-          stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) })
+          stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true, modelExpected: !isNonModelRoute(route, request.url) }, creation)
       }
       if (!correlation) return done()
+      if (!creation.created) preexistingCorrelations.add(request)
       requestCorrelations.set(request, correlation.id)
       if (headerId) linkOperationAlias(correlation.id, headerId)
       requestStableKeys.set(request, { ...stableKeysFrom((request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : undefined) as Record<string, unknown> | undefined),
@@ -787,7 +803,10 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         request.raw.once('aborted', lost); reply.raw.once('close', lost)
       }
       if (/\/script\/director\/chat\/stream$/.test(route)) {
-        try { observeDirectorStream(reply, correlation) } catch { /* Observation never blocks the stream. */ }
+        try { observeDirectorStream(reply, correlation, () => {
+          const taskId = correlation!.id.startsWith('director:') ? correlation!.id.slice(9) : directorTaskIdFor(request, correlation!)
+          return !!taskId && directorSnapshotStatus(taskId) !== undefined
+        }) } catch { /* Observation never blocks the stream. */ }
       }
       return withOperationCorrelation({ id: correlation.id, projectId, domain, stage: stageForRoute(domain, route), operationId: headerId,
         roundKind: correlation.round_kind, parentId: correlation.parent_id || undefined }, done)
@@ -819,9 +838,14 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         if (reply.statusCode >= 400 && reply.statusCode < 500) {
           // A rejected request or a not-dispatched retry is evidence, not a
           // new business terminal. Keep the original success/failure intact.
+          // A first rejected action, however, is a known refusal: it must not
+          // stay running and turn into an unknown execution after a restart.
           requestRejections.add(request)
+          const freshOperationRejected = !preexistingCorrelations.has(request)
+            && ['running', 'unknown'].includes(target.terminal_state)
           recordOperationOutcome(target.id, { observedAt: requestStartedAt.get(request), propagate: false,
-            ...(isActionOnlyRoute(request.routeOptions.url || request.url) ? { terminalState: 'unknown', termination: 'unknown' } : {}),
+            ...(isActionOnlyRoute(request.routeOptions.url || request.url) ? { terminalState: 'unknown', termination: 'unknown' }
+              : freshOperationRejected ? { terminalState: 'failed', termination: 'failed' } : {}),
             historicalFacts: ['request_rejected', requestRejectionCode(parsed), ...(writeReceipt ? ['write_not_committed'] : [])] })
           return
         }
@@ -840,16 +864,18 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           const persistence = writeReceipt ? (writeFailure ? 'failed' : 'saved')
             : parsed.saved === true || parsed.committed === true ? 'saved'
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.persistence_state
-          const receiptResultCount = safeOperationCount(parsed.created_shots)
-            ?? (Array.isArray(parsed.shots) ? parsed.shots.length : undefined)
-            ?? safeOperationCount(parsed.result_count)
+          const receiptResultCount = businessResultCount(parsed)
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
-            observedAt: requestStartedAt.get(request), allowTerminalChange: semantics.allowTerminalChange, propagate,
+            observedAt: requestStartedAt.get(request),
+            allowTerminalChange: semantics.allowTerminalChange || (outcome.terminal === 'succeeded' && (writeReceipt || isActionOnlyRoute(request.routeOptions.url || request.url))),
+            propagate,
             ...(outcome.unknownFacts?.length ? { unknownFacts: outcome.unknownFacts } : {}),
             ...(confirmation !== target.confirmation_state ? { confirmation } : {}),
             ...(persistence !== target.persistence_state ? { persistence } : {}),
+            ...(writeFailure ? { historicalFacts: ['write_failed'] } : {}),
             ...(receiptResultCount !== undefined ? { resultCount: receiptResultCount } : {}),
+            ...(payloadVersion(parsed.classification_version) ? { validationVersion: payloadVersion(parsed.classification_version) } : {}),
             ...(safeOperationCount(parsed.reuse_count) !== undefined ? { reuseCount: parsed.reuse_count } : {}) })
         }
       }
@@ -892,7 +918,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         const taskId = directorTaskIdFor(request, target)
         const status = taskId ? directorSnapshotStatus(taskId) : undefined
         const mapped = status ? statusTerminal(status) : undefined
-        if (mapped) {
+        if (mapped && mapped.terminal !== 'running') {
           recordOperationOutcome(target.id, { terminalState: mapped.terminal, termination: mapped.termination, observedAt,
             allowTerminalChange: semantics.allowTerminalChange, propagate: semantics.propagate })
           return
@@ -904,11 +930,15 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           allowTerminalChange: semantics?.allowTerminalChange === true,
           propagate: semantics?.prepare ? true : semantics?.propagate !== false })
       } else if (semantics?.stream && target.terminal_state === 'running') {
-        // A clean HTTP close without a durable task/snapshot is only an API
-        // receipt. Leave an explicit unknown fact instead of success or an
-        // indefinitely running business operation; an aborted non-durable
-        // stream is a cancellation, while a durable task keeps its snapshot.
-        recordOperationOutcome(target.id, { terminalState: request.raw.aborted ? 'cancelled' : 'unknown',
+        // A durable task survives the viewer. Its stream close is only a viewer
+        // disconnect recorded as history; the business terminal is reconciled
+        // from the task/snapshot later. A stream without a persistent task is
+        // only an API receipt: an aborted one is a cancellation, a clean close
+        // is an explicit unknown, never a success.
+        const taskId = directorTaskIdFor(request, target)
+        if (taskId ? directorSnapshotStatus(taskId) !== undefined : target.id.startsWith('director:') && semantics.directorTask) {
+          recordOperationOutcome(target.id, { observedAt, propagate: false, historicalFacts: ['stream_view_disconnected'] })
+        } else recordOperationOutcome(target.id, { terminalState: request.raw.aborted ? 'cancelled' : 'unknown',
           termination: request.raw.aborted ? 'cancelled' : 'unknown', observedAt,
           ...(request.raw.aborted ? {} : { unknownFacts: ['stream_terminal_unobserved'] }), propagate: false })
       }

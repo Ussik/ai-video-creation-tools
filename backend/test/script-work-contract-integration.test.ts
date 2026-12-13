@@ -105,6 +105,9 @@ test('the real stage-design route writes every outline column in one body call a
   const previews = value.activity.filter((entry: any) => entry.artifact_preview).map((entry: any) => entry.artifact_preview)
   assert.equal(previews.length, 9)
   assert.equal(previews.flatMap((preview: any) => preview.artifacts).length, 9)
+  const generationIds = operationCorrelationsByKey(f.project.id, 'director_tool_draft', value.tool_draft.id)
+  assert.equal(generationIds.length, 1)
+  assert.equal(reconcileOperationCorrelation(generationIds[0]!)!.model.result_count, 9)
   assert.deepEqual(f.formal(), before, 'a fully generated and reviewed preview still cannot write formal data')
   assert.equal(one('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', f.project.id), undefined, 'the final tool draft replaces generation checkpoints')
   assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress.documents.length, 9, 'pending creation drafts keep every column readable')
@@ -460,4 +463,77 @@ test('real SSE director stream links the done tool draft and does not turn a cle
   await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: getToolDraft(f.project.id, draft.id)!.version, approved: true })
   const commit = reconcileOperationCorrelation(`director-draft:${draft.id}:commit`)!
   assert.ok(commit.links.some(link => link.kind === 'director_tool_draft' && link.to_id === generationIds[0]))
+})
+
+test('durable director stream viewer disconnect reconciles from the task instead of exporting unknown', { timeout: 15000 }, async t => {
+  const f = await fixture(), taskId = crypto.randomUUID(), conversationId = crypto.randomUUID()
+  const originalFetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!String(url).startsWith('https://work-contract-fixture.invalid')) return originalFetch(url as string, init)
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    return draftCompletenessFixtureResponse(init) || response(wireTypes(JSON.parse(String(init?.body))))
+  })
+  const address = await app.listen({ host: '127.0.0.1', port: 0 })
+  const controller = new AbortController()
+  const streamResponse = await fetch(address + `/api/projects/${f.project.id}/script/director/chat/stream`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal,
+    body: JSON.stringify({ model_id: f.model.id, mode: 'script', workflow: { stage: 'outline', intent: 'stage_design' }, use_tools: false,
+      messages: [{ role: 'user', text: '完成全剧故事设计，先提供草稿预览。' }],
+      task: { id: taskId, conversation: { id: conversationId, messages: [{ id: 'question', role: 'user', text: '完成全剧故事设计，先提供草稿预览。' }] },
+        execution: { title: '生成故事资料', request: '完成全剧故事设计，先提供草稿预览。', started_at: Date.now() } } }),
+  })
+  assert.equal(streamResponse.status, 200)
+  const pending = streamResponse.body?.getReader().read().catch(() => undefined)
+  await new Promise(resolve => setTimeout(resolve, 400)); controller.abort(); await pending
+  let status = ''
+  for (let index = 0; index < 200; index++) {
+    status = one<{ status: string }>('SELECT status FROM script_director_tasks WHERE id=?', taskId)?.status || ''
+    if (status === 'succeeded' || status === 'failed') break
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.equal(status, 'succeeded', 'the server-owned task finishes after the viewer disconnects')
+  const view = reconcileOperationCorrelation(`director:${taskId}`)!
+  assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
+  assert.equal(view.unknown_facts.includes('stream_terminal_unobserved'), false)
+  assert.ok(view.history_facts.includes('stream_view_disconnected'))
+  const resubscribed = await fetch(address + `/api/projects/${f.project.id}/script/director/tasks/${taskId}/stream`, { method: 'GET' })
+  assert.equal(resubscribed.status, 200)
+  await resubscribed.text()
+  const afterResubscribe = reconcileOperationCorrelation(`director:${taskId}`)!
+  assert.equal(afterResubscribe.terminal.state, 'succeeded')
+  assert.equal(afterResubscribe.unknown_facts.includes('stream_terminal_unobserved'), false)
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', `director:${taskId}`)
+  const restarted = reconcileOperationCorrelation(`director:${taskId}`)!
+  assert.equal(restarted.terminal.state, 'succeeded')
+  assert.equal(restarted.unknown_facts.includes('restart_unknown_outcome'), false)
+})
+
+test('a commit storage failure followed by a successful retry reports the written result, never the old failure', { timeout: 10000 }, async t => {
+  const f = await fixture()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => draftCompletenessFixtureResponse(init) || response(wireTypes(JSON.parse(String(init?.body)))))
+  const generated = await f.chat()
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft, project = f.project.id.replace(/'/g, "''")
+  db.exec(`CREATE TEMP TRIGGER fail_artifact_insert BEFORE INSERT ON script_artifacts WHEN NEW.project_id='${project}' BEGIN SELECT RAISE(FAIL,'storage unavailable'); END`)
+  const failure = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
+  db.exec('DROP TRIGGER fail_artifact_insert')
+  assert.equal(failure.statusCode, 500)
+  const failedView = reconcileOperationCorrelation(`director-draft:${draft.id}:commit`)!
+  assert.equal(failedView.terminal.state, 'failed'); assert.equal(failedView.persistence, 'failed')
+  assert.equal(failedView.unknown_facts.includes('write_not_committed'), false)
+  assert.ok(failedView.history_facts.includes('write_failed'))
+  const retried = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
+  assert.equal(retried.statusCode, 200, retried.body)
+  assert.equal(f.script().artifacts!.filter(doc => scriptStageArtifacts.outline.includes(doc.artifact_type as any)).length, 9)
+  const saved = reconcileOperationCorrelation(`director-draft:${draft.id}:commit`)!
+  assert.equal(saved.terminal.state, 'succeeded'); assert.equal(saved.confirmation, 'confirmed'); assert.equal(saved.persistence, 'saved')
+  assert.equal(saved.model.result_count, 9)
+  assert.equal(saved.unknown_facts.includes('write_not_committed'), false)
+  assert.ok(saved.history_facts.includes('write_failed'))
+  const late = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
+  assert.equal(late.statusCode, 409)
+  const afterLate = reconcileOperationCorrelation(`director-draft:${draft.id}:commit`)!
+  assert.equal(afterLate.terminal.state, 'succeeded'); assert.equal(afterLate.persistence, 'saved')
+  assert.equal(afterLate.unknown_facts.includes('write_not_committed'), false)
+  assert.ok(afterLate.history_facts.includes('request_rejected'))
 })

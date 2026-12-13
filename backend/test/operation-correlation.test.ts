@@ -20,7 +20,7 @@ const { canvasPreparationRuns } = await import('../src/modules/canvas/canvas-pre
 const { generationUnitStore } = await import('../src/modules/generation/generation-unit-store.js')
 const { beginTextRequest } = await import('../src/infrastructure/providers/text-request-usage.js')
 const { operationCorrelationMetadataForTrace } = await import('../src/modules/observability/operation-correlation.js')
-const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
+const { createModelRequestObservation, registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
 const { createLangfuseTracer, readLangfuseConfig } = await import('../src/infrastructure/observability/langfuse-tracing.js')
 initDb()
@@ -860,12 +860,12 @@ test('source dispatch and settlement follow delivery enums, not failed status or
 
 test('director tool-draft commit and discard are separate actions and late conflicts cannot undo success', async () => {
   const app = Fastify(); registerOperationCorrelation(app)
-  app.post('/api/projects/:id/script/director/chat', async () => ({ reply: '候选', tool_draft: { id: 'draft-one' } }))
+  app.post('/api/projects/:id/script/director/chat', async () => ({ reply: '候选', tool_draft: { id: 'draft-one', documents: Array.from({ length: 9 }, (_, index) => ({ id: index })) } }))
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/commit', async (request, reply) => {
     const fail = (request.body as { fail?: string } | undefined)?.fail
     if (fail === '409') return reply.code(409).send({ code: 'draft_changed' })
     if (fail === '500') return reply.code(500).send({ code: 'storage_failed' })
-    return { status: 'saved' }
+    return { status: 'saved', documents: Array.from({ length: 9 }, (_, index) => ({ id: index })) }
   })
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async () => ({ status: 'discarded' }))
   const p = project()
@@ -876,6 +876,8 @@ test('director tool-draft commit and discard are separate actions and late confl
     let view = reconcileOperationCorrelation('director-draft:draft-one:commit')!
     assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.confirmation, 'confirmed'); assert.equal(view.persistence, 'saved')
     assert.ok(view.links.some(link => link.kind === 'director_tool_draft' && link.to_id === 'director-chat-op'))
+    assert.equal(view.model.result_count, 9)
+    assert.equal(reconcileOperationCorrelation('director-chat-op')!.model.result_count, 9)
     assert.equal(view.unknown_facts.includes('zero_dispatch_success'), false)
     assert.equal(view.unknown_facts.includes('director_task_not_persisted'), false)
     const late = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: { fail: '409' } })
@@ -900,6 +902,11 @@ test('director tool-draft commit and discard are separate actions and late confl
     const failedView = reconcileOperationCorrelation('director-draft:draft-four:commit')!
     assert.equal(failedView.terminal.state, 'failed'); assert.equal(failedView.persistence, 'failed')
     assert.equal(failedView.model.model_success_count, 0)
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-four/commit`, payload: {} })
+    const recoveredWrite = reconcileOperationCorrelation('director-draft:draft-four:commit')!
+    assert.equal(recoveredWrite.terminal.state, 'succeeded'); assert.equal(recoveredWrite.confirmation, 'confirmed'); assert.equal(recoveredWrite.persistence, 'saved')
+    assert.equal(recoveredWrite.model.result_count, 9); assert.equal(recoveredWrite.unknown_facts.includes('write_not_committed'), false)
+    assert.ok(recoveredWrite.history_facts.includes('write_failed'))
     const discard = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-two/discard`, payload: {} })
     assert.equal(discard.statusCode, 200)
     const discarded = reconcileOperationCorrelation('director-draft:draft-two:discard')!
@@ -965,4 +972,98 @@ test('production shape dispatched with delivery unknown is dispatched but not mi
   assert.equal(view.attempts[0]!.dispatch, 'dispatched')
   assert.equal(view.attempts[0]!.delivery, 'unknown')
   assert.equal(view.unknown_facts.includes('dispatch_evidence_missing'), false)
+})
+
+test('a first rejected cross-project operation closes as a known refusal and never becomes unknown after restart', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const a = project('拒绝来源 A'), b = project('拒绝来源 B'), shared = 'shared-rejected-operation'
+  app.post('/api/projects/:id/script/director/chat', async (request, reply) => {
+    if ((request.params as { id: string }).id === b) return reply.code(409).send({ code: 'ai_operation_conflict', outcome_certainty: 'not_dispatched' })
+    return { status: 'completed', classification_version: 8, reply: '已受理' }
+  })
+  try {
+    const accepted = await app.inject({ method: 'POST', url: `/api/projects/${a}/script/director/chat`, headers: { 'x-ai-operation-id': shared }, payload: {} })
+    assert.equal(accepted.statusCode, 200)
+    const rejected = await app.inject({ method: 'POST', url: `/api/projects/${b}/script/director/chat`, headers: { 'x-ai-operation-id': shared }, payload: {} })
+    assert.equal(rejected.statusCode, 409)
+    const aView = reconcileOperationCorrelation(resolveOperationCorrelation(shared, a)!.id)!
+    assert.equal(aView.terminal.state, 'succeeded')
+    assert.equal(aView.validation_version, '8'); assert.equal(aView.unknown_facts.includes('validation_version_unknown'), false)
+    const bRow = resolveOperationCorrelation(shared, b)!
+    assert.notEqual(bRow.id, resolveOperationCorrelation(shared, a)!.id)
+    const refused = reconcileOperationCorrelation(bRow.id)!
+    assert.equal(refused.terminal.state, 'failed'); assert.equal(refused.terminal.business_success, false)
+    assert.equal(refused.model.dispatch_count, 0); assert.equal(refused.model.settlement_count, 0); assert.equal(refused.model.model_success_count, 0)
+    assert.ok(refused.history_facts.includes('request_rejected')); assert.ok(refused.history_facts.includes('ai_operation_conflict'))
+    assert.equal(refused.unknown_facts.includes('restart_unknown_outcome'), false)
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', bRow.id)
+    const restarted = reconcileOperationCorrelation(bRow.id)!
+    assert.equal(restarted.terminal.state, 'failed'); assert.equal(restarted.unknown_facts.includes('restart_unknown_outcome'), false)
+    assert.equal(reconcileOperationCorrelation(resolveOperationCorrelation(shared, a)!.id)!.terminal.state, 'succeeded')
+  } finally { await app.close() }
+})
+
+test('a non-durable director stream cancelled by the viewer is cancelled, not an unknown terminal', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/director/chat/stream', async (_request, reply) => {
+    reply.hijack()
+    reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    reply.raw.write('data: {"type":"progress","stage":"preparing","text":"准备中"}\n\n')
+    await new Promise<void>(resolve => reply.raw.once('close', resolve))
+    return reply
+  })
+  const p = project('取消流项目')
+  try {
+    const address = await app.listen({ host: '127.0.0.1', port: 0 }), controller = new AbortController()
+    const response = await fetch(address + `/api/projects/${p}/script/director/chat/stream`, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ai-operation-id': 'cancelled-stream-op' }, body: '{}', signal: controller.signal })
+    assert.equal(response.status, 200)
+    const pending = response.body?.getReader().read().catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 100)); controller.abort(); await pending
+    let view = reconcileOperationCorrelation('cancelled-stream-op')!
+    for (let index = 0; index < 40 && view.terminal.state === 'running'; index++) {
+      await new Promise(resolve => setTimeout(resolve, 25)); view = reconcileOperationCorrelation('cancelled-stream-op')!
+    }
+    assert.equal(view.terminal.state, 'cancelled'); assert.equal(view.terminal.termination, 'cancelled')
+    assert.equal(view.unknown_facts.includes('stream_terminal_unobserved'), false)
+  } finally { app.server.closeAllConnections(); await app.close() }
+})
+
+test('a streamed director done collects the reply classification version instead of leaving it unknown', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/director/chat/stream', async (_request, reply) => {
+    reply.hijack()
+    reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    reply.raw.write('data: {"type":"done","classification_version":8,"reply":"完成"}\n\n')
+    reply.raw.end()
+    return reply
+  })
+  const p = project('流式版本项目')
+  try {
+    const address = await app.listen({ host: '127.0.0.1', port: 0 })
+    const response = await fetch(address + `/api/projects/${p}/script/director/chat/stream`, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ai-operation-id': 'stream-version-op' }, body: '{}' })
+    assert.equal(response.status, 200); await response.text()
+    const view = reconcileOperationCorrelation('stream-version-op')!
+    assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.validation_version, '8')
+    assert.equal(view.unknown_facts.includes('validation_version_unknown'), false)
+    assert.ok(view.unknown_facts.includes('contract_version_unknown'))
+  } finally { app.server.closeAllConnections(); await app.close() }
+})
+
+test('a durable director export waits for the business task terminal and then records success, not the viewer disconnect', async () => {
+  const p = project('导出对账项目'), taskId = 'export-reconcile-task'
+  directorTask(p, taskId, 'running')
+  const root = beginBusinessOperation({ id: `director:${taskId}`, projectId: p, domain: 'director', modelTaskId: `director:${taskId}`, httpAccepted: true })!
+  const finishes: Array<{ value: string; metadata?: { terminal_state?: string } }> = []
+  const tracer = { observation: () => ({ dispatch() {}, metrics() {},
+    finish(value: string, metadata?: { terminal_state?: string }) { finishes.push({ value, metadata }) } }) }
+  const observation = createModelRequestObservation({ taskId: `director:${taskId}`, projectId: p, owner: 'request' }, tracer as never)
+  observation.finish('succeeded')
+  assert.equal(finishes.length, 0, 'export waits while the durable task is still running')
+  db.prepare("UPDATE script_director_tasks SET status='succeeded',snapshot=? WHERE id=?").run(JSON.stringify({ id: taskId, project_id: p, status: 'succeeded' }), taskId)
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'succeeded')
+  assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'succeeded')
+  assert.equal(finishes[0]!.metadata?.terminal_state, 'succeeded')
 })

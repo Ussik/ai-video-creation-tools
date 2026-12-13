@@ -29,22 +29,6 @@ export type OperationCorrelationAttemptRow = {
   reuse_count: number; facts: string; created_at: string; updated_at: string;
 }
 type AttemptRow = OperationCorrelationAttemptRow
-export type OperationAttemptReconciliation = {
-  request_id: string; model_task_id?: string; stage?: string; transport: string; dispatch: 'not_dispatched' | 'dispatched' | 'unknown';
-  settlement: 'unknown' | 'settled'; delivery?: string; model_success: boolean; metrics_only: boolean; result_reused: boolean;
-  failure?: string; result_count: number; reuse_count: number; legacy: boolean;
-}
-export type OperationReconciliation = {
-  id: string; project_id: string; domain: OperationDomain; parent_id?: string; round_kind: OperationRoundKind; round_index: number;
-  round_key?: string; operation_id?: string; business_task_id?: string; model_task_id?: string; environment: OperationEnvironment;
-  build_version: string; contract_version?: string; validation_version?: string; stage?: string; quota_source: OperationQuotaSource;
-  trace: { name: string; state: OperationTraceState; trace_id?: string; root_span_id?: string };
-  terminal: { state: OperationTerminalState; termination: OperationTermination; source: 'correlation' | 'domain' | 'operation' | 'runtime' | 'unknown'; business_success: boolean };
-  confirmation: OperationConfirmationState; persistence: OperationPersistenceState;
-  model: { dispatch_count: number; settlement_count: number; model_success_count: number; metrics_only_count: number;
-    auxiliary_dispatch_count: number; legacy_attempt_count: number; legacy_settled_count: number; result_count: number; reuse_count: number };
-  attempts: OperationAttemptReconciliation[]; unknown_facts: string[]; created_at: string; updated_at: string;
-}
 type BeginOperationInput = {
   id?: string; projectId: string; domain: OperationDomain; operationId?: string; businessTaskId?: string; modelTaskId?: string;
   stage?: string; roundKind?: OperationRoundKind; parentId?: string; roundIndex?: number; roundKey?: string;
@@ -173,7 +157,7 @@ export function resolveOperationCorrelation(value: string, projectId?: string): 
   return projectId ? row(scopedCorrelationId(projectId, id)) : undefined
 }
 
-export function beginBusinessOperation(input: BeginOperationInput): OperationCorrelationRow | undefined {
+export function beginBusinessOperation(input: BeginOperationInput, meta?: { created: boolean }): OperationCorrelationRow | undefined {
   initOperationCorrelation()
   if (!tablesAvailable) return
   const requested = safeOperationId(input.id) || randomUUID()
@@ -182,6 +166,7 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
   const scoped = crossProject ? scopedCorrelationId(input.projectId, requested) : requested
   const existing = row(scoped) || aliasTarget(requested, input.projectId)
   if (existing) {
+    if (meta) meta.created = false
     const directRequested = row(requested)
     const crossExisting = !!directRequested && directRequested.id !== existing.id && directRequested.project_id !== existing.project_id
     const next = {
@@ -201,6 +186,7 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
     return row(existing.id)
   }
   const id = scoped
+  if (meta) meta.created = true
   const parent = safeOperationId(input.parentId) ? resolveOperationCorrelation(input.parentId!, input.projectId) : undefined
   const roundKind = operationRoundKinds.includes(input.roundKind as OperationRoundKind) ? input.roundKind! : 'business'
   const roundIndex = safeOperationCount(input.roundIndex) ?? (roundKind === 'business' ? 0
@@ -224,13 +210,13 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
   return row(id)
 }
 
-export function beginOperationRound(parentId: string, input: Omit<BeginOperationInput, 'parentId' | 'projectId'> & { projectId?: string }): OperationCorrelationRow | undefined {
+export function beginOperationRound(parentId: string, input: Omit<BeginOperationInput, 'parentId' | 'projectId'> & { projectId?: string }, meta?: { created: boolean }): OperationCorrelationRow | undefined {
   const parent = resolveOperationCorrelation(parentId)
   if (!parent) return undefined
   const roundKind = input.roundKind && input.roundKind !== 'business' ? input.roundKind : 'subtask'
   const roundIndex = input.roundIndex ?? (all<{ n: number }>('SELECT count(*) AS n FROM operation_correlations WHERE parent_id=?', parent.id).at(0)?.n || 0)
   return beginBusinessOperation({ ...input, id: input.id || `${parent.id}:${roundKind}:${roundIndex}`, projectId: input.projectId || parent.project_id,
-    parentId: parent.id, roundKind, roundIndex })
+    parentId: parent.id, roundKind, roundIndex }, meta)
 }
 
 function attempt(correlationId: string, requestId: string): AttemptRow | undefined {
