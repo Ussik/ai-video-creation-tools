@@ -16,6 +16,10 @@ const {
 } = await import('../src/modules/observability/operation-correlation.js')
 const { registerAiOperations, initAiOperations } = await import('../src/modules/generation/ai-operations.js')
 const { initSourceAnalysisTaskLedger } = await import('../src/modules/script/source-analysis-task-ledger.js')
+const { canvasPreparationRuns } = await import('../src/modules/canvas/canvas-preparation-runs.js')
+const { generationUnitStore } = await import('../src/modules/generation/generation-unit-store.js')
+const { beginTextRequest } = await import('../src/infrastructure/providers/text-request-usage.js')
+const { operationCorrelationMetadataForTrace } = await import('../src/modules/observability/operation-correlation.js')
 const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
 const { createLangfuseTracer, readLangfuseConfig } = await import('../src/infrastructure/observability/langfuse-tracing.js')
@@ -632,4 +636,31 @@ test('a canvas run with unknown state stays unknown instead of being reported as
   const view = reconcileOperationCorrelation(root.id)!
   assert.equal(view.terminal.state, 'unknown')
   assert.notEqual(view.terminal.state, 'interrupted')
+})
+
+
+test('a real canvas accepted-then-interrupted run stays unknown in view, DB and export metadata', async () => {
+  const p = project(), requestId = 'canvas-unknown-http-run'
+  const scope = { projectId: p, sceneIds: ['scene'], signature: 'a'.repeat(64), namespaces: ['visual-profiles:offline-fixture'] }
+  const plan = { signature: scope.signature, scene_ids: scope.sceneIds, profiles: [], status: 'complete' as const }
+  const coordinator = canvasPreparationRuns(scope), controller = new AbortController()
+  let reject!: (error: unknown) => void
+  const pending = coordinator.execute({ request_id: requestId }, controller.signal, async () => {
+    beginTextRequest({ request_bytes: 10, estimated_input_tokens: 1, reserved_output_tokens: 1 })
+    const history = generationUnitStore(p, scope.namespaces[0]!, { raw: 1 }), state = history.read(), hash = 'b'.repeat(64)
+    state.steps['response:unit:original'] = { input_hash: hash, value: { input_hash: hash, initial_started: { input_hash: hash } } }; history.save(state)
+    await new Promise((_, fail) => { reject = fail }); return plan
+  })
+  controller.abort(); reject(controller.signal.reason); await assert.rejects(pending)
+  const caps = canvasPreparationRuns(scope).snapshot()!.preparation
+  assert.equal(caps.state, 'unknown'); assert.equal(caps.can_retry_failed, false); assert.equal(caps.can_restart_all, false)
+  const root = beginBusinessOperation({ id: `canvas:${caps.run_id}`, projectId: p, domain: 'canvas' })!
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'unknown'); assert.equal(view.terminal.business_success, false)
+  assert.ok(view.unknown_facts.includes('unknown_delivery'))
+  assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get(root.id) as { terminal_state: string }).terminal_state, 'unknown')
+  assert.equal(operationCorrelationMetadataForTrace(root.id)!.terminal_state, 'unknown')
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root.id)
+  assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'unknown')
 })

@@ -198,7 +198,8 @@ function canvasFacts(input: { runId?: string; projectId: string; operationResult
     : status === 'complete' ? 'succeeded' : status === 'failed' ? 'failed'
       : status === 'cancelled' ? 'cancelled' : status === 'partial' ? 'partial' : status === 'unknown' ? 'unknown' : status === 'interrupted' ? 'interrupted'
         : status === 'running' || status === 'idle' ? 'running' : 'unknown'
-  return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [], unknown: status ? [] : ['canvas_run_not_persisted'] }
+  return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [],
+    unknown: status === 'unknown' ? ['unknown_delivery'] : status ? [] : ['canvas_run_not_persisted'] }
 }
 
 function operationFacts(operationId?: string) {
