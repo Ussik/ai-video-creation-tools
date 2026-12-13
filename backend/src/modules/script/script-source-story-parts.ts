@@ -1055,14 +1055,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               }
               const narrowed: Task = { ...requestTask, section_ids: window }
               const prompt = `这一批只续写尚未提交的章节 ${window.join('、')}。已经闭合的 ${progress.items.length} 条不再输出。只写本窗口里新的闭合条目；游标从最后一条继续，输出被截断时已闭合的条目会提交。\n` +
-                (progress.new_attempt ? `补缺轮次 ${progress.new_attempt.round}。\n` : '') +
                 partPrompt(narrowed, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source)
               const schema = (kind === 'timeline' ? timelineSchema : kind === 'threads' ? threadsSchema : uncertaintiesSchema) as z.ZodType<Result>
               try {
                 const value = await generateStructuredOutput(`script_source_story_${kind}`, schema, ledgerGenerate, prompt, {
                   signal: stepSignal, checkpoint: windowCheckpoint, guardInitialDispatch: true, preserveInputIdentity: true,
                   context: { ...currentModelRequestContext(), policy: currentModelRequestContext()?.policy || modelTaskPolicies.generation,
-                    resultDetails: { task_key: task.key, section_ids: window, request_category: 'targeted' } },
+                    resultDetails: { task_key: task.key, section_ids: window, request_category: 'targeted', ...(progress.new_attempt ? { gap_round: progress.new_attempt.round } : {}) } },
                   maxAttempts: 1, stopOnBusinessError: true, persistCheckpoint: () => { saved.list_progress = progress; persist() },
                 })
                 const raw = JSON.stringify(value)

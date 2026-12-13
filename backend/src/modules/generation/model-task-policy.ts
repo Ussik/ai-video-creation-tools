@@ -14,7 +14,7 @@ export type ModelRequestContext = Readonly<{
   traceStage?: 'generation' | 'review' | 'repair' | 'classification' | 'prompt' | 'tool' | 'text' | 'media_generation'
   operationStage?: ModelOperationStage; operationStartedAt?: number; operationUnit?: ModelOperationUnit
   correctionKind?: 'format' | 'business'
-  resultDetails?: Pick<ModelResultEvent, 'task_key' | 'section_ids' | 'correction_items' | 'reused_items' | 'request_category' | 'input_source_chars' | 'input_index_chars' | 'evidence_expanded' | 'repair_type' | 'attempt' | 'recovery_type'>
+  resultDetails?: Pick<ModelResultEvent, 'task_key' | 'section_ids' | 'correction_items' | 'reused_items' | 'request_category' | 'gap_round' | 'input_source_chars' | 'input_index_chars' | 'evidence_expanded' | 'repair_type' | 'attempt' | 'recovery_type'>
   onResult?: (result: ModelResultEvent) => void
   signal?: AbortSignal; onProgress?: (progress: ModelUnitProgress) => void; onDispatch?: (metrics: unknown) => void; onMetrics?: (metrics: unknown) => void
   /** Metadata from an in-flight transport; never settles request use or quality. */

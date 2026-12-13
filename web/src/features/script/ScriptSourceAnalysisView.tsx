@@ -88,7 +88,8 @@ function SourceQualitySummary({ analysis }: { analysis: ScriptSourceAnalysis }) 
   </section>
 }
 
-export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string }
+export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string
+  gap_confirmations?: Array<{ task_key: string; token: string; round: number }> }
 export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, showPhasePrefix = true, starting, unavailable, pollError, hasPreviousFailure, onStart, onPause, onResolveRequest, onRevalidate, onRecover, onCancelRecovery, recovery, onRequestDetails, onRetry }: {
   source: ScriptSourceDocument; extractionOnly?: boolean; starting: boolean; unavailable: boolean; pollError: boolean; hasPreviousFailure?: boolean; onStart: (confirmation?: SourceQualityRoundStart) => void; onPause?: () => void; onResolveRequest?: () => void; onRevalidate?: () => void
   onRequestDetails?: () => void; onRecover?: () => void; onCancelRecovery?: () => void; recovery?: SourceRecoveryPresentation | null
@@ -369,7 +370,10 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         <Button variant="default" onClick={() => setConfirmingBlockedContinuation(false)}>暂不继续</Button>
         <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry || retryNeedsConfirmedStart)} onClick={() => {
           setConfirmingBlockedContinuation(false)
-          onStart({ reset_extraction_recovery: true, ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
+          const gap_confirmations = (saved?.pending || []).flatMap(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation
+            ? [{ task_key: item.key, ...item.truncation.confirmation }] : [])
+          onStart({ reset_extraction_recovery: true, ...(gap_confirmations.length ? { gap_confirmations } : {}),
+            ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
         }}>确认并继续</Button>
       </div>
     </Modal>

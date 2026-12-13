@@ -60,6 +60,14 @@ const digest = (value: unknown) => createHash('sha256').update(canonicalAiValue(
 const requestScope = (identity: unknown, namespace?: string) => digest(namespace ? { identity, controlled_recovery: namespace } : identity)
 const ledgerKey = (base: string, namespace?: string) => namespace ? digest(['source-controlled-request-v1', namespace, base]) : base
 const storyTaskKey = () => currentInitialSourceStoryRequest()?.task_key ?? currentModelRequestContext()?.resultDetails?.task_key
+/** Internal gap-round identity keeps the semantic prompt unchanged while the
+ * wire/ledger identity changes only for an explicitly confirmed retry. */
+const gapRequestNamespace = (fallback?: string) => {
+  const context = currentModelRequestContext()
+  const round = context?.resultDetails?.gap_round
+  return context?.resultDetails?.request_category === 'targeted' && Number.isSafeInteger(round) && (round as number) > 0
+    ? `${fallback ? fallback + ':' : ''}gap-round:${round}` : fallback
+}
 const readRequest = (projectId: string, scope: string, key: string) => db.prepare(`SELECT state,run_id,result,delivery,
   response_key,dispatched_at,expected_completion_ms,recovery_strategy FROM source_model_requests WHERE project_id=? AND scope=? AND request_key=?`)
   .get(projectId, scope, key) as RequestRow | undefined
@@ -186,7 +194,7 @@ export function sourceModelCompletedReader(projectId: string, runId: string, ide
   return async (...args) => {
     args[4].throwIfAborted()
     if (!isSourceAnalysisContract(args[3]?.name)) return
-    const baseKey = digest([args[1], args[2], args[3]]), key = ledgerKey(baseKey, requestNamespace)
+    const baseKey = digest([args[1], args[2], args[3]]), key = ledgerKey(baseKey, gapRequestNamespace(requestNamespace))
     if (isSourceStoryPartContract(args[3]?.name)) {
       const row = storyAttemptForRun(projectId, scope, key, [runId, ...inherited])
       if (row?.state === 'dispatched' || row?.state === 'auto_retry_timeout') sourceUnknownRequest()
@@ -288,7 +296,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   const delivered = new Set<string>()
   const wrapped: SourceAnalyzer = async (...args) => {
     args[4].throwIfAborted()
-    const baseKey = digest([args[1], args[2], args[3]]), wireKey = ledgerKey(baseKey, options.requestNamespace)
+    const baseKey = digest([args[1], args[2], args[3]]), wireKey = ledgerKey(baseKey, gapRequestNamespace(options.requestNamespace))
     const storyPart = isSourceStoryPartContract(args[3]?.name)
     const taskKey = storyPart ? storyTaskKey() : undefined
     const runs = [runId, ...completedStoryRuns]
@@ -752,7 +760,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
   wrapped.readCompleted = async (...args) => {
     args[4].throwIfAborted()
     const boundary = args[3]?.name === 'script_source_map_boundary_repair'
-    const key = ledgerKey(digest([args[1], args[2], args[3]]), options.requestNamespace)
+    const key = ledgerKey(digest([args[1], args[2], args[3]]), gapRequestNamespace(options.requestNamespace))
     if (isSourceStoryPartContract(args[3]?.name)) {
       const row = storyAttemptForRun(projectId, scope, key, [runId, ...completedStoryRuns])
       if (row?.state === 'dispatched' || row?.state === 'auto_retry_timeout') sourceUnknownRequest()

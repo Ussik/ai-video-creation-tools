@@ -33,7 +33,7 @@ export type ModelResultEvent = Partial<TextInputScopeDiagnostics> & { cache_hit?
   recovery_action?: 'started' | 'response_saved' | 'stopped' | 'boundary_transfer'; recovery_error_type?: 'format' | 'reference';
   failure_kind?: 'transport' | 'unknown_result' | 'invalid_json' | 'invalid_schema' | 'business' | 'quality' | 'version_conflict' | 'cancelled' | 'configuration' | 'unknown';
   recovery_attempts?: number; recovery_input_chars?: number; recovery_output_chars?: number;
-  request_category?: 'full_source' | 'targeted' | 'local_patch' | 'local_reuse' }
+  request_category?: 'full_source' | 'targeted' | 'local_patch' | 'local_reuse'; gap_round?: number }
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000
 const signedInteger = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= -1_000_000_000 && Number(value) <= 1_000_000_000
 /** Construct only fixed diagnostics. Creative text and caller-provided metadata

@@ -16,6 +16,7 @@ const { sourceAnalysisConfigurationHash } = await import('../src/modules/script/
 const { sourceAnalysisPipelineVersion } = await import('../src/modules/script/script-source-map.js')
 const { synthesizeSourceStory } = await import('../src/modules/script/script-source-story.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
 initDb()
 const configuration = { fixture: 'gap-authorization-routes' }
 let calls: string[] = []
@@ -64,6 +65,13 @@ const reply = (part: { kind: string; section_ids?: number[]; target_names?: stri
   return { uncertainties: [] }
 }
 const inputFrom = (prompt: string) => JSON.parse(prompt.slice(prompt.lastIndexOf('【全剧整合资料】\n') + '【全剧整合资料】\n'.length))
+const confirmationPayload = async (id: string) => {
+  const response = await app.inject({ method: 'GET', url: `/api/projects/${id}/script/source/analysis` })
+  assert.equal(response.statusCode, 200, response.body)
+  const items = (response.json().story_progress?.pending || []) as Array<{ key: string; truncation?: { recovery?: string; confirmation?: { token: string; round: number } } }>
+  return items.flatMap(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation
+    ? [{ task_key: item.key, ...item.truncation.confirmation }] : [])
+}
 
 test('retry stays zero; only POST /analysis with the confirmed reset grants one task-scoped gap round', async () => {
   const id = newId(), stamp = now(), { sections, source } = manuscript()
@@ -97,15 +105,28 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
   calls = []
   const afterRetry = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
   assert.equal(afterRetry.story_work.tasks.find((task: { key: string }) => task.key === 'overview').gap_authorization, undefined)
-  const started = await app.inject({ method: 'POST', url: path, payload: {
+  // Historical snapshots may predate automatic_recovery. Explicit confirmation
+  // still has to supply the exact token; a bare reset must not authorize.
+  delete state.automatic_recovery
+  db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), id)
+  const confirmations = await confirmationPayload(id)
+  assert.ok(confirmations.length > 0)
+  const missingConfirmation = await app.inject({ method: 'POST', url: path, payload: {
     model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
+  assert.equal(missingConfirmation.statusCode, 409)
+  assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)), [])
+  const started = await app.inject({ method: 'POST', url: path, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: confirmations } })
   assert.equal(started.statusCode, 200, started.body)
   for (let i = 0; i < 200; i++) {
     const current = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
     if (current.status === 'ready' || current.status === 'failed') break
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  assert.deepEqual(calls, ['summary', 'ending', 'covered_section_ids', 'settings'], 'the confirmed round runs the four executable gaps')
+  assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)), ['summary', 'ending', 'covered_section_ids', 'settings'], 'the confirmed round runs the four executable gaps')
+  const publicRead = await app.inject({ method: 'GET', url: path })
+  assert.equal(publicRead.statusCode, 200)
+  assert.equal('execution_scope' in publicRead.json(), false, 'internal execution policy stays private')
   const completed = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
   assert.equal(completed.status, 'ready')
   assert.equal(completed.story?.summary, '钟声引发调查。')
@@ -135,10 +156,12 @@ test('a second explicit confirmation after a re-truncated ending sends exactly o
     .run(id, state.id, state.source_version, state.status, JSON.stringify(state), stamp)
   const path = `/api/projects/${id}/script/source/analysis`
   const prompts: string[] = []
+  const rounds: Array<number | undefined> = []
   let endingCalls = 0
   provider = async prompt => {
     const field = /仅返回 (\w+)/.exec(prompt)?.[1]
     prompts.push(prompt)
+    rounds.push(currentModelRequestContext()?.resultDetails?.gap_round as number | undefined)
     assert.equal(field, 'ending')
     endingCalls++
     const requestId = `ending-route-${endingCalls}`
@@ -155,31 +178,37 @@ test('a second explicit confirmation after a re-truncated ending sends exactly o
     }
     assert.fail('analysis did not settle')
   }
+  const firstConfirmations = await confirmationPayload(id)
   const first = await app.inject({ method: 'POST', url: path, payload: {
-    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: firstConfirmations } })
   assert.equal(first.statusCode, 200, first.body)
   const afterFirst = await waitIdle()
   assert.equal(endingCalls, 1)
   assert.equal(afterFirst.status, 'failed')
   assert.notEqual(afterFirst.resume?.action, 'reconcile_request')
   assert.ok(JSON.stringify(afterFirst.story_work).includes('新开请求'))
+  const replay = await app.inject({ method: 'POST', url: path, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: firstConfirmations } })
+  assert.equal(replay.statusCode, 409, replay.body)
+  assert.equal(endingCalls, 1, 'the consumed confirmation A cannot add another round')
+  const secondConfirmations = await confirmationPayload(id)
+  assert.ok(secondConfirmations.length > 0)
   // A fresh Fastify instance over the same isolated DB simulates reopening the
-  // process; the old round must still not be authorized or replayed.
+  // process; only the newly seen confirmation B may add one ending.
   const restarted = Fastify()
   restarted.setErrorHandler((issue: Error & { statusCode?: number }, _request, reply) => reply.code(issue.statusCode || 500).send({ detail: issue.message }))
   registerScriptSourceRoutes(restarted, { analysisConfiguration: () => configuration, generateText: (_project, _model, prompt) => provider(prompt) })
   await restarted.ready()
   try {
     const second = await restarted.inject({ method: 'POST', url: path, payload: {
-      model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
+      model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: secondConfirmations } })
     assert.equal(second.statusCode, 200, second.body)
   } finally { await restarted.close() }
   const afterSecond = await waitIdle()
   assert.equal(endingCalls, 2, 'the second explicit confirmation sends one new ending request')
   assert.equal(afterSecond.status, 'ready')
   assert.deepEqual(afterSecond.story?.ending, { summary: '众人回家。', section_ids: [3] })
-  assert.match(prompts[0]!, /补缺轮次 \d+/)
-  assert.match(prompts[1]!, /补缺轮次 \d+/)
-  assert.notEqual(prompts[0], prompts[1], 'each explicit round has a distinct wire identity')
+  assert.deepEqual(rounds, [2, 3], 'each explicit confirmation has its own internal round identity')
+  assert.equal(prompts[0], prompts[1], 'the semantic prompt stays unchanged across explicit rounds')
   assert.deepEqual(afterSecond.story?.settings, [{ description: '钟声', section_ids: [0] }])
 })

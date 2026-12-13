@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
 import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
+import { currentModelRequestContext } from '../src/modules/generation/model-task-policy.js'
 import { sourceStoryProgress, sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
 import { synthesizeSourceStory } from '../src/modules/script/script-source-story.js'
 
@@ -75,10 +76,13 @@ test('a 24-section overview that only spends reasoning is consumed once and neve
   assert.deepEqual(task.overview_progress?.windows, {}, 'no speculative gap request is prepared')
   assert.equal(task.overview_progress?.stopped, true)
   assert.equal(sourceStoryProgress(state)?.pending[0]?.status, 'truncated')
-  assert.deepEqual(sourceStoryProgress(state)?.pending[0]?.truncation,
+  const overviewTruncation = sourceStoryProgress(state)!.pending[0]!.truncation!
+  assert.deepEqual({ ...overviewTruncation, confirmation: undefined },
     { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
       gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'], recovery: 'confirm',
-      expected_requests: { min: 3, max: 3 }, remaining_requests: 1 })
+      expected_requests: { min: 3, max: 3 }, remaining_requests: 1, confirmation: undefined })
+  assert.equal(overviewTruncation.confirmation?.round, 2)
+  assert.match(overviewTruncation.confirmation?.token || '', /^[a-f0-9]{64}$/)
   assert.equal(sourceStoryResume(state)?.available, false)
   assert.equal(sourceStoryResume(state)?.action, 'blocked')
   assert.match(String(sourceStoryResume(state)?.message), /明确确认|可直接复用/)
@@ -261,8 +265,9 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
     retained_items: [{ label: '已验条目 1', preview: '已闭合' }] })
   const threads = pending.find(item => item.key === 'threads:0')!
   assert.equal(threads.status, 'truncated')
-  assert.deepEqual(threads.truncation, { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
-    gaps: ['第一集', '第二集'], recovery: 'confirm', expected_requests: { min: 1, max: 3 }, remaining_requests: 1 })
+  assert.deepEqual({ ...threads.truncation, confirmation: undefined }, { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
+    gaps: ['第一集', '第二集'], recovery: 'confirm', expected_requests: { min: 1, max: 3 }, remaining_requests: 1, confirmation: undefined })
+  assert.match(threads.truncation?.confirmation?.token || '', /^[a-f0-9]{64}$/)
 })
 
 test('historical missing-body and reasoning-only limits stay blocked without estimated calls', () => {
@@ -379,6 +384,7 @@ test('a second explicit round after repeated ending truncation uses a new round 
   const held = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
   const { state, source } = manuscript(4)
   const targetedPrompts: string[] = []
+  const wireRounds: Array<number | undefined> = []
   let endingCalls = 0
   const generate = async (prompt: string) => {
     const { part } = inputFrom(prompt)
@@ -386,6 +392,7 @@ test('a second explicit round after repeated ending truncation uses a new round 
     const targeted = /仅返回 (\w+)/.exec(prompt)?.[1]
     if (!targeted) throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
     targetedPrompts.push(prompt)
+    wireRounds.push(currentModelRequestContext()?.resultDetails?.gap_round as number | undefined)
     assert.equal(targeted, 'ending')
     endingCalls++
     if (endingCalls < 3) throw new TextOutputLimitError('{"ending":', 'length')
@@ -405,10 +412,9 @@ test('a second explicit round after repeated ending truncation uses a new round 
   }
   assert.equal(endingCalls, 3)
   assert.equal(targetedPrompts.length, 3)
-  assert.doesNotMatch(targetedPrompts[0]!, /补缺轮次/)
-  assert.match(targetedPrompts[1]!, /补缺轮次 1/)
-  assert.match(targetedPrompts[2]!, /补缺轮次 2/)
-  assert.notEqual(targetedPrompts[1], targetedPrompts[2], 'each explicit round has a distinct wire identity')
+  assert.deepEqual(wireRounds, [undefined, 1, 2])
+  assert.equal(targetedPrompts[1], targetedPrompts[2], 'semantic input stays unchanged across rounds')
+  assert.notEqual(wireRounds[1], wireRounds[2], 'the internal wire identity changes per confirmed round')
 })
 
 test('four overview gaps stop at the existing three-attempt round budget', async () => {

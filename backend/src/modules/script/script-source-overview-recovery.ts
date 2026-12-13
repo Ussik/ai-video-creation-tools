@@ -112,8 +112,7 @@ export async function continueSourceOverview(options: {
     const prefix = field === 'settings' ? progress.settings_prefix || [] : []
     const instruction = '【概览补缺】本次仅返回 ' + field + '（' + labels[field] + '），无需其他字段或扩读申请。' +
       (field === 'settings' ? '只补充以下已保存条目以外的设定，无新增时返回空数组。' + JSON.stringify(prefix) : '') +
-      '\n原请求标识 ' + cp.input_hash + '。' +
-      (progress.new_attempt ? '\n补缺轮次 ' + progress.new_attempt.round + '。' : '')
+      '\n原请求标识 ' + cp.input_hash + '。'
     const marker = '【全剧整合资料】\n'
     const at = prompt.lastIndexOf(marker)
     const targeted = at < 0 ? prompt + '\n' + instruction : prompt.slice(0, at) + instruction + '\n' + prompt.slice(at)
@@ -125,7 +124,7 @@ export async function continueSourceOverview(options: {
           signal, checkpoint: window, persistCheckpoint: persist, guardInitialDispatch: true, preserveInputIdentity: true,
           maxAttempts: 1, stopOnBusinessError: true,
           context: { ...context, policy: context?.policy || modelTaskPolicies.generation,
-            resultDetails: { task_key: task.key, request_category: 'targeted' } },
+            resultDetails: { task_key: task.key, request_category: 'targeted', ...(progress.new_attempt ? { gap_round: progress.new_attempt.round } : {}) } },
         })
       signal.throwIfAborted()
       const value = validField(field, field === 'settings' ? [...prefix, ...(answer[field] as unknown[])] : answer[field])

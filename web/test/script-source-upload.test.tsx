@@ -826,7 +826,7 @@ test('a blocked missing-body truncation exposes only an explicit confirmed new a
   const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
     resume: { available: false, action: 'blocked', message: '输出上限没有留下可校验正文，不能自动补发。' },
     story_progress: { completed: 0, total: 1, pending: [{ key: 'overview', label: '全剧概览与结局', status: 'truncated',
-      truncation: { reason: 'max_output_tokens', body: 'missing', retained_count: 0, gaps: ['结局'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } }] } }
+      truncation: { reason: 'max_output_tokens', body: 'missing', retained_count: 0, gaps: ['结局'], recovery: 'confirm', expected_requests: { min: 1, max: 1 }, confirmation: { token: 'a'.repeat(64), round: 2 } } }] } }
   try {
     await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
       starting={false} unavailable={false} pollError={false} onStart={value => { starts++; payload = value }} onRetry={() => { retries++ }} /></MantineProvider>))
@@ -839,7 +839,7 @@ test('a blocked missing-body truncation exposes only an explicit confirmed new a
     await act(() => button('继续未完成项').click())
     await act(() => button('确认并继续').click())
     assert.equal(starts, 1); assert.equal(retries, 0)
-    assert.deepEqual(payload, { reset_extraction_recovery: true })
+    assert.deepEqual(payload, { reset_extraction_recovery: true, gap_confirmations: [{ task_key: 'overview', token: 'a'.repeat(64), round: 2 }] })
   } finally { await act(() => root.unmount()); container.remove() }
 })
 

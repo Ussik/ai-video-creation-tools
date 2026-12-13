@@ -5,6 +5,7 @@ import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studi
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { sourceStoryRetainedBody, usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
 import { maxModelStepAttempts } from '@video-studio/shared/script/script-stream-policy'
+import { createHash } from 'node:crypto'
 export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
@@ -130,7 +131,30 @@ function truncationRetainedItems(task: StoryTask) {
     const text = preview(value?.summary || value?.description || value?.setup)
     if (text) items.push({ label: `已验条目 ${index + 1}`, preview: text })
   }
-  return items.slice(0, 12)
+  const capped: Array<{ label: string; preview: string }> = []
+  let chars = 0
+  for (const item of items.slice(0, 12)) {
+    const remaining = 8000 - chars
+    if (remaining <= 0) break
+    capped.push({ ...item, preview: item.preview.slice(0, remaining) })
+    chars += Math.min(item.preview.length, remaining)
+  }
+  return capped
+}
+
+/** A confirmation only authorizes the exact blocked state the author saw. */
+export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTask) {
+  const evidence = {
+    analysis_id: state.id, task_key: task.key, next_round: (state.automatic_recovery_round || 1) + 1,
+    checkpoints: sourceStoryTaskCheckpoints(task).map(item => [item.checkpoint?.input_hash, item.checkpoint?.output_limit === true,
+      item.checkpoint?.truncation?.reason, item.checkpoint?.truncation?.body, item.checkpoint?.raw?.length,
+      item.checkpoint?.initial_started?.intent_id]),
+    retained: task.overview_progress?.retained || null,
+    settings_prefix: task.overview_progress?.settings_prefix || null,
+    list_items: task.list_progress?.items || null, cursor: task.list_progress?.cursor ?? null,
+    retries: (task.retry_history || []).map(item => [item.code, item.message, item.candidate?.input_hash]),
+  }
+  return { token: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), round: evidence.next_round }
 }
 
 /** Derive the public truncation summary from the checkpoint that actually
@@ -152,8 +176,7 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
     (Object.keys(task.overview_progress?.retained || {}).length +
       (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
   const body = sourceStoryRetainedBody(limit)
-  const gapKnown = retained_count > 0 || gaps.length > 0 && gaps[0] !== '剩余章节' ||
-    !!task.overview_progress?.new_attempt && gaps.length > 0
+  const gapKnown = retained_count > 0 || (gaps.length > 0 && gaps[0] !== '剩余章节')
   const automaticAvailable = !stopped && (usableSourceStoryBody(limit) || !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt)
   const recovery = automaticAvailable ? 'available' as const : gapKnown ? 'confirm' as const : 'blocked' as const
   const planned = recovery === 'blocked' ? undefined
@@ -171,7 +194,8 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
     ...(expected_requests ? { expected_requests } : {}),
     ...(remaining_requests !== undefined ? { remaining_requests } : {}),
     ...(retainedItems.length ? { retained_items: retainedItems } : {}),
-    ...(retries.length ? { retries } : {}) }
+    ...(retries.length ? { retries } : {}),
+    ...(recovery === 'confirm' ? { confirmation: sourceGapConfirmation(state, task) } : {}) }
 }
 
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {

@@ -63,7 +63,7 @@ export type ScriptSourceStoryListProgress = {
   windows?: Record<string, ScriptSourcePartOutputCheckpoint>
   consumed?: string[]
   stopped?: 'identity' | 'empty'
-  /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
+  /** Internal round identity for one explicitly confirmed gap retry. */
   new_attempt?: { round: number }
 }
 export type ScriptSourceQualityFinding = {
@@ -174,7 +174,7 @@ export type ScriptSourceAnalysis = {
       gaps: string[]
       windows: Record<string, ScriptSourcePartOutputCheckpoint>
       stopped?: true
-      /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
+      /** Internal round identity for one explicitly confirmed gap retry. */
       new_attempt?: { round: number }
     }
     legacy_timeline_result?: unknown
@@ -234,7 +234,9 @@ export type ScriptSourceAnalysis = {
       /** Safe, validated excerpts only; unfinished fragments never appear here. */
       retained_items?: Array<{ label: string; preview: string }>
       /** Redacted retry history; never includes raw model bytes. */
-      retries?: Array<{ label: string; message: string; code?: string }> }
+      retries?: Array<{ label: string; message: string; code?: string }>
+      /** Token bound to the exact blocked state and the next confirmation round. */
+      confirmation?: { token: string; round: number } }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

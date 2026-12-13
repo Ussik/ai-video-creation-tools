@@ -2139,7 +2139,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     finally { sourceUploadLock.current = false; if (mountedRef.current) { setSourceUploading(false); setSourceLoading(false) } }
   }
 
-  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'retry', confirmation?: { reset_extraction_recovery?: true; retry_analysis_id?: string }) {
+  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'retry', confirmation?: { reset_extraction_recovery?: true; retry_analysis_id?: string; gap_confirmations?: Array<{ task_key: string; token: string; round: number }> }) {
     if (!scriptSource || sourceAnalysisLock.current || sourceUploading ||
       (action === 'start' ? !selectedModel : !scriptSource.analysis)) return
     sourceAnalysisLock.current = true; setSourceAnalysisActing(true); setError(null)

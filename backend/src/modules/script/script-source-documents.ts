@@ -30,7 +30,7 @@ const maxCharacters = scriptSourceCharacterLimit
 const publicAnalysis = (analysis: ReturnType<typeof scriptSourceAnalysis>, content: string, projectId: string) => {
   if (!analysis) return null
   const { story_scope_transfers: _scopeTransfers, automatic_recovery: _automaticRecovery, automatic_recovery_history: _automaticRecoveryHistory, map_page_transfers: _mapPageTransfers, story_syntax_repairs: _storySyntaxRepairs, syntax_repairs: _syntaxRepairs, synthesis: _checkpoint, work: _work, story_work: _storyWork, story_candidate: _storyCandidate, story_response_run_ids: _storyResponseRun, quality_rebuild_for: _correction, quality_repair: _qualityRepair, quality_repair_output: _qualityRepairOutput, quality_repair_outputs: _qualityRepairOutputs, quality_work: _qualityWork, quality_review_audit: _qualityAudit, quality_loop_guard: _qualityGuard, quality_repair_batch: _qualityBatch, quality_repair_batches: _qualityBatches,
-    configuration_hash: _configuration, analysis_generation: _generation, story_retry_by_task: _storyRetryByTask, checkpoint_retry: _checkpointRetry,
+    configuration_hash: _configuration, analysis_generation: _generation, story_retry_by_task: _storyRetryByTask, execution_scope: _executionScope, checkpoint_retry: _checkpointRetry,
     checkpoint_retry_history: _checkpointRetryHistory, directory_retry_history: _directoryRetryHistory, ordinary_story_dispatch: _ordinaryDispatch, quality_round_confirmation: _roundConfirmation,
     quality_dispatch_history: _dispatchHistory, controlled_recovery: _controlledRecovery, controlled_recovery_archive: _controlledRecoveryArchive,
     review_feedback: _reviewFeedback, revision_reuse: _revisionReuse, normalized_source: _normalizedSource, ...snapshot } = analysis as SourceQualityProposalState
@@ -263,6 +263,8 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
     const data = parse(z.object({ model_id: z.string().trim().min(1).max(120), source_updated_at: z.string().min(1), text_generation_options: textGenerationOptionsInput,
       review_feedback: z.string().trim().min(1).max(6000).optional(),
       reset_extraction_recovery: z.boolean().optional(),
+      gap_confirmations: z.array(z.object({ task_key: z.string().min(1).max(160), token: z.string().regex(/^[a-f0-9]{64}$/),
+        round: z.number().int().positive() }).strict()).max(32).optional(),
       retry_analysis_id: z.string().min(1).max(120).optional(),
       confirm_new_quality_round: z.literal(true).optional(),
       quality_scope: z.object({ analysis_id: z.string().min(1).max(120), review_hash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -271,7 +273,7 @@ export function registerScriptSourceRoutes(app: FastifyInstance, context: { gene
     if (data.review_feedback || data.quality_scope || data.confirm_new_quality_round) throw Object.assign(new Error('原稿分析只整理和复用资料，不再启动质量审核、修补、复核循环。'), { statusCode: 409 })
     return publicAnalysis(analyzer.start(id, data.model_id, { sourceUpdatedAt: data.source_updated_at, explicitDispatch: true, extractionOnly: true,
       textGenerationOptions: data.text_generation_options, resetExtractionRecovery: data.reset_extraction_recovery,
-      retryAnalysisId: data.retry_analysis_id }), effectiveScriptSource(id)!.content, id)
+      gapConfirmations: data.gap_confirmations, retryAnalysisId: data.retry_analysis_id }), effectiveScriptSource(id)!.content, id)
   })
   app.post('/api/projects/:id/script/source/analysis/revalidate', async request => {
     const { id } = parse(idParams, request.params)

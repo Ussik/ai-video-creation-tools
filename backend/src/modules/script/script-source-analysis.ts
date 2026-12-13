@@ -30,7 +30,7 @@ import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { createHash } from 'node:crypto'
 import { SourceEventVerificationPending } from './script-source-facts.js'
-import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
+import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry, sourceStoryProgress, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { all, db, newId, now, one, run, type Model, type Provider } from '../../infrastructure/database/db.js'
 import { CompletedOutputReplayMiss, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator, type OutputContract } from '../generation/model-output.js'
 import { withLocalModelReplayOnly } from '../generation/model-request-admission.js'
@@ -1261,6 +1261,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
   function start(projectId: string, modelId: string, request: { reviewFeedback?: string; sourceUpdatedAt?: string; explicitDispatch?: boolean;
     qualityScope?: { analysis_id: string; review_hash: string; findings_hash: string }; confirmNewQualityRound?: boolean; extractionOnly?: boolean;
     textGenerationOptions?: TextGenerationOptions; resetExtractionRecovery?: boolean; retryAnalysisId?: string;
+    gapConfirmations?: Array<{ task_key: string; token: string; round: number }>;
     checkpointRetryId?: string; automaticRetryAttempt?: number } = {}) {
     request = { ...request, extractionOnly: request.extractionOnly ?? !(request.reviewFeedback || request.qualityScope) }
     ownedProjects.add(projectId)
@@ -1303,6 +1304,27 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         statusCode: 409, code: 'source_controlled_recovery_scope', failure_stage: 'recovery', retryable: false,
       })
     const compatiblePrevious = previous && [sourceAnalysisPipelineVersion, 5].includes(previous.pipeline_version!) && previous.model_id === modelId && (!previous.configuration_hash || previous.configuration_hash === configurationHash) ? previous : null
+    const confirmations = new Map((compatiblePrevious ? sourceStoryProgress(compatiblePrevious)?.pending || [] : [])
+      .filter(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation)
+      .map(item => [item.key, item.truncation!.confirmation!]))
+    const gapAuthorizationKeys: string[] = []
+    if (request.gapConfirmations?.length) {
+      if (!request.resetExtractionRecovery || !request.extractionOnly) throw Object.assign(
+        new Error('补缺确认只能用于当前原稿分析的显式恢复。'), { statusCode: 409, code: 'source_gap_confirmation_stale' })
+      if (new Set(request.gapConfirmations.map(item => item.task_key)).size !== request.gapConfirmations.length) throw Object.assign(
+        new Error('补缺确认重复，请刷新后重新确认。'), { statusCode: 409, code: 'source_gap_confirmation_stale' })
+      for (const item of request.gapConfirmations) {
+        const expected = confirmations.get(item.task_key)
+        if (!expected || expected.token !== item.token || expected.round !== item.round) throw Object.assign(
+          new Error('待补缺内容已变化或本轮确认已使用，请刷新后重新确认；不会自动补发。'), {
+            statusCode: 409, code: 'source_gap_confirmation_stale', failure_stage: 'recovery', delivery: 'not_sent', retryable: false,
+          })
+        gapAuthorizationKeys.push(item.task_key)
+      }
+    } else if (request.resetExtractionRecovery && confirmations.size) throw Object.assign(
+      new Error('待补缺内容需要作者重新确认；请刷新后核对缺口再继续，本次不会自动派发。'), {
+        statusCode: 409, code: 'source_gap_confirmation_required', failure_stage: 'recovery', delivery: 'not_sent', retryable: false,
+      })
     if (request.checkpointRetryId && compatiblePrevious?.id !== request.checkpointRetryId) {
       throw Object.assign(new Error('原稿或模型配置已变化，无法继续该分析断点。'), { statusCode: 409 })
     }
@@ -1433,21 +1455,20 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         else if (state.work?.[state.completed_chunks]) delete state.work[state.completed_chunks]!.output_checkpoint
       }
     }
-    if (request.extractionOnly && previous?.source_version === state.source_version && previous.automatic_recovery) {
+    if (request.extractionOnly && previous?.source_version === state.source_version &&
+      (previous.automatic_recovery || request.resetExtractionRecovery && gapAuthorizationKeys.length)) {
       const checkpointKeys = retryPlan?.action === 'story_batches' ? retryPlan.keys : []
       if (request.resetExtractionRecovery || checkpointKeys.length) {
-        state.automatic_recovery_history = [...(previous.automatic_recovery_history || []), structuredClone(previous.automatic_recovery)].slice(-8)
+        state.automatic_recovery_history = previous.automatic_recovery
+          ? [...(previous.automatic_recovery_history || []), structuredClone(previous.automatic_recovery)].slice(-8)
+          : (previous.automatic_recovery_history || [])
         state.automatic_recovery = createAutomaticOutputRecovery()
         state.automatic_recovery_round = (previous.automatic_recovery_round || 1) + 1
         const selectedKeys = request.retryAnalysisId ? retryKeys : request.checkpointRetryId ? checkpointKeys : undefined
-        // Only an explicit recovery reset authorizes a blocked, no-body gap
-        // retry. An automatic format retry from another lane never widens into
-        // a global authorization for every truncated task.
-        const gapKeys = request.resetExtractionRecovery ? (state.story_work?.tasks || []).filter(task => {
-          if (task.result !== undefined || !sourceStoryTaskResponseFact(task).truncated) return false
-          return !usableSourceStoryBody(task.output_candidate?.checkpoint) ||
-            !!task.overview_progress?.stopped || task.list_progress?.stopped === 'empty'
-        }).map(task => task.key) : []
+        // Only the exact author confirmation (or an explicit retry of named
+        // ordinary tasks) authorizes this round. A different lane's automatic
+        // retry never widens into a global gap authorization.
+        const gapKeys = gapAuthorizationKeys
         if (selectedKeys || gapKeys.length) state.story_retry_by_task = true
         for (const task of state.story_work?.tasks || []) {
           if (task.result !== undefined || !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
