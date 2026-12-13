@@ -821,23 +821,25 @@ test('truncation details distinguish retained body, recovery availability and bo
 
 test('the confirmation dialog batches at most 32 gaps and shows the deferred remainder', async () => {
   const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
-  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
-  let payload: any
-  const pending = Array.from({ length: 49 }, (_, index) => ({ key: `timeline:${index}`, label: '事件与因果', status: 'truncated' as const,
-    truncation: { reason: 'max_output_tokens' as const, body: 'partial' as const, retained_count: 0, gaps: [`第 ${index + 1} 节`],
-      recovery: 'confirm' as const, expected_requests: { min: 1, max: 1 }, confirmation: { token: `${index}`.padStart(64, 'a'), round: 2 } } }))
-  const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
-    resume: { available: false, action: 'blocked', message: '待确认补缺。' }, story_progress: { completed: 0, total: 49, pending } }
-  try {
-    await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
-      starting={false} unavailable={false} pollError={false} onStart={value => { payload = value }} /></MantineProvider>))
-    await act(() => button('继续未完成项').click())
-    assert.match(container.textContent!, /本批只授权以上 32 项/)
-    assert.match(container.textContent!, /本批后仍待确认：17 项/)
-    await act(() => button('确认并继续').click())
-    assert.equal(payload.gap_confirmations.length, 32)
-    assert.deepEqual(payload.gap_confirmations.map((item: { task_key: string }) => item.task_key), pending.slice(0, 32).map(item => item.key))
-  } finally { await act(() => root.unmount()); container.remove() }
+  for (const count of [32, 33, 49]) {
+    const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+    let payload: any
+    const pending = Array.from({ length: count }, (_, index) => ({ key: `timeline:${index}`, label: '事件与因果', status: 'truncated' as const,
+      truncation: { reason: 'max_output_tokens' as const, body: 'partial' as const, retained_count: 0, gaps: [`第 ${index + 1} 节`],
+        recovery: 'confirm' as const, expected_requests: { min: 1, max: 1 }, confirmation: { token: `${index}`.padStart(64, 'a'), round: 2 } } }))
+    const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
+      resume: { available: false, action: 'blocked', message: '待确认补缺。' }, story_progress: { completed: 0, total: count, pending } }
+    try {
+      await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
+        starting={false} unavailable={false} pollError={false} onStart={value => { payload = value }} /></MantineProvider>))
+      await act(() => button('继续未完成项').click())
+      assert.match(container.textContent!, new RegExp(`本批只授权以上 ${Math.min(32, count)} 项`))
+      if (count > 32) assert.match(container.textContent!, new RegExp(`本批后仍待确认：${count - 32} 项`))
+      await act(() => button('确认并继续').click())
+      assert.equal(payload.gap_confirmations.length, Math.min(32, count))
+      assert.deepEqual(payload.gap_confirmations.map((item: { task_key: string }) => item.task_key), pending.slice(0, 32).map(item => item.key))
+    } finally { await act(() => root.unmount()); container.remove() }
+  }
 })
 
 test('a blocked missing-body truncation exposes only an explicit confirmed new attempt', async () => {
