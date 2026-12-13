@@ -79,21 +79,36 @@ export function workflowReplaySourceAnalysis(prompt: string) {
   return fixture
 }
 
+export function workflowReplayModelArtifactContent(type: string) {
+  return `${type}的离线验收夹具正文，保留原稿事实与未知，不冒充真实模型质量。`
+}
+
+export function workflowReplayLocalArtifactContent(type: string) {
+  return `${type}离线确认正文。`
+}
+
 /** Minimal stage output whose document types are read from the actual contract. */
 export function workflowReplayStageDraft(prompt: string, types: readonly string[]) {
   return {
     artifacts: types.map(type => ({
       artifact_type: type,
       title: type,
-      content: `${type}的离线验收夹具正文，保留原稿事实与未知，不冒充真实模型质量。`,
+      content: workflowReplayModelArtifactContent(type),
     })),
     scenes: [],
   }
 }
 
-export function workflowReplayArtifactTypes(prompt: string, fallback: readonly string[]) {
+/** Never guess a missing target: the caller supplies the stage it actually
+ * asked for, and the provider prompt must declare exactly that set. */
+export function workflowReplayArtifactTypes(prompt: string, expected: readonly string[]) {
   const matches = [...prompt.matchAll(/本次文档类型必须且只允许 ([^，\n]+)/g)]
-  return matches.length ? matches.at(-1)![1]!.split('、') : [...fallback]
+  if (!matches.length) throw new Error('provider prompt does not declare the requested artifact types')
+  const actual = matches.at(-1)![1]!.split('、')
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`provider prompt declares ${actual.join('、')}, expected ${expected.join('、')}`)
+  }
+  return actual
 }
 
 export type ReplayScene = { id: string; heading: string; duration: number }
@@ -118,11 +133,14 @@ export function workflowReplayStoryboardCandidate(scenes: readonly ReplayScene[]
  * empty coverage rows prove the handoff can carry explicit no-reference
  * decisions instead of inventing a model response. */
 export function workflowReplayCoverage(shots: ReadonlyArray<{ id: string; source_scene_id: string | null; prompt: string }>) {
-  return shots.map(shot => ({
-    scene_id: shot.source_scene_id!,
-    shot_id: shot.id,
-    source_excerpt: shot.prompt,
-    objects: [],
-    no_reference_reason: '纯环境与人物动作镜头无需独立视觉参考档案',
-  }))
+  return shots.map(shot => {
+    if (!shot.source_scene_id) throw new Error(`shot ${shot.id} has no source scene; coverage cannot be synthesized`)
+    return {
+      scene_id: shot.source_scene_id,
+      shot_id: shot.id,
+      source_excerpt: shot.prompt,
+      objects: [],
+      no_reference_reason: '纯环境与人物动作镜头无需独立视觉参考档案',
+    }
+  })
 }
