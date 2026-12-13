@@ -177,6 +177,7 @@ function record(id, title, expected, actual, pass, details = {}) {
 async function scenario(id, title, runScenario) {
   try {
     const observation = await runScenario()
+    if (!observation) return
     record(id, title, observation.expected, observation.actual, observation.pass, observation.details)
   } catch (error) {
     record(id, title, 'scenario completes', 'threw', false, { error: error instanceof Error ? error.message : String(error) })
@@ -412,6 +413,37 @@ try {
         pass: result.statusCode === 200 && JSON.stringify(shots.map(item => item.duration)) === JSON.stringify(duration === 30 ? [15, 15] : [20, 20])
           && (parsed?.target_duration ?? null) === null,
         details: { sceneId: sceneValue.id, duration } }
+    })
+    await scenario('saved-fixed-duration-shot-edit-production', '已保存固定时长镜头被 4+4 改成 5+4 后，生产入口必须拒绝', async () => {
+      if (duration !== 30 || !hasCredentialContract) return
+      const projectValue = await project('保存后镜头改时长')
+      const sceneValue = await scene(projectValue.id, '固定八秒场', 8)
+      const contextValue = await context(projectValue.id, [sceneValue.id])
+      const candidate = workflowReplayStoryboardCandidate(contextValue.scenes)
+      const evidence = credentialEvidence(projectValue, contextValue, candidate)
+      const saved = await commit(projectValue.id, contextValue, candidate, { review_id: evidence.reviewId })
+      if (saved.statusCode !== 200) return { expected: 'saved fixed 8s plan', actual: { status: saved.statusCode, body: summarizeBody(saved) }, pass: false, details: {} }
+      const savedBody = saved.json()
+      const savedShots = savedBody.shots || []
+      await ok('PATCH', `/api/shots/${savedShots[0].id}`, { duration: 5 })
+      const currentDurations = all('SELECT duration FROM shots WHERE project_id=? ORDER BY position', projectValue.id).map(item => item.duration)
+      const check = await canvasCheck(projectValue.id, [sceneValue.id])
+      const prepared = await canvasCommit(projectValue.id, [sceneValue.id], canvasPayload(check, savedShots))
+      const before = stateSnapshot(projectValue.id)
+      const handoff = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id],
+        shot_ids: savedShots.map(shot => shot.id), mode: 'existing' })
+      const after = stateSnapshot(projectValue.id)
+      const body = summarizeBody(handoff), detail = body?.detail || '', code = body?.code
+      const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
+      const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
+      return { expected: '409/422 with a shot/scene duration diagnostic, no new acceptance and no handoff success', actual: {
+        patchStatus: 200, currentDurations, preparedStatus: prepared.statusCode, handoffStatus: handoff.statusCode, code, detail,
+        handoffAcceptance: handoff.statusCode === 200 ? handoff.json().plan_acceptance?.status : null,
+        savedTarget: parsed?.target_duration, savedSceneDurations: parsed?.scene_durations,
+        stateStable: JSON.stringify(before) === JSON.stringify(after) },
+        pass: [409, 422].includes(handoff.statusCode) && /镜头|时长|目标|shot/.test(detail)
+          && JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances),
+        details: { sceneId: sceneValue.id, shotIds: savedShots.map(shot => shot.id), originalDurations: [4, 4], currentDurations } }
     })
   }
 
