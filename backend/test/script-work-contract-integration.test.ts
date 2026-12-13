@@ -14,7 +14,7 @@ const { buildApp } = await import('../src/app.js')
 const { db, all, one, run } = await import('../src/infrastructure/database/db.js')
 const { documentTools, getToolDraft } = await import('../src/modules/script/script-document-tools.js')
 const { directorStageContext } = await import('../src/modules/script/script-workflow.js')
-const { listOperationCorrelations, operationCorrelationsByKey, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
+const { listOperationCorrelations, operationCorrelationMetadataForTrace, operationCorrelationsByKey, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'work-contract integration must use its own temporary database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -494,6 +494,8 @@ test('durable director stream viewer disconnect reconciles from the task instead
   assert.equal(status, 'succeeded', 'the server-owned task finishes after the viewer disconnects')
   const view = reconcileOperationCorrelation(`director:${taskId}`)!
   assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
+  assert.equal(view.model.result_count, 9)
+  assert.equal(operationCorrelationMetadataForTrace(`director:${taskId}`)!.result_count, 9)
   assert.equal(view.unknown_facts.includes('stream_terminal_unobserved'), false)
   assert.ok(view.history_facts.includes('stream_view_disconnected'))
   const resubscribed = await fetch(address + `/api/projects/${f.project.id}/script/director/tasks/${taskId}/stream`, { method: 'GET' })
@@ -536,4 +538,32 @@ test('a commit storage failure followed by a successful retry reports the writte
   assert.equal(afterLate.terminal.state, 'succeeded'); assert.equal(afterLate.persistence, 'saved')
   assert.equal(afterLate.unknown_facts.includes('write_not_committed'), false)
   assert.ok(afterLate.history_facts.includes('request_rejected'))
+})
+
+test('a durable director success whose task status cannot persist is failed in the view and export, not the streamed done', { timeout: 15000 }, async t => {
+  const f = await fixture(), taskId = crypto.randomUUID(), conversationId = crypto.randomUUID()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    await new Promise(resolve => setTimeout(resolve, 20))
+    return draftCompletenessFixtureResponse(init) || response(wireTypes(JSON.parse(String(init?.body))))
+  })
+  db.exec(`CREATE TEMP TRIGGER fail_director_success BEFORE UPDATE ON script_director_tasks WHEN NEW.status='succeeded'
+    BEGIN SELECT RAISE(FAIL,'director task persist unavailable'); END`)
+  try {
+    const streamed = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/chat/stream`,
+      payload: { model_id: f.model.id, mode: 'script', workflow: { stage: 'outline', intent: 'stage_design' }, use_tools: false,
+        messages: [{ role: 'user', text: '完成全剧故事设计，先提供草稿预览。' }],
+        task: { id: taskId, conversation: { id: conversationId, messages: [{ id: 'question', role: 'user', text: '完成全剧故事设计，先提供草稿预览。' }] },
+          execution: { title: '生成故事资料', request: '完成全剧故事设计，先提供草稿预览。', started_at: Date.now() } } } })
+    assert.equal(streamed.statusCode, 200)
+    assert.match(streamed.body, /"type":"done"/)
+    assert.match(streamed.body, /"type":"error"/)
+  } finally { db.exec('DROP TRIGGER fail_director_success') }
+  assert.equal(one<{ status: string }>('SELECT status FROM script_director_tasks WHERE id=?', taskId)?.status, 'failed')
+  const view = reconcileOperationCorrelation(`director:${taskId}`)!
+  assert.equal(view.terminal.state, 'failed'); assert.equal(view.terminal.business_success, false)
+  assert.ok(view.unknown_facts.includes('stream_error'))
+  assert.equal(view.history_facts.includes('late_terminal_ignored'), false)
+  assert.equal(operationCorrelationMetadataForTrace(`director:${taskId}`)!.terminal_state, 'failed')
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', `director:${taskId}`)
+  assert.equal(reconcileOperationCorrelation(`director:${taskId}`)!.terminal.state, 'failed')
 })

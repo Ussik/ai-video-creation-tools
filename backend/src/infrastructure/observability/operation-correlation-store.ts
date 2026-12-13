@@ -12,6 +12,7 @@ import {
 } from '../../infrastructure/observability/operation-correlation.js'
 import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
 
+export type OperationTerminalSource = 'correlation' | 'domain' | 'operation' | 'runtime' | 'unknown'
 export type OperationCorrelationRow = {
   id: string; project_id: string; domain: OperationDomain; parent_id: string | null; round_kind: OperationRoundKind;
   round_index: number; round_key: string | null; operation_id: string | null; business_task_id: string | null;
@@ -19,7 +20,8 @@ export type OperationCorrelationRow = {
   contract_version: string | null; validation_version: string | null; quota_source: OperationQuotaSource;
   trace_name: string; trace_state: OperationTraceState; trace_reason: string | null; trace_id: string | null; root_span_id: string | null;
   confirmation_state: OperationConfirmationState; persistence_state: OperationPersistenceState;
-  terminal_state: OperationTerminalState; termination: OperationTermination; terminal_at: number; result_count: number; reuse_count: number;
+  terminal_state: OperationTerminalState; termination: OperationTermination; terminal_source: OperationTerminalSource;
+  terminal_at: number; result_count: number; reuse_count: number;
   http_accepted: number; model_expected: number; unknown_facts: string; historical_facts: string; runtime_id: string; created_at: string; updated_at: string;
 }
 export type OperationCorrelationAttemptRow = {
@@ -45,7 +47,7 @@ type OutcomeInput = { terminalState?: OperationTerminalState; termination?: Oper
   historicalFacts?: readonly string[];
   /** Monotonic terminal evidence time. Earlier observations cannot replace a
    * newer known terminal; explicit recovery success may replace an older one. */
-  observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean }
+  observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean; terminalSource?: OperationTerminalSource }
 
 const runtimeId = randomUUID()
 const terminalListeners = new Map<string, Set<() => void>>()
@@ -80,7 +82,8 @@ export function initOperationCorrelation() {
     quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown', trace_reason TEXT,
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
-    termination TEXT NOT NULL DEFAULT 'unknown', terminal_at INTEGER NOT NULL DEFAULT 0, result_count INTEGER NOT NULL DEFAULT 0, reuse_count INTEGER NOT NULL DEFAULT 0,
+    termination TEXT NOT NULL DEFAULT 'unknown', terminal_source TEXT NOT NULL DEFAULT 'correlation',
+    terminal_at INTEGER NOT NULL DEFAULT 0, result_count INTEGER NOT NULL DEFAULT 0, reuse_count INTEGER NOT NULL DEFAULT 0,
     http_accepted INTEGER NOT NULL DEFAULT 0, model_expected INTEGER NOT NULL DEFAULT 1, unknown_facts TEXT NOT NULL DEFAULT '[]', historical_facts TEXT NOT NULL DEFAULT '[]', runtime_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_project ON operation_correlations(project_id,created_at);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_parent ON operation_correlations(parent_id,round_index);
@@ -106,6 +109,7 @@ export function initOperationCorrelation() {
     alias TEXT PRIMARY KEY, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_aliases_target ON operation_correlation_aliases(correlation_id);`)
     const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'terminal_source')) db.exec("ALTER TABLE operation_correlations ADD COLUMN terminal_source TEXT NOT NULL DEFAULT 'correlation'")
     if (!columns.some(column => column.name === 'terminal_at')) db.exec('ALTER TABLE operation_correlations ADD COLUMN terminal_at INTEGER NOT NULL DEFAULT 0')
     if (!columns.some(column => column.name === 'http_accepted')) db.exec('ALTER TABLE operation_correlations ADD COLUMN http_accepted INTEGER NOT NULL DEFAULT 0')
     if (!columns.some(column => column.name === 'trace_reason')) db.exec('ALTER TABLE operation_correlations ADD COLUMN trace_reason TEXT')
@@ -195,8 +199,9 @@ export function beginBusinessOperation(input: BeginOperationInput, meta?: { crea
   db.prepare(`INSERT INTO operation_correlations
     (id,project_id,domain,parent_id,round_kind,round_index,round_key,operation_id,business_task_id,model_task_id,stage,
      environment,build_version,contract_version,validation_version,quota_source,trace_name,trace_state,
-     confirmation_state,persistence_state,terminal_state,termination,terminal_at,result_count,reuse_count,http_accepted,model_expected,unknown_facts,historical_facts,runtime_id,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown',0,0,0,?,?,'[]',?,?,?,?)`)
+     confirmation_state,persistence_state,terminal_state,termination,terminal_source,terminal_at,result_count,reuse_count,
+     http_accepted,model_expected,unknown_facts,historical_facts,runtime_id,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown','correlation',0,0,0,?,?,?,'[]',?,?,?)`)
     .run(id, input.projectId, input.domain, parent?.id || safeOperationId(input.parentId) || null, roundKind, roundIndex,
       safeOperationId(input.roundKey) || null, crossProject ? null : safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
       safeOperationId(input.modelTaskId) || null, safeOperationStage(input.stage) || null,
@@ -341,14 +346,15 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   const replace = !runningRegression && (!changed || !knownCurrent || newerRunning || allowChange && observedAt >= resolved.terminal_at)
   const terminal = replace ? requested : resolved.terminal_state
   const termination = replace ? requestedTermination : resolved.termination
+  const terminalSource = replace ? (input.terminalSource || 'correlation') : resolved.terminal_source
   const terminalAt = replace && changed ? observedAt : resolved.terminal_at
   const facts = mergeOperationFacts(resolved.unknown_facts, input.unknownFacts)
   const history = mergeOperationFacts(resolved.historical_facts, input.historicalFacts)
   if (!replace) history.push('late_terminal_ignored')
-  db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_at=?,confirmation_state=?,persistence_state=?,stage=coalesce(?,stage),
+  db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_source=?,terminal_at=?,confirmation_state=?,persistence_state=?,stage=coalesce(?,stage),
     result_count=coalesce(?,result_count),reuse_count=coalesce(?,reuse_count),business_task_id=coalesce(?,business_task_id),
     contract_version=coalesce(?,contract_version),validation_version=coalesce(?,validation_version),quota_source=coalesce(?,quota_source),
-    unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, terminalAt, confirmation, persistence, safeOperationStage(input.stage) || null,
+    unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, terminalSource, terminalAt, confirmation, persistence, safeOperationStage(input.stage) || null,
     safeOperationCount(input.resultCount) ?? null, safeOperationCount(input.reuseCount) ?? null, safeOperationId(input.businessTaskId) || null,
     safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
     operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : null,
@@ -377,6 +383,26 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
       if (terminal !== 'running') notifyOperationTerminal(parent.id, terminal)
     }
   }
+}
+
+/** Persist facts derived from the business ledger without inventing a new
+ * terminal. Repeated reads and restarts therefore see the same versions,
+ * counts and evidence gaps as the first reconciliation view. */
+export function recordOperationFacts(correlationId: string | undefined, input: {
+  contractVersion?: string; validationVersion?: string; resultCount?: unknown; reuseCount?: unknown;
+  unknownFacts?: readonly string[]; historicalFacts?: readonly string[]
+}): void {
+  initOperationCorrelation()
+  if (!tablesAvailable) return
+  const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
+  if (!resolved) return
+  const facts = mergeOperationFacts(resolved.unknown_facts, input.unknownFacts)
+  const history = mergeOperationFacts(resolved.historical_facts, input.historicalFacts)
+  db.prepare(`UPDATE operation_correlations SET contract_version=coalesce(contract_version,?),validation_version=coalesce(validation_version,?),
+    result_count=max(result_count,?),reuse_count=max(reuse_count,?),unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`)
+    .run(safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
+      safeOperationCount(input.resultCount) ?? 0, safeOperationCount(input.reuseCount) ?? 0,
+      JSON.stringify(facts), JSON.stringify(history), now(), resolved.id)
 }
 
 export function linkOperationAlias(correlationId: string | undefined, aliasValue: unknown): void {

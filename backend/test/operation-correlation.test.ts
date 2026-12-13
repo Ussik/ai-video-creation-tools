@@ -1067,3 +1067,106 @@ test('a durable director export waits for the business task terminal and then re
   assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'succeeded')
   assert.equal(finishes[0]!.metadata?.terminal_state, 'succeeded')
 })
+
+test('direct task lookups cannot borrow another project director terminal, result count or links', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const a = project('隔离导演 A'), b = project('隔离导演 B'), shared = 'shared-director-task'
+  directorTask(b, shared, 'succeeded')
+  db.prepare("UPDATE script_director_tasks SET snapshot=? WHERE id=?").run(JSON.stringify({ id: shared, project_id: b, status: 'succeeded',
+    events: [{ type: 'done', classification_version: 8, tool_draft: { id: 'b-draft', documents: Array.from({ length: 9 }, (_, index) => ({ id: index })) } }] }), shared)
+  app.post('/api/projects/:id/script/director/tasks/:taskId/cancel', async (_request, reply) => reply.code(404).send({ code: 'task_not_found' }))
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${a}/script/director/tasks/${shared}/cancel`, payload: {} })
+    assert.equal(response.statusCode, 404)
+    const view = reconcileOperationCorrelation(`director:${shared}`)!
+    assert.equal(view.project_id, a)
+    assert.equal(view.terminal.state, 'failed'); assert.equal(view.terminal.business_success, false)
+    assert.equal(view.model.result_count, 0)
+    assert.equal(view.validation_version, undefined)
+    assert.equal(view.links.length, 0)
+    assert.ok(view.unknown_facts.includes('director_task_not_persisted'))
+    assert.equal(view.unknown_facts.includes('candidate_ready'), false)
+  } finally { await app.close() }
+})
+
+test('storyboard direct ids and request ids stay inside their project and use the business scene count', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const a = project('隔离分镜 A'), b = project('隔离分镜 B'), shared = 'shared-storyboard-task', stamp = now()
+  const record = (projectId: string, status: string, scenes: number) => db.prepare(`INSERT INTO script_step_checkpoints
+    (project_id,namespace,cache_key,payload,updated_at) VALUES (?,?,?,?,?)`).run(projectId, `storyboard-planning-task:${shared}`, 'key',
+    JSON.stringify({ version: 1, request_ids: [shared], snapshot: { id: shared, project_id: projectId, status, result: { scenes: Array.from({ length: scenes }, (_, index) => ({ id: index })) } }, steps: {} }), stamp)
+  record(b, 'succeeded', 3)
+  app.post('/api/projects/:id/script/storyboard/plan', async () => ({ status: 'succeeded', scenes: [{ id: 'one' }, { id: 'two' }] }))
+  try {
+    const foreign = beginBusinessOperation({ id: `storyboard:${shared}`, projectId: a, domain: 'storyboard' })!
+    const refused = reconcileOperationCorrelation(foreign.id)!
+    assert.equal(refused.terminal.state, 'running'); assert.equal(refused.model.result_count, 0)
+    assert.ok(refused.unknown_facts.includes('storyboard_snapshot_unknown'))
+    record(a, 'succeeded', 2)
+    const local = reconcileOperationCorrelation(foreign.id)!
+    assert.equal(local.terminal.state, 'succeeded'); assert.equal(local.model.result_count, 2)
+    const direct = await app.inject({ method: 'POST', url: `/api/projects/${a}/script/storyboard/plan`, headers: { 'x-ai-operation-id': 'storyboard-direct-scenes' }, payload: {} })
+    assert.equal(direct.statusCode, 200)
+    const directView = reconcileOperationCorrelation('storyboard-direct-scenes')!
+    assert.equal(directView.terminal.state, 'succeeded'); assert.equal(directView.model.result_count, 2)
+  } finally { await app.close() }
+})
+
+test('initial unknown facts stay current facts while history starts empty', () => {
+  const p = project('初始事实项目')
+  const root = beginBusinessOperation({ id: 'initial-unknown-root', projectId: p, domain: 'canvas', unknownFacts: ['begin_fact_a'] })!
+  const row = db.prepare('SELECT unknown_facts,historical_facts FROM operation_correlations WHERE id=?').get(root.id) as { unknown_facts: string; historical_facts: string }
+  assert.deepEqual(JSON.parse(row.unknown_facts), ['begin_fact_a']); assert.deepEqual(JSON.parse(row.historical_facts), [])
+  const round = beginOperationRound(root.id, { domain: 'canvas', roundKind: 'recovery', unknownFacts: ['commit_action'] })!
+  const roundRow = db.prepare('SELECT unknown_facts,historical_facts FROM operation_correlations WHERE id=?').get(round.id) as { unknown_facts: string; historical_facts: string }
+  assert.deepEqual(JSON.parse(roundRow.unknown_facts), ['commit_action']); assert.deepEqual(JSON.parse(roundRow.historical_facts), [])
+})
+
+test('source request contract, validator, reuse and evidence gaps persist across reads, restart and export', () => {
+  const p = project('源版本持久化'), runId = 'source-version-run', stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-version-revision', p, '{}', '正文', 'e'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'source-version-revision', '{}', 'cfg', 'parser-v1', 'prompt-v2', 'pipeline-v3', 'validator-v4', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'ready','{}',?,?)`).run('source-version-task', runId, 'story:version', '{}', stamp, stamp)
+  db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,'model','attempt-contract-v9','request-version','completed','completed',?,?,?)`).run('source-version-attempt-completed', 'source-version-task', 1, '{}', 'hash-one', JSON.stringify({ local_replay: true }), stamp, stamp)
+  db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,'model','attempt-contract-v9',NULL,'failed',NULL,'{}',?,?)`).run('source-version-attempt-unknown', 'source-version-task', 2, '{}', 'hash-two', stamp, stamp)
+  const root = beginBusinessOperation({ id: 'source-version-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  const first = reconcileOperationCorrelation(root.id)!
+  assert.equal(first.terminal.state, 'succeeded'); assert.equal(first.terminal.source, 'domain')
+  assert.equal(first.contract_version, 'attempt-contract-v9'); assert.equal(first.validation_version, 'validator-v4')
+  assert.equal(first.model.reuse_count, 1); assert.equal(first.model.unknown_dispatch_count, 1)
+  assert.ok(first.unknown_facts.includes('dispatch_evidence_missing'))
+  const row = db.prepare('SELECT contract_version,validation_version,result_count,reuse_count,unknown_facts,terminal_source FROM operation_correlations WHERE id=?').get(root.id) as Record<string, unknown>
+  assert.equal(row.contract_version, 'attempt-contract-v9'); assert.equal(row.validation_version, 'validator-v4')
+  assert.equal(row.reuse_count, 1); assert.equal(row.terminal_source, 'domain')
+  assert.ok(JSON.parse(String(row.unknown_facts)).includes('dispatch_evidence_missing'))
+  assert.equal(JSON.stringify(row).includes('pipeline-v3'), false)
+  const second = reconcileOperationCorrelation(root.id)!
+  assert.equal(second.terminal.source, 'domain'); assert.equal(second.contract_version, 'attempt-contract-v9')
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root.id)
+  const restarted = reconcileOperationCorrelation(root.id)!
+  assert.equal(restarted.terminal.state, 'succeeded'); assert.equal(restarted.contract_version, 'attempt-contract-v9')
+  const exported = operationCorrelationMetadataForTrace(root.id)!
+  assert.equal(exported.terminal_state, 'succeeded'); assert.equal(exported.contract_version, 'attempt-contract-v9'); assert.equal(exported.validation_version, 'validator-v4')
+})
+
+test('a durable business failure exports a failed root even when the model request itself succeeded', () => {
+  const p = project('失败导出项目'), taskId = 'export-failed-task'
+  directorTask(p, taskId, 'running')
+  const root = beginBusinessOperation({ id: `director:${taskId}`, projectId: p, domain: 'director', modelTaskId: `director:${taskId}`, httpAccepted: true })!
+  const finishes: Array<{ value: string; metadata?: { terminal_state?: string } }> = []
+  const tracer = { observation: () => ({ dispatch() {}, metrics() {},
+    finish(value: string, metadata?: { terminal_state?: string }) { finishes.push({ value, metadata }) } }) }
+  const observation = createModelRequestObservation({ taskId: `director:${taskId}`, projectId: p, owner: 'request' }, tracer as never)
+  observation.finish('succeeded')
+  db.prepare("UPDATE script_director_tasks SET status='failed',snapshot=? WHERE id=?").run(JSON.stringify({ id: taskId, project_id: p, status: 'failed' }), taskId)
+  assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'failed')
+  assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'failed')
+  assert.equal(finishes[0]!.metadata?.terminal_state, 'failed')
+})

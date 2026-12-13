@@ -13,8 +13,9 @@ import {
 import { withOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
 import {
   beginBusinessOperation, beginOperationRound, initOperationCorrelation, linkOperationAlias, operationCorrelationAvailable,
-  operationCorrelationLinks, operationCorrelationRuntimeId, operationCorrelationsByKey, recordOperationKey, recordOperationLink, recordOperationOutcome,
-  resolveOperationCorrelation, operationCorrelationRow as row, type OperationCorrelationAttemptRow, type OperationCorrelationRow,
+  operationCorrelationLinks, operationCorrelationRuntimeId, operationCorrelationsByKey, recordOperationFacts, recordOperationKey, recordOperationLink,
+  recordOperationOutcome, recordOperationTrace, resolveOperationCorrelation, operationCorrelationRow as row,
+  type OperationCorrelationAttemptRow, type OperationCorrelationRow, type OperationTerminalSource,
 } from '../../infrastructure/observability/operation-correlation-store.js'
 
 export type OperationAttemptReconciliation = {
@@ -27,7 +28,7 @@ export type OperationReconciliation = {
   round_key?: string; operation_id?: string; business_task_id?: string; model_task_id?: string; environment: OperationEnvironment;
   build_version: string; contract_version?: string; validation_version?: string; stage?: string; quota_source: OperationQuotaSource;
   trace: { name: string; state: OperationTraceState; reason?: string; trace_id?: string; root_span_id?: string };
-  terminal: { state: OperationTerminalState; termination: OperationTermination; source: 'correlation' | 'domain' | 'operation' | 'runtime' | 'unknown'; business_success: boolean };
+  terminal: { state: OperationTerminalState; termination: OperationTermination; source: OperationTerminalSource; business_success: boolean };
   confirmation: OperationConfirmationState; persistence: OperationPersistenceState;
   model: { attempt_count: number; dispatch_count: number; settlement_count: number; model_success_count: number; metrics_only_count: number;
     auxiliary_dispatch_count: number; unknown_dispatch_count: number; legacy_attempt_count: number; legacy_settled_count: number; result_count: number; reuse_count: number };
@@ -119,20 +120,20 @@ function sourceAttemptFact(item: { id: string; status: string; provider_request_
   return { view, dispatch, settled, success, unknownDispatch, rejected }
 }
 
-function sourceFacts(input: { analysisId?: string; operationId?: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
+function sourceFacts(input: { analysisId?: string; projectId: string; operationId?: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
   const analysisId = input.analysisId || safeOperationId((input.operationResult as { id?: unknown } | undefined)?.id)
   if (!analysisId) return
   if (!hasTable('analysis_runs') || !hasTable('analysis_tasks') || !hasTable('model_attempts')) {
     return { modelTaskIds: [`source:${analysisId}`], unknown: ['source_ledger_unavailable'] }
   }
   const run = one<{ id: string; status: string; trace_context: string; prompt_version: string; schema_version: string; validator_version: string }>(
-    'SELECT id,status,trace_context,prompt_version,schema_version,validator_version FROM analysis_runs WHERE id=?', analysisId)
+    'SELECT id,status,trace_context,prompt_version,schema_version,validator_version FROM analysis_runs WHERE id=? AND project_id=?', analysisId, input.projectId)
   if (!run) return { modelTaskIds: [`source:${analysisId}`], unknown: ['source_run_not_persisted'] }
   const trace = traceFrom(safeJson(run.trace_context))
   const tasks = all<{ id: string; task_key: string; status: string; trace_context: string }>('SELECT id,task_key,status,trace_context FROM analysis_tasks WHERE run_id=?', analysisId)
   const attempts = tasks.length ? all<{ id: string; status: string; trace_context: string; provider_request_id: string | null;
-    source_request_key: string | null; response_key: string | null; delivery: string | null; task_key: string }>(
-    `SELECT m.id,m.status,m.trace_context,m.provider_request_id,m.source_request_key,m.response_key,m.delivery,t.task_key
+    source_request_key: string | null; response_key: string | null; delivery: string | null; task_key: string; contract_version: string }>(
+    `SELECT m.id,m.status,m.trace_context,m.provider_request_id,m.source_request_key,m.response_key,m.delivery,m.contract_version,t.task_key
       FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id WHERE t.run_id=?`, analysisId) : []
   const attemptTrace = attempts.map(item => traceFrom(safeJson(item.trace_context))).find((item): item is NonNullable<typeof item> => !!item?.trace_id)
   const classified = attempts.map(item => sourceAttemptFact(item, analysisId))
@@ -150,19 +151,20 @@ function sourceFacts(input: { analysisId?: string; operationId?: string; operati
     return context?.local_replay === true || context?.replay === true || context?.legacy_checkpoint_replay === true || context?.local_projection === true || context?.completed_request_read === true
   }).length
   const terminal = statusTerminal(run.status)?.terminal || 'unknown'
+  const contracts = [...new Set(attempts.map(item => safeOperationVersion(item.contract_version)).filter((item): item is string => !!item))]
   return { terminal, trace: trace || attemptTrace, modelTaskIds: [`source:${analysisId}`],
-    resultCount: artifacts, reuseCount: reuse, contractVersion: safeOperationVersion(run.schema_version),
+    resultCount: artifacts, reuseCount: reuse, ...(contracts.length === 1 ? { contractVersion: contracts[0] } : {}),
     validationVersion: safeOperationVersion(run.validator_version), attemptCount: attempts.length, dispatchCount: dispatch,
     settlementCount: settled, modelSuccessCount: success, auxiliaryDispatchCount: 0, unknownDispatchCount: unknownDispatch,
     attempts: attemptViews, unknown: providerRejected ? ['provider_rejected'] : [] }
 }
 
-function directorFacts(input: { taskId?: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
+function directorFacts(input: { taskId?: string; projectId: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
   const taskId = input.taskId || safeOperationId((input.operationResult as { id?: unknown; task_id?: unknown } | undefined)?.id)
     || safeOperationId((input.operationResult as { task_id?: unknown } | undefined)?.task_id)
   if (!taskId) return
   if (!hasTable('script_director_tasks')) return { modelTaskIds: [`director:${taskId}`], unknown: ['director_task_unavailable'] }
-  const task = one<{ id: string; status: string; snapshot: string }>('SELECT id,status,snapshot FROM script_director_tasks WHERE id=?', taskId)
+  const task = one<{ id: string; status: string; snapshot: string }>('SELECT id,status,snapshot FROM script_director_tasks WHERE id=? AND project_id=?', taskId, input.projectId)
   if (!task) return { modelTaskIds: [`director:${taskId}`], unknown: ['director_task_not_persisted'] }
   const snapshot = safeJson(task.snapshot)
   const status = String(snapshot?.status || task.status)
@@ -171,21 +173,24 @@ function directorFacts(input: { taskId?: string; operationResult?: Record<string
   const done = events.find(event => event?.type === 'done')
   const classification = done?.classification_version
   const validationVersion = safeOperationVersion(typeof classification === 'number' ? String(classification) : classification)
-  return { terminal, ...(validationVersion ? { validationVersion } : {}), modelTaskIds: [`director:${taskId}`], unknown: [] }
+  const resultCount = businessResultCount(done) ?? checkpointResultCount(input.projectId, taskId)
+  const candidate = !!done && (businessResultCount(done) !== undefined || done.draft !== undefined || done.tool_draft !== undefined)
+  return { terminal, ...(validationVersion ? { validationVersion } : {}), ...(resultCount !== undefined ? { resultCount } : {}),
+    modelTaskIds: [`director:${taskId}`], unknown: terminal === 'succeeded' ? [candidate ? 'candidate_ready' : 'reply_completed'] : [] }
 }
 
-function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
+function storyboardFacts(input: { taskId?: string; projectId: string; requestIds?: string[]; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
   const result = input.operationResult as { id?: unknown; task?: { id?: unknown }; task_id?: unknown } | undefined
   const taskId = input.taskId || safeOperationId(result?.id) || safeOperationId(result?.task?.id) || safeOperationId(result?.task_id)
   if (!taskId && !input.requestIds?.length) return
   if (!hasTable('script_step_checkpoints')) return { modelTaskIds: taskId ? [`storyboard:${taskId}`] : [], unknown: ['storyboard_task_unavailable'] }
   let rowValue: { payload: string } | undefined
-  if (taskId) rowValue = one<{ payload: string }>('SELECT payload FROM script_step_checkpoints WHERE namespace=?', `storyboard-planning-task:${taskId}`)
-  if (!rowValue && taskId) rowValue = one<{ payload: string }>(`SELECT payload FROM script_step_checkpoints WHERE namespace LIKE 'storyboard-planning-task:%' AND json_valid(payload)
-    AND EXISTS(SELECT 1 FROM json_each(payload,'$.request_ids') WHERE value=?) LIMIT 1`, taskId)
+  if (taskId) rowValue = one<{ payload: string }>('SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace=?', input.projectId, `storyboard-planning-task:${taskId}`)
+  if (!rowValue && taskId) rowValue = one<{ payload: string }>(`SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace LIKE 'storyboard-planning-task:%' AND json_valid(payload)
+    AND EXISTS(SELECT 1 FROM json_each(payload,'$.request_ids') WHERE value=?) LIMIT 1`, input.projectId, taskId)
   if (!rowValue) for (const requestId of input.requestIds || []) {
-    rowValue = one<{ payload: string }>(`SELECT payload FROM script_step_checkpoints WHERE namespace LIKE 'storyboard-planning-task:%' AND json_valid(payload)
-      AND EXISTS(SELECT 1 FROM json_each(payload,'$.request_ids') WHERE value=?) LIMIT 1`, requestId)
+    rowValue = one<{ payload: string }>(`SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace LIKE 'storyboard-planning-task:%' AND json_valid(payload)
+      AND EXISTS(SELECT 1 FROM json_each(payload,'$.request_ids') WHERE value=?) LIMIT 1`, input.projectId, requestId)
     if (rowValue) break
   }
   const state = safeJson(rowValue?.payload)
@@ -199,7 +204,7 @@ function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operat
   let trace: DomainFacts['trace']
   for (const modelTaskId of modelTaskIds) {
     if (!hasTable('model_request_tasks')) break
-    const task = one<{ trace_context: string }>('SELECT trace_context FROM model_request_tasks WHERE id=?', modelTaskId)
+    const task = one<{ trace_context: string }>('SELECT trace_context FROM model_request_tasks WHERE id=? AND project_id=?', modelTaskId, input.projectId)
     trace = task ? traceFrom(safeJson(task.trace_context)) : undefined
     if (trace?.trace_id) break
   }
@@ -225,28 +230,28 @@ function canvasFacts(input: { runId?: string; projectId: string; operationResult
     unknown: status === 'unknown' ? ['unknown_delivery'] : status ? [] : ['canvas_run_not_persisted'] }
 }
 
-function operationFacts(operationId?: string) {
+function operationFacts(operationId: string | undefined, projectId: string) {
   if (!operationId || !hasTable('ai_operations')) return undefined
   return one<{ id: string; state: string; status_code: number | null; result: string | null; model_task_id: string | null; lease_until: number }>(
-    'SELECT id,state,status_code,result,model_task_id,lease_until FROM ai_operations WHERE id=?', operationId)
+    'SELECT id,state,status_code,result,model_task_id,lease_until FROM ai_operations WHERE id=? AND project_id=?', operationId, projectId)
 }
 
-function businessFacts(operationId: string, aliases: string[]) {
+function businessFacts(operationId: string, projectId: string, aliases: string[]) {
   if (!one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_tasks'")) return undefined
   const direct = one<{ id: string; state: string; domain_task_id: string | null; model_task_ids: string; operation_ids: string; summary: string }>(
-    `SELECT id,state,domain_task_id,model_task_ids,operation_ids,summary FROM business_tasks WHERE id=? OR domain_task_id IN (${aliases.map(() => '?').join(',') || 'NULL'})
-      OR EXISTS(SELECT 1 FROM json_each(business_tasks.operation_ids) WHERE value=?) ORDER BY created_at DESC LIMIT 1`,
-    `operation:${operationId}`, ...aliases, operationId)
+    `SELECT id,state,domain_task_id,model_task_ids,operation_ids,summary FROM business_tasks WHERE project_id=? AND (id=? OR domain_task_id IN (${aliases.map(() => '?').join(',') || 'NULL'})
+      OR EXISTS(SELECT 1 FROM json_each(business_tasks.operation_ids) WHERE value=?)) ORDER BY created_at DESC LIMIT 1`,
+    projectId, `operation:${operationId}`, ...aliases, operationId)
   return direct
 }
 
-function legacyModelFacts(modelTaskIds: string[], correlated: Set<string>) {
+function legacyModelFacts(modelTaskIds: string[], correlated: Set<string>, projectId: string) {
   const ids = [...new Set(modelTaskIds)].filter(Boolean)
   if (!ids.length || !one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_request_tasks'")) return { attempts: [] as OperationAttemptReconciliation[], settled: 0, count: 0 }
   let attempts: OperationAttemptReconciliation[] = []
   let count = 0, settled = 0
   for (const id of ids) {
-    const task = one<{ id: string; trace_context: string }>('SELECT id,trace_context FROM model_request_tasks WHERE id=?', id)
+    const task = one<{ id: string; trace_context: string }>('SELECT id,trace_context FROM model_request_tasks WHERE id=? AND project_id=?', id, projectId)
     if (!task) continue
     for (const item of all<{ id: string; state: string; metrics: string }>('SELECT id,state,metrics FROM model_request_attempts WHERE task_id=?', id)) {
       if (correlated.has(item.id)) continue
@@ -291,14 +296,14 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (!resolved) return undefined
   const lineage = operationLineage(resolved)
   const aliases = [...new Set(lineage.flatMap(item => all<{ alias: string }>('SELECT alias FROM operation_correlation_aliases WHERE correlation_id=?', item.id).map(entry => entry.alias)))]
-  const aliasOperationId = aliases.find(item => !!operationFacts(item))
+  const aliasOperationId = aliases.find(item => !!operationFacts(item, resolved.project_id))
   const root = lineage.at(-1)!
   const operationId = resolved.round_kind === 'business'
     ? resolved.operation_id || root.operation_id || aliasOperationId
     : resolved.operation_id || undefined
-  const operation = operationFacts(operationId)
+  const operation = operationFacts(operationId, resolved.project_id)
   const operationResult = safeJson(operation?.result)
-  const business = businessFacts(operationId || root.id, aliases)
+  const business = businessFacts(operationId || root.id, resolved.project_id, aliases)
   const businessModelIds = business ? (() => { try { const parsed = JSON.parse(business.model_task_ids) as unknown; return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [] } catch { return [] } })() : []
   const identityRows = resolved.round_kind === 'business' ? lineage : [resolved]
   const identityAliases = resolved.round_kind === 'business' ? aliases
@@ -307,20 +312,20 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   const directorId = businessIdFor('director', identityRows, identityAliases, operationResult, business)
   const storyboardId = businessIdFor('storyboard', identityRows, identityAliases, operationResult, business)
   const canvasId = businessIdFor('canvas', identityRows, identityAliases, operationResult, business)
-  const domainFacts = resolved.domain === 'source' ? sourceFacts({ analysisId: sourceId, operationId: resolved.operation_id || undefined, operationResult })
+  const domainFacts = resolved.domain === 'source' ? sourceFacts({ analysisId: sourceId, projectId: resolved.project_id, operationId: resolved.operation_id || undefined, operationResult })
     : resolved.domain === 'director' && resolved.stage === 'director_tool_draft' ? undefined
-      : resolved.domain === 'director' ? directorFacts({ taskId: directorId, operationResult })
-      : resolved.domain === 'storyboard' ? storyboardFacts({ taskId: storyboardId, requestIds: aliases.filter(item => item.startsWith('request:')).map(item => item.slice(8)), operationResult })
+      : resolved.domain === 'director' ? directorFacts({ taskId: directorId, projectId: resolved.project_id, operationResult })
+      : resolved.domain === 'storyboard' ? storyboardFacts({ taskId: storyboardId, projectId: resolved.project_id, requestIds: aliases.filter(item => item.startsWith('request:')).map(item => item.slice(8)), operationResult })
         : resolved.domain === 'canvas' ? canvasFacts({ runId: canvasId, projectId: resolved.project_id, operationResult })
           : undefined
   const correlated = counts(resolved.id)
   const correlatedIds = new Set(correlated.attempts.map(item => item.request_id))
   const modelTaskIds = [...new Set([resolved.model_task_id, root.model_task_id, operation?.model_task_id, ...(domainFacts?.modelTaskIds || []), ...businessModelIds].filter((item): item is string => !!item))]
-  const legacy = legacyModelFacts(modelTaskIds, correlatedIds)
+  const legacy = legacyModelFacts(modelTaskIds, correlatedIds, resolved.project_id)
   const usesDomainAttempts = domainFacts?.attemptCount !== undefined
   const domainAttemptViews = domainFacts?.attempts || []
   const allAttempts = usesDomainAttempts ? domainAttemptViews : [...correlated.attempts.map(attemptView), ...legacy.attempts]
-  let terminal = resolved.terminal_state, terminalSource: OperationReconciliation['terminal']['source'] = 'correlation'
+  let terminal = resolved.terminal_state, terminalSource: OperationTerminalSource = resolved.terminal_source || 'correlation'
   if (resolved.persistence_state === 'failed' || resolved.confirmation_state === 'failed') { terminal = 'failed'; terminalSource = 'correlation' }
   else if (terminal === 'running' || terminal === 'unknown' && resolved.terminal_at === 0) {
     if (domainFacts?.terminal) { terminal = domainFacts.terminal; terminalSource = 'domain' }
@@ -358,9 +363,21 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   const modelSuccess = domainFacts?.modelSuccessCount ?? correlated.success
   const dispatch = domainFacts?.dispatchCount ?? correlated.dispatch
   const settlement = domainFacts?.settlementCount ?? correlated.settlement
+  if (domainFacts) {
+    // Domain evidence and gaps belong to the persisted record as well as the
+    // view. Only authoritative domain facts are written here; derived facts
+    // such as environment/build/trace remain view-time so they can recover.
+    const persistentDomainFacts = domainFacts.unknown.filter(fact => !/(?:_not_persisted|_unavailable|_snapshot_unknown)$/.test(fact))
+    recordOperationFacts(resolved.id, { contractVersion: domainFacts.contractVersion, validationVersion: domainFacts.validationVersion,
+      resultCount: domainFacts.resultCount, reuseCount: domainFacts.reuseCount,
+      unknownFacts: [...persistentDomainFacts, ...(domainFacts.unknownDispatchCount ? ['dispatch_evidence_missing'] : [])] })
+    if (domainFacts.trace?.trace_id && resolved.trace_state !== 'present') {
+      recordOperationTrace(resolved.id, { trace_state: 'present', trace_id: domainFacts.trace.trace_id, root_span_id: domainFacts.trace.root_span_id })
+    }
+  }
   if (['running', 'unknown'].includes(resolved.terminal_state) && terminal !== 'running'
     && (terminalSource === 'domain' || terminalSource === 'operation')) {
-    recordOperationOutcome(resolved.id, { terminalState: terminal, termination, observedAt: Date.now(), allowTerminalChange: true })
+    recordOperationOutcome(resolved.id, { terminalState: terminal, termination, observedAt: Date.now(), allowTerminalChange: true, terminalSource })
   }
   const effectiveOperationId = operation?.id || resolved.operation_id || undefined
   return { id: resolved.id, project_id: resolved.project_id, domain: resolved.domain, ...(resolved.parent_id ? { parent_id: resolved.parent_id } : {}),
@@ -544,8 +561,37 @@ function businessResultCount(payload: Record<string, unknown> | undefined): numb
   if (!payload) return
   const nested = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : undefined
   for (const value of [payload.created_shots, payload.result_count]) { const count = safeOperationCount(value); if (count !== undefined) return count }
-  for (const list of [payload.shots, payload.documents, payload.artifacts, nested(payload.tool_draft)?.documents, nested(payload.result)?.documents])
+  for (const list of [payload.shots, payload.scenes, payload.documents, payload.artifacts,
+    nested(payload.tool_draft)?.documents, nested(payload.draft)?.documents, nested(payload.draft)?.artifacts,
+    nested(payload.result)?.documents, nested(payload.result)?.scenes])
     if (Array.isArray(list)) return list.length
+}
+
+/** Count distinct candidate documents kept in the project generation
+ * checkpoint for this task. Accepted formal artifacts are never counted here. */
+function checkpointResultCount(projectId: string, taskId: string): number | undefined {
+  if (!hasTable('script_generation_checkpoints')) return
+  const row = one<{ payload: string }>('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', projectId)
+  const state = safeJson(row?.payload)
+  const steps = state?.steps && typeof state.steps === 'object' ? state.steps as Record<string, { value?: unknown }> : undefined
+  if (!steps) return
+  const source = steps['progress:source']?.value
+  const sourceTask = source && typeof source === 'object' ? (source as { task_id?: unknown }).task_id : undefined
+  // The checkpoint must be bound to this exact durable task. Historical
+  // checkpoints without a task id cannot prove this round's candidate count.
+  if (typeof sourceTask !== 'string' || sourceTask !== taskId) return
+  const documents = new Set<string>()
+  for (const [key, entry] of Object.entries(steps)) {
+    if (key !== 'draft' && key !== 'draft:whole' && !/^work:(?:document:)?[^/]+\/draft$/.test(key)) continue
+    const value = entry?.value
+    const artifacts = value && typeof value === 'object' ? (value as { artifacts?: unknown }).artifacts : undefined
+    if (!Array.isArray(artifacts)) continue
+    for (const artifact of artifacts) if (artifact && typeof artifact === 'object') {
+      const item = artifact as { artifact_type?: unknown; episode_number?: unknown }
+      if (typeof item.artifact_type === 'string') documents.add(`${item.artifact_type}:${safeOperationCount(item.episode_number) || 0}`)
+    }
+  }
+  return documents.size || undefined
 }
 
 function stableCanvasKey(keys: StableKeys): string | undefined {
@@ -703,9 +749,9 @@ function directorSnapshotStatus(taskId: string): string | undefined {
   catch { return row.status }
 }
 
-function linkBusinessTask(correlationId: string, operationId: string | undefined, aliases: string[]) {
+function linkBusinessTask(correlationId: string, projectId: string, operationId: string | undefined, aliases: string[]) {
   if (!one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='business_tasks'")) return
-  const business = businessFacts(operationId || correlationId, aliases)
+  const business = businessFacts(operationId || correlationId, projectId, aliases)
   if (!business) return
   db.prepare('UPDATE operation_correlations SET business_task_id=coalesce(business_task_id,?),updated_at=? WHERE id=?').run(business.id, now(), correlationId)
 }
@@ -723,13 +769,20 @@ function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; o
       done = true
       const keys = stableKeysFrom(event)
       if (keys.draftId) recordOperationKey(target.id, 'director_tool_draft', keys.draftId)
+      // A durable task owns the business terminal. Its done event is only a
+      // candidate/UI receipt: the status write may still fail after this event.
+      if (durable()) return
       recordOperationOutcome(target.id, { terminalState: 'succeeded', termination: 'completed', confirmation: 'not_requested',
         persistence: 'not_requested', propagate: false, ...(businessResultCount(event) !== undefined ? { resultCount: businessResultCount(event) } : {}),
         ...(payloadVersion(event.classification_version) ? { validationVersion: payloadVersion(event.classification_version) } : {}),
         unknownFacts: keys.draftId ? ['candidate_ready'] : ['reply_completed'] })
     } else if (type === 'error') {
       failed = true
-      recordOperationOutcome(target.id, { terminalState: 'failed', termination: 'failed', propagate: false, unknownFacts: ['stream_error'] })
+      const status = statusTerminal(String(event.task_status || ''))
+      if (status?.terminal === 'succeeded') return
+      const knownFailure = status && ['failed', 'cancelled', 'interrupted', 'partial'].includes(status.terminal)
+      recordOperationOutcome(target.id, { terminalState: knownFailure ? status!.terminal : 'failed',
+        termination: knownFailure ? status!.termination : 'failed', propagate: false, unknownFacts: ['stream_error'] })
     }
   }
   const inspect = (chunk: unknown) => {
@@ -910,7 +963,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       const operationHeader = reply.getHeader(aiOperationHeader)
       if (typeof operationHeader === 'string') linkOperationAlias(target.id, operationHeader)
       const aliases = all<{ alias: string }>('SELECT alias FROM operation_correlation_aliases WHERE correlation_id=?', target.id).map(item => item.alias)
-      linkBusinessTask(target.id, target.operation_id || undefined, aliases)
+      linkBusinessTask(target.id, target.project_id, target.operation_id || undefined, aliases)
       const semantics = routeSemantics(request.routeOptions.url || request.url)
       const observedAt = requestStartedAt.get(request)
       if (requestRejections.has(request)) return
