@@ -46,6 +46,7 @@ import ShotManager from '../storyboard/ShotManager'
 import StoryboardPlanner from '../storyboard/StoryboardPlanner'
 import ClipStoryboardPlanner from '../storyboard/ClipStoryboardPlanner'
 import StoryboardProductionDialog from '../storyboard/StoryboardProductionDialog'
+import { storyboardAcceptanceNotice } from '../storyboard/storyboard-production'
 import type { ShotManagementSnapshot } from '@video-studio/shared/storyboard/shot-management'
 import { importShotGraph } from './canvas-shot-import'
 import { importStoryboardGraph } from './canvas-storyboard-import'
@@ -3365,7 +3366,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
     await onRefresh()
   }
 
-  async function addManagedShotsToCanvas(shotIds: string[], targetCanvasId: string, preparedResult?: ScriptCanvasResult) {
+  async function addManagedShotsToCanvas(shotIds: string[], targetCanvasId: string, preparedResult?: ScriptCanvasResult): Promise<string | void> {
     if (!await canvasLeaveRef.current?.leave()) throw new Error('请先完成或保存当前画布操作')
     const queue = queueRef.current
     if (!queue) throw new Error('当前画布尚未加载')
@@ -3446,7 +3447,13 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       window.dispatchEvent(new CustomEvent('project-canvas-resources-changed', { detail: { projectId: detail.id, canvasId: targetCanvasId } }))
     }
     await onRefresh()
-    setNotice(`已将 ${selected.length} 个分镜加入${targetCanvasId === canvas.id ? '当前' : '目标'}画布，已有内容已复用`)
+    const acceptanceNotice = storyboardAcceptanceNotice(productionResult?.plan_acceptance, {
+      scene: sceneId => freshDetail.script.scenes.find(item => item.id === sceneId)?.heading,
+      shot: shotId => freshDetail.shots.find(item => item.id === shotId)?.title,
+    })
+    const message = [`已将 ${selected.length} 个分镜加入${targetCanvasId === canvas.id ? '当前' : '目标'}画布，已有内容已复用`
+      , acceptanceNotice].filter(Boolean).join('；')
+    setNotice(message)
     if (workspace === 'shots' && targetCanvasId === canvas.id && queueRef.current === queue) {
       const firstShotNode = queue.graph.nodes.find(node => node.type === 'generation' && node.shot_id === selected[0].id)
       if (firstShotNode) {
@@ -3462,6 +3469,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       setShotManagerOpen(false)
       onCloseShotWorkspace?.()
     }
+    return message
   }
 
   async function importShots(shotIds?: string[], focus = true) {

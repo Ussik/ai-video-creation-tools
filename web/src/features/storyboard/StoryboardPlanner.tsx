@@ -4,6 +4,7 @@ import { ReferencePreparationModel } from './ReferencePreparationProgress'
 import ReferencePreparationActivity from './ReferencePreparationActivity'
 import ReferencePreparationRecovery, { ReferencePrimaryAction, referenceIsWorking } from './ReferencePreparationRecovery'
 import { referenceRecoveryView, useCanvasPreparationRecovery, type ReferenceAction } from './useCanvasPreparationRecovery'
+import { storyboardAcceptanceNotice } from './storyboard-production'
 import { useEffect, useRef, useState } from 'react'
 import { UnstyledButton, ActionIcon, Button, Checkbox, Group, Modal, NumberInput, Popover, Select, Textarea, TextInput } from '@mantine/core'
 import { ArrowLeft, Check, ChevronRight, Clapperboard, Info, LoaderCircle, Plus, Puzzle, Save, Trash2 } from 'lucide-react'
@@ -637,14 +638,10 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
         updated_shot_ids: [...new Set([...(imported.current.updated_shot_ids || []), ...(applied.current?.updated_shot_ids || [])])],
       }
       const missing = canvas.shot_visual_bindings.some(binding => binding.usage !== 'none' && binding.required && !binding.board_asset_id && !binding.reference_assets?.length)
-      const acceptance = canvas.plan_acceptance
-      const acceptanceNotice = acceptance?.status === 'legacy_unverified'
-        ? `${acceptance.reason || '历史分镜没有原始目标验收记录'}；已按当前有效镜头加入，这不表示独立评审通过。`
-        : acceptance?.status === 'verified'
-          ? acceptance.review_status === 'not_reviewed' ? '分镜已按原始目标复验；成稿独立评审未进行。'
-            : acceptance.review_status === null ? '分镜已按原始目标复验；含未独立评审的补加内容或混合评审状态。'
-              : '分镜已按原始目标复验。'
-          : ''
+      const acceptanceNotice = storyboardAcceptanceNotice(canvas.plan_acceptance, {
+        scene: sceneId => detail.script.scenes.find(scene => scene.id === sceneId)?.heading,
+        shot: shotId => detail.shots.find(shot => shot.id === shotId)?.title,
+      })
       requestScriptCanvas(detail.id, detail.ratio, canvas); onOpenCanvas()
       onNotice([missing ? '分镜与参考设定已加入画布，请先生成并确认必需信息图' : '分镜与参考设定已加入画布', acceptanceNotice].filter(Boolean).join('；'))
       onClose()

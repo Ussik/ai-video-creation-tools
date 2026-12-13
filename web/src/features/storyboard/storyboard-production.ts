@@ -1,7 +1,58 @@
 import type { ProjectDetail } from '../../shared/api/api'
 import type { ShotManagementSnapshot } from '@video-studio/shared/storyboard/shot-management'
+import type { StoryboardProductionJudgment } from '@video-studio/shared/storyboard/storyboard-planning-types'
 
 type ProductionDesignSnapshot = Pick<ShotManagementSnapshot, 'designs' | 'shots' | 'canvases'>
+
+export type StoryboardAcceptanceLabels = {
+  scene?: (sceneId: string) => string | undefined
+  shot?: (shotId: string) => string | undefined
+}
+const acceptanceScene = (id: string) => `场次 ${id.slice(0, 8)}`
+const acceptanceShot = (id: string) => `镜头 ${id.slice(0, 8)}`
+const quote = (values: string[]) => [...new Set(values)].join('、')
+
+/** One user-facing sentence for a server production judgment. Verified
+ * transfers still expose per-scene review gaps and manual additions; never
+ * turn those gaps into a blanket review pass. */
+export function storyboardAcceptanceNotice(acceptance?: StoryboardProductionJudgment, labels: StoryboardAcceptanceLabels = {}): string {
+  if (!acceptance) return ''
+  const sceneLabel = (id: string) => labels.scene?.(id) || acceptanceScene(id)
+  const shotLabel = (id: string) => labels.shot?.(id) || acceptanceShot(id)
+  if (acceptance.status === 'legacy_unverified') {
+    const reason = (acceptance.reason || '按当前有效镜头继续').replace(/[。；;]\s*$/, '')
+    return `历史分镜没有原始目标验收记录：${reason}；继续只会使用当前已保存镜头，不会显示为独立评审通过。`
+  }
+  const judgments = acceptance.scene_judgments || []
+  const legacyScenes = judgments.filter(judgment => judgment.status === 'legacy_unverified')
+  const notReviewed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === 'not_reviewed')
+  const mixed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === null)
+  const manual = judgments.filter(judgment => judgment.unreviewed_shot_ids?.length)
+  const gaps: string[] = []
+  if (legacyScenes.length) gaps.push(`${quote(legacyScenes.map(judgment => sceneLabel(judgment.scene_id)))}缺少原始目标验收记录`)
+  if (notReviewed.length) gaps.push(`${quote(notReviewed.map(judgment => sceneLabel(judgment.scene_id)))}的成稿独立评审未进行`)
+  if (mixed.length) gaps.push(`${quote(mixed.map(judgment => sceneLabel(judgment.scene_id)))}含未独立评审的补加内容或混合评审状态`)
+  for (const judgment of manual) {
+    gaps.push(`${sceneLabel(judgment.scene_id)}的补加${quote(judgment.unreviewed_shot_ids!.map(shotLabel))}未独立评审`)
+  }
+  if (!judgments.length) {
+    if (acceptance.review_status === 'not_reviewed') gaps.push('成稿独立评审未进行')
+    else if (acceptance.review_status === null) gaps.push('含未独立评审的补加内容或混合评审状态')
+  }
+  if (gaps.length) return `分镜已按原始目标复验；${gaps.join('；')}。`
+  return acceptance.review_status === 'warnings' ? '分镜已按原始目标复验；成稿独立评审判定有提醒。' : '分镜已按原始目标复验。'
+}
+
+/** A verified transfer can still contain unreviewed scenes or manual shots.
+ * The handoff dialogs pause on those gaps before calling onComplete. */
+export function storyboardAcceptanceReviewGap(acceptance?: StoryboardProductionJudgment): boolean {
+  if (!acceptance) return false
+  if (acceptance.status === 'legacy_unverified') return true
+  const judgments = acceptance.scene_judgments || []
+  if (judgments.some(judgment => judgment.status === 'legacy_unverified'
+    || judgment.review_status === 'not_reviewed' || judgment.review_status === null || !!judgment.unreviewed_shot_ids?.length)) return true
+  return !judgments.length && (acceptance.review_status === 'not_reviewed' || acceptance.review_status === null)
+}
 
 /** Current shots are accepted directly. A previous saved plan can start
  * or continue production only after fresh metadata verifies its pending design

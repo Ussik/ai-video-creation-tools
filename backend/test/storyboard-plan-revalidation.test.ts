@@ -14,7 +14,7 @@ const { buildApp } = await import('../src/app.js')
 const { all, db, one, run } = await import('../src/infrastructure/database/db.js')
 const { registerStoryboardPlanningRoutes } = await import('../src/modules/storyboard/storyboard-planning.js')
 const { registerScriptCanvasRoutes } = await import('../src/modules/canvas/script-canvas-preparation.js')
-const { findStoryboardCredential, retainStoryboardCredential } = await import('../src/modules/storyboard/storyboard-plan-credential.js')
+const { composeStoryboardProduction, findStoryboardCredential, retainStoryboardCredential } = await import('../src/modules/storyboard/storyboard-plan-credential.js')
 const { retainCandidateReview } = await import('../src/modules/generation/candidate-review-evidence.js')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -1196,4 +1196,144 @@ test('a legacy evidence preview survives model changes with its old issues marke
   assert.equal(preview.preview.directing_review.issues.length, 1)
   assert.equal(preview.preview.directing_review.issues[0].message, '旧复核问题')
   assert.equal(f.calls.length, callsBefore, 'legacy preview recovery dispatches no model request')
+})
+
+test('a null-design update save remains attributable to the redesign design and is the latest version', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const redesignPlan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  f.setReview({ issues: [] })
+  const review = await f.invoke('review', { signature: redesignPlan.signature, model_id: 'mock-text', mode: 'redesign',
+    instructions: redesignPlan.instructions, duration_mode: 'preserve', plan_credential_id: redesignPlan.plan_credential_id, scenes: draftScenes(redesignPlan) })
+  assert.equal(review.status, 'passed')
+  const redesignRequest = crypto.randomUUID()
+  const redesignSaved = await f.invoke('commit', { signature: redesignPlan.signature, request_id: redesignRequest, save_only: true,
+    review_id: review.review_id, mode: 'redesign', instructions: redesignPlan.instructions, scenes: draftScenes(redesignPlan) })
+  const designId = redesignSaved.design_id
+  assert.ok(designId)
+  const redesignAcceptance = all<{ acceptance_id: string; payload: string }>('SELECT acceptance_id,payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+    .find(row => JSON.parse(row.payload).saved_request_id === redesignRequest)!
+  assert.equal(JSON.parse(redesignAcceptance.payload).design_id, designId)
+  assert.equal(JSON.parse(redesignAcceptance.payload).credential_status, 'passed')
+
+  const shots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND design_id=? ORDER BY position', f.project.id, designId)
+  assert.equal(shots.length, 2)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [
+    { ...shot(4), shot_id: shots[0]!.id, prompt: 'update 后的第一镜' }, { ...shot(4, 'A收束'), shot_id: shots[1]!.id },
+  ] }] })
+  const updatePlan = await f.plan({ scene_ids: [f.scene.id] })
+  const updateRequest = crypto.randomUUID()
+  await f.invoke('commit', { signature: updatePlan.signature, request_id: updateRequest, save_only: true,
+    review_id: updatePlan.plan_credential_id, mode: 'update', instructions: updatePlan.instructions, scenes: draftScenes(updatePlan) })
+  const updateAcceptance = all<{ acceptance_id: string; payload: string }>('SELECT acceptance_id,payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+    .find(row => JSON.parse(row.payload).saved_request_id === updateRequest)!
+  assert.equal(JSON.parse(updateAcceptance.payload).design_id, null)
+  assert.equal(JSON.parse(updateAcceptance.payload).credential_status, 'not_reviewed')
+  assert.deepEqual([...JSON.parse(updateAcceptance.payload).shot_ids].sort(), shots.map(row => row.id).sort())
+  await f.prepareReferences([f.scene.id])
+
+  for (const payload of [{ scene_ids: [f.scene.id], mode: 'existing' },
+    { scene_ids: [f.scene.id], design_id: designId, mode: 'existing' }]) {
+    const handoff = await f.invoke('canvas', payload)
+    assert.equal(handoff.plan_acceptance.status, 'verified')
+    assert.equal(handoff.plan_acceptance.review_status, 'not_reviewed')
+    assert.equal(handoff.plan_acceptance.scene_judgments[0].acceptance_id, updateAcceptance.acceptance_id,
+      'the newest null-design update remains attributable to the redesign design')
+    assert.equal(handoff.plan_acceptance.scene_judgments[0].review_status, 'not_reviewed')
+  }
+
+  // Losing the newest acceptance must not fall back to the older passed one.
+  run('DELETE FROM storyboard_plan_acceptances WHERE acceptance_id=?', updateAcceptance.acceptance_id)
+  const missing = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
+  assert.equal(missing.code, 'storyboard_production_acceptance_missing')
+  const missingWithDesign = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing' }, 409)
+  assert.equal(missingWithDesign.code, 'storyboard_production_acceptance_missing')
+})
+
+test('a redesign design can be updated to 3+5 and the new split blocks an unsaved 4+4 edit', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const redesignPlan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  f.setReview({ issues: [] })
+  const review = await f.invoke('review', { signature: redesignPlan.signature, model_id: 'mock-text', mode: 'redesign',
+    instructions: redesignPlan.instructions, duration_mode: 'preserve', plan_credential_id: redesignPlan.plan_credential_id, scenes: draftScenes(redesignPlan) })
+  const redesignSaved = await f.invoke('commit', { signature: redesignPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: review.review_id, mode: 'redesign', instructions: redesignPlan.instructions, scenes: draftScenes(redesignPlan) })
+  const designId = redesignSaved.design_id
+  const shots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND design_id=? ORDER BY position', f.project.id, designId)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [
+    { ...shot(3), shot_id: shots[0]!.id }, { ...shot(5, 'A收束'), shot_id: shots[1]!.id },
+  ] }] })
+  const updatePlan = await f.plan({ scene_ids: [f.scene.id] })
+  const updateRequest = crypto.randomUUID()
+  await f.invoke('commit', { signature: updatePlan.signature, request_id: updateRequest, save_only: true,
+    review_id: updatePlan.plan_credential_id, mode: 'update', instructions: updatePlan.instructions, scenes: draftScenes(updatePlan) })
+  assert.deepEqual(all<{ duration: number }>('SELECT duration FROM shots WHERE project_id=? AND design_id=? ORDER BY position', f.project.id, designId)
+    .map(row => row.duration), [3, 5])
+  await f.prepareReferences([f.scene.id])
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(handoff.plan_acceptance.status, 'verified')
+  assert.deepEqual(handoff.shots.map((item: { duration: number }) => item.duration), [3, 5])
+  run('UPDATE shots SET duration=4 WHERE id IN (?,?)', shots[0]!.id, shots[1]!.id)
+  const blocked = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 422)
+  assert.equal(blocked.code, 'storyboard_production_shot_duration_changed')
+  run('UPDATE shots SET duration=? WHERE id=?', 3, shots[0]!.id)
+  run('UPDATE shots SET duration=? WHERE id=?', 5, shots[1]!.id)
+  const restored = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing' })
+  assert.equal(restored.plan_acceptance.status, 'verified')
+  assert.deepEqual(restored.shots.map((item: { duration: number }) => item.duration), [3, 5])
+})
+
+test('multiple designs on one scene stay isolated and conflicting evidence is explicit', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'D收束')] }] })
+  const dPlan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  f.setReview({ issues: [] })
+  const dReview = await f.invoke('review', { signature: dPlan.signature, model_id: 'mock-text', mode: 'redesign',
+    instructions: dPlan.instructions, duration_mode: 'preserve', plan_credential_id: dPlan.plan_credential_id, scenes: draftScenes(dPlan) })
+  const dRequest = crypto.randomUUID()
+  const dSaved = await f.invoke('commit', { signature: dPlan.signature, request_id: dRequest, save_only: true,
+    review_id: dReview.review_id, mode: 'redesign', instructions: dPlan.instructions, scenes: draftScenes(dPlan) })
+  const designD = dSaved.design_id
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'E收束')] }] })
+  const ePlan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const eRequest = crypto.randomUUID()
+  const eSaved = await f.invoke('commit', { signature: ePlan.signature, request_id: eRequest, save_only: true,
+    review_id: ePlan.plan_credential_id, mode: 'redesign', instructions: ePlan.instructions, scenes: draftScenes(ePlan) })
+  const designE = eSaved.design_id
+  const eShots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND design_id=? ORDER BY position', f.project.id, designE)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [
+    { ...shot(3), shot_id: eShots[0]!.id }, { ...shot(5, 'E收束'), shot_id: eShots[1]!.id },
+  ] }] })
+  const eUpdate = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: eUpdate.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: eUpdate.plan_credential_id, mode: 'update', instructions: eUpdate.instructions, scenes: draftScenes(eUpdate) })
+
+  const sceneDurations = Object.fromEntries(all<{ id: string; duration: number }>('SELECT id,duration FROM script_scenes WHERE project_id=?', f.project.id).map(scene => [scene.id, scene.duration]))
+  const shotsFor = (designId: string) => all<{ id: string; source_scene_id: string; duration: number; prompt: string; image_prompt: string; video_prompt: string }>(
+    'SELECT id,source_scene_id,duration,prompt,image_prompt,video_prompt FROM shots WHERE project_id=? AND design_id=? ORDER BY position', f.project.id, designId)
+  const dJudgment = composeStoryboardProduction({ projectId: f.project.id, sceneIds: [f.scene.id], designId: designD,
+    shots: shotsFor(designD), sceneDurations })
+  assert.equal(dJudgment.status, 'verified')
+  assert.equal(dJudgment.scene_judgments[0].review_status, 'passed')
+  assert.equal(dJudgment.scene_judgments[0].acceptance_id, all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=? AND payload LIKE ?', f.project.id, `%${dRequest}%`)[0]!.acceptance_id)
+  const eJudgment = composeStoryboardProduction({ projectId: f.project.id, sceneIds: [f.scene.id], designId: designE,
+    shots: shotsFor(designE), sceneDurations })
+  assert.equal(eJudgment.status, 'verified')
+  assert.equal(eJudgment.scene_judgments[0].review_status, 'not_reviewed')
+  assert.notEqual(eJudgment.scene_judgments[0].acceptance_id, dJudgment.scene_judgments[0].acceptance_id)
+
+  const dAcceptance = all<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND payload LIKE ?', f.project.id, `%${dRequest}%`)[0]!
+  const corrupt = JSON.parse(dAcceptance.payload)
+  corrupt.acceptance_id = 'corrupt-acceptance'
+  corrupt.shot_ids = eShots.map(shot => shot.id)
+  corrupt.shot_scenes = Object.fromEntries(eShots.map(shot => [shot.id, f.scene.id]))
+  corrupt.shot_durations = Object.fromEntries(eShots.map((shot, index) => [shot.id, index === 0 ? 3 : 5]))
+  run('INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at) VALUES (?,?,?,?,?,?)',
+    'corrupt-acceptance', f.project.id, 'corrupt-key', designD, JSON.stringify(corrupt), new Date().toISOString())
+  assert.throws(() => composeStoryboardProduction({ projectId: f.project.id, sceneIds: [f.scene.id], designId: designD,
+    shots: shotsFor(designD), sceneDurations }), (error: unknown) => (error as { code?: string }).code === 'storyboard_production_acceptance_ambiguous')
 })

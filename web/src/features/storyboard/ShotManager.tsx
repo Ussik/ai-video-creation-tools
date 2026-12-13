@@ -18,7 +18,7 @@ export type ShotManagerProps = {
   detail: ProjectDetail
   activeCanvasId?: string | null
   onRefresh: () => Promise<unknown>
-  onAddToCanvas: (shotIds: string[], canvasId: string) => Promise<void>
+  onAddToCanvas: (shotIds: string[], canvasId: string) => Promise<string | void>
   onNotice?: (message: string) => void
   onPlan?: (sceneIds?: string[]) => void
   onPlanClip?: () => void
@@ -310,12 +310,12 @@ function ShotManagerContent({ opened, presentation = 'modal', headerControls, re
     setChoosingCanvas(false)
     locked.current = true; setPending('add'); setError('')
     try {
-      await onAddToCanvas(ids, canvasId)
+      const added = await onAddToCanvas(ids, canvasId)
       if (!isCurrent(projectId, sequence)) return
       const next = await api<Snapshot>(`/projects/${projectId}/shot-management`)
       if (!isCurrent(projectId, sequence)) return
       install(next); setCheckedIds([]); await onRefresh()
-      if (isCurrent(projectId, sequence)) onNotice?.(`已将 ${ids.length} 个镜头加入画布`)
+      if (isCurrent(projectId, sequence)) onNotice?.(typeof added === 'string' && added ? added : `已将 ${ids.length} 个镜头加入画布`)
     } catch (issue) { if (isCurrent(projectId, sequence) && (issue as Error)?.name !== 'AbortError') setError(errorText(issue)) }
     finally { if (isCurrent(projectId, sequence)) { locked.current = false; setPending(null) } }
   }

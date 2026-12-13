@@ -110,7 +110,7 @@ async function check(label: string) {
   const node = document.querySelector<HTMLInputElement>(`input[type="checkbox"][aria-label="${label}"]`)
   assert.ok(node, label); await act(async () => node.click()); await settle()
 }
-function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string; batch?: boolean }) {
+function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string; batch?: boolean; reviewGap?: boolean }) {
   let detail = fixture(), saved = false
   if (references?.batch) detail.shots = [oldShot, ...[1, 2].map(position => ({ ...oldShot, position, id: `shot-${position}`, title: `镜头 ${position + 1}` }))]
   if (historicalExisting) detail = { ...detail, shots: [newShot], historical_shots: [{ ...oldShot, superseded_by: 'new-design' }] }
@@ -162,7 +162,12 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
     if (references && path.endsWith('/script/canvas/prepare')) return Response.json({ signature, scene_ids: [scene.id], profiles: [], reference_usage_version: 1 })
     if (references && path.endsWith('/script/canvas/commit')) { prepared = true; installReferences(); return Response.json({}) }
     if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design', target_canvas_id: projectId,
-      shots: detail.shots.filter(shot => body.shot_ids.includes(shot.id)), visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0 }) : Response.json({ detail: '模拟画布准备暂时不可用' }, { status: 503 })
+      shots: detail.shots.filter(shot => body.shot_ids.includes(shot.id)), visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0,
+      ...(references.reviewGap ? { plan_acceptance: { status: 'verified', reason: '按提交时的原始目标复验通过', mode: 'update', duration_mode: 'preserve',
+        target_duration: 10, scene_ids: [scene.id], shot_ids: [oldShot.id], credential_id: 'credential', review_status: null,
+        scene_judgments: [{ scene_id: scene.id, status: 'verified', credential_id: 'credential', review_status: null, mode: 'update',
+          duration_mode: 'preserve', target_duration: 10, shot_ids: [oldShot.id], unreviewed_shot_ids: ['manual-shot'] }] } } : {}) })
+      : Response.json({ detail: '模拟画布准备暂时不可用' }, { status: 503 })
     throw new Error(`Unexpected ${method} ${path}`)
   })
   return { requests, graph, detail: () => detail }
@@ -284,6 +289,19 @@ test('a valid reference preparation cache imports profile nodes into the existin
     assert.equal(save.body.nodes.filter((node: any) => node.shot_id === 'old-shot').length, 1)
     assert.ok(server.requests.some(request => request.path.endsWith('/script/storyboard/canvas')))
     assert.equal(server.requests.some(request => request.path.endsWith('/canvas/prepare')), false)
+  } finally { await view.destroy() }
+})
+
+test('direct canvas handoff names unreviewed scenes and manual shots from the production judgment', async t => {
+  const server = mockApi(t, false, { reviewGap: true }), view = await mount(server)
+  try {
+    await check('选择镜头：旧方案回望'); await click('加入画布')
+    const notice = document.querySelector('.pc-notice')!
+    assert.ok(notice, 'the canvas reports the server judgment after import')
+    assert.match(notice.textContent!, /月台告别/)
+    assert.match(notice.textContent!, /manual-s/)
+    assert.match(notice.textContent!, /未独立评审/)
+    assert.doesNotMatch(notice.textContent!, /独立评审通过|导演复核通过/)
   } finally { await view.destroy() }
 })
 

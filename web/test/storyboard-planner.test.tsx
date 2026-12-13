@@ -2029,6 +2029,31 @@ test('saved storyboard handoff tells the author when the original target was not
   } finally { await view.destroy() }
 })
 
+test('a verified saved handoff names unreviewed scenes and manual shots from scene judgments', async t => {
+  const notices: string[] = []
+  const judgment = { status: 'verified' as const, reason: '按提交时的原始目标复验通过', mode: 'update', duration_mode: 'preserve',
+    target_duration: 10, scene_ids: ['saved-scene'], shot_ids: ['saved-shot'], credential_id: 'credential', review_status: null as null,
+    scene_judgments: [{ scene_id: 'saved-scene', status: 'verified' as const, credential_id: 'credential', review_status: null as null,
+      mode: 'update' as const, duration_mode: 'preserve' as const, target_duration: 10, shot_ids: ['saved-shot'], unreviewed_shot_ids: ['manual-shot'] }] }
+  mockPlanningFetch(t, async (url, init) => {
+    const path = String(url), body = JSON.parse(String(init?.body))
+    if (path.endsWith('/check')) return Response.json({ signature, scene_ids: [], needs_analysis: [] })
+    if (path.endsWith('/context')) return Response.json({ ...context, scenes: [{ ...savedScene, shot_count: 1, material_count: 1, planned: true, needs_replan: false }], existing_shots: [savedShot] })
+    if (path.endsWith('/canvas')) return Response.json({ ...emptyCanvas, scene_ids: body.scene_ids, plan_acceptance: judgment })
+    throw new Error(`Unexpected ${path}`)
+  })
+  const project = { ...detail, script: { ...detail.script, scenes: [savedScene] } } as ProjectDetail
+  const view = await mount({ project, initialSceneIds: ['saved-scene'], models: [], notice: message => notices.push(message) })
+  try {
+    await act(async () => button('加入画布').click())
+    const message = notices.find(item => /分镜已按原始目标复验/.test(item))!
+    assert.ok(message)
+    assert.match(message, /已有场次/)
+    assert.match(message, /已保存的镜头|manual-s/)
+    assert.doesNotMatch(message, /独立评审通过|导演复核通过/)
+  } finally { await view.destroy() }
+})
+
 test('an expired credential restores the editable draft and requires explicit review without auto-planning', async t => {
   const requests: string[] = [], notices: string[] = []
   const issue = { code: 'action_mismatch', scene_id: 'scene', shot_index: 0, related_scene_id: null, related_shot_index: null,

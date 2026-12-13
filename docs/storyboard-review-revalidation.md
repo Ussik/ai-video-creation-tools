@@ -79,6 +79,8 @@ plan_acceptance?: {
     duration_mode: 'preserve' | 'reestimate' | null
     target_duration: number | null
     shot_ids: string[]
+    /** 手工补加、未被原独立评审覆盖的镜头。 */
+    unreviewed_shot_ids?: string[]
   }>
 }
 ```
@@ -96,6 +98,8 @@ plan_acceptance?: {
 - 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
+
+规划页、制作确认弹窗和画布直接交接都会读取 `scene_judgments` 与 `unreviewed_shot_ids`：逐场列出缺少独立评审的场次、补加镜头或历史场次，制作弹窗在继续前要求明确确认。提示只复用现有展示，不新增模型评审，也不写入画布节点。
 
 ## 预览过期与重新打开
 

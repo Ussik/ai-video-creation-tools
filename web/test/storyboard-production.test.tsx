@@ -785,8 +785,32 @@ test('a verified handoff reports target verification without claiming a finished
   const view = await mount({ complete: () => { completed++ } })
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.equal(completed, 1)
+    assert.equal(completed, 0, 'an unfinished review is acknowledged before handoff')
+    assert.match(document.querySelector('[role="status"]')!.textContent!, /成稿独立评审未进行/)
     assert.doesNotMatch(document.body.textContent!, /独立评审通过|导演复核通过/)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+  } finally { await view.destroy() }
+})
+
+test('a verified handoff names the scenes and manual shots that lack independent review', async t => {
+  let completed = 0
+  const judgment = { status: 'verified' as const, reason: '按提交时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: 8, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: null as null,
+    scene_judgments: [{ scene_id: 'scene', status: 'verified' as const, credential_id: 'credential', review_status: null as null,
+      mode: 'update' as const, duration_mode: 'preserve' as const, target_duration: 8, shot_ids: ['shot'], unreviewed_shot_ids: ['manual-shot'] }] }
+  mockRequests(t, { handoff: () => Response.json({ ...result, plan_acceptance: judgment }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0)
+    const notice = document.querySelector('[role="status"]')!.textContent!
+    assert.match(notice, /场次 scene/)
+    assert.match(notice, /镜头 manual-s/)
+    assert.match(notice, /未独立评审/)
+    assert.doesNotMatch(notice, /独立评审通过|导演复核通过/)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
   } finally { await view.destroy() }
 })
 

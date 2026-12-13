@@ -341,22 +341,50 @@ export function assertStoryboardCandidateScope(projectId: string, sceneIds: stri
     'storyboard_candidate_scope_shrunk')
 }
 
+function savedShotDesigns(projectId: string, shotIds: string[]): Array<string | null> {
+  if (!shotIds.length) return []
+  const placeholders = shotIds.map(() => '?').join(',')
+  return all<{ design_id: string | null }>(`SELECT design_id FROM shots WHERE project_id=? AND id IN (${placeholders})`, projectId, ...shotIds)
+    .map(row => row.design_id || null)
+}
+function designConflict(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 409, code: 'storyboard_production_acceptance_ambiguous' })
+}
+/** The design a saved acceptance belongs to. Update-mode acceptances have a
+ * null design_id but update shots that may belong to a design; the saved shot
+ * identities carry that design. Conflicting evidence is an explicit conflict. */
+function acceptanceEffectiveDesign(projectId: string, acceptance: StoryboardPlanAcceptance): string | null {
+  const designs = new Set(savedShotDesigns(projectId, acceptance.shot_ids))
+  if (acceptance.design_id) {
+    if ([...designs].some(design => design && design !== acceptance.design_id)) {
+      designConflict('分镜验收记录的设计归属与保存镜头不一致，无法唯一确定原方案；请重新保存分镜后再加入画布。')
+    }
+    return acceptance.design_id
+  }
+  if (designs.size > 1) designConflict('分镜验收记录关联多个设计方案的镜头，无法唯一确定原方案；请重新保存分镜后再加入画布。')
+  return [...designs][0] ?? null
+}
+function requestEffectiveDesign(projectId: string, requestId: string, shotIds: string[]): string | null {
+  const designs = new Set(savedShotDesigns(projectId, shotIds))
+  if (designs.size > 1) designConflict('分镜保存记录关联多个设计方案的镜头，无法唯一确定原方案；请重新保存分镜后再加入画布。')
+  if (designs.size === 1) return [...designs][0] ?? null
+  return one<{ id: string }>('SELECT id FROM storyboard_designs WHERE id=? AND project_id=?', requestId, projectId) ? requestId : null
+}
+
 /** Newest acceptance that covers each requested scene, independent of whether
  * one acceptance covers the whole selection. */
 export function findStoryboardPlanAcceptancesByScene(input: {
   projectId: string; sceneIds: string[]; designId: string | null
 }): Map<string, StoryboardPlanAcceptance> {
   initialize()
-  const rows = (input.designId === null
-    ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(input.projectId)
-    : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
+  const rows = db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId) as Array<{ payload: string }>
   const acceptances: StoryboardPlanAcceptance[] = []
   for (const row of rows) {
     let parsed: unknown
     try { parsed = JSON.parse(row.payload) } catch { continue }
     const acceptance = parseAcceptance(parsed)
-    if (!acceptance || acceptance.project_id !== input.projectId
-      || (input.designId !== null && (acceptance.design_id || null) !== input.designId)) continue
+    if (!acceptance || acceptance.project_id !== input.projectId) continue
+    if ((acceptanceEffectiveDesign(input.projectId, acceptance) ?? null) !== (input.designId ?? null)) continue
     acceptances.push(acceptance)
   }
   const byScene = new Map<string, StoryboardPlanAcceptance>()
@@ -396,24 +424,8 @@ export function composeStoryboardProduction(input: {
   const credentials = all<{ id: string; target: string; saved_request_id: string }>(
     "SELECT id,target,saved_request_id FROM storyboard_plan_credentials WHERE project_id=? AND saved_request_id != ''", input.projectId)
   const credentialRequest = new Map(credentials.map(credential => [credential.id, credential.saved_request_id]))
-  // A saved request belongs to a design when its acceptance names that design
-  // or its request id created a storyboard_designs row. Otherwise it is update
-  // mode (design null). This keeps an older design from being shadowed by a
-  // newer design's credential.
-  const designIds = new Set(all<{ id: string }>('SELECT id FROM storyboard_designs WHERE project_id=?', input.projectId).map(row => row.id))
-  const requestDesign = new Map<string, string | null>()
-  for (const row of all<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', input.projectId)) {
-    let parsed: unknown
-    try { parsed = JSON.parse(row.payload) } catch { continue }
-    const acceptance = parseAcceptance(parsed)
-    if (acceptance?.saved_request_id) requestDesign.set(acceptance.saved_request_id, acceptance.design_id || null)
-  }
-  const designForRequest = (requestId: string): string | null =>
-    requestDesign.has(requestId) ? requestDesign.get(requestId)! : designIds.has(requestId) ? requestId : null
   const wantedDesign = input.designId ?? null
-  const acceptanceRows = (input.designId === null
-    ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId)
-    : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
+  const acceptanceRows = db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId) as Array<{ payload: string }>
   type Generation = { requestId: string; createdAt: string; sequence: number; sceneIds: Set<string>; acceptance?: StoryboardPlanAcceptance }
   const generations = new Map<string, Generation>()
   const generation = (requestId: string): Generation | undefined => {
@@ -426,7 +438,9 @@ export function composeStoryboardProduction(input: {
     return created
   }
   for (const credential of credentials) {
-    if (designForRequest(credential.saved_request_id) !== wantedDesign) continue
+    let shotIds: string[] = []
+    try { shotIds = JSON.parse(requestShots.get(credential.saved_request_id) || '[]') as string[] } catch { shotIds = [] }
+    if (requestEffectiveDesign(input.projectId, credential.saved_request_id, shotIds) !== wantedDesign) continue
     let target: { scene_ids?: unknown }
     try { target = JSON.parse(credential.target) as { scene_ids?: unknown } } catch { continue }
     if (!Array.isArray(target.scene_ids)) continue
@@ -438,6 +452,7 @@ export function composeStoryboardProduction(input: {
     try { parsed = JSON.parse(row.payload) } catch { continue }
     const acceptance = parseAcceptance(parsed)
     if (!acceptance) continue
+    if ((acceptanceEffectiveDesign(input.projectId, acceptance) ?? null) !== wantedDesign) continue
     const requestId = acceptance.saved_request_id || (acceptance.credential_id ? credentialRequest.get(acceptance.credential_id) : '') || ''
     if (!requestId) continue
     const item = generation(requestId)

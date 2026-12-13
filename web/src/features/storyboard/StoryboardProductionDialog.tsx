@@ -5,7 +5,7 @@ import { api, json, type Model, type ProjectDetail, type ScriptCanvasCheck, type
 import type { ShotManagementSnapshot } from '@video-studio/shared/storyboard/shot-management'
 import { useSharedModelSelection } from '../models/useSharedModelSelection'
 import { TaskReasoningSelect, taskReasoningLabel, useTaskReasoning } from '../models/TaskReasoningSelect'
-import { assertStoryboardProductionScope } from './storyboard-production'
+import { assertStoryboardProductionScope, storyboardAcceptanceNotice, storyboardAcceptanceReviewGap } from './storyboard-production'
 import { isUncertainReferenceRequest, uncertainReferenceUnits } from './reference-failure'
 import ReferencePreparationRecovery, { ReferencePrimaryAction, referenceIsWorking } from './ReferencePreparationRecovery'
 import { referenceRecoveryView, useCanvasPreparationRecovery, type ReferenceAction } from './useCanvasPreparationRecovery'
@@ -31,7 +31,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   const { projectId, sceneIds, shotIds, designId, models } = props
   const eligibleModels = useMemo(() => models.filter(model => model.modality === 'text' && model.enabled), [models])
   const [phase, setPhase] = useState<Phase>(null), [error, setError] = useState(''), [completed, setCompleted] = useState(false)
-  const [legacy, setLegacy] = useState<ScriptCanvasResult | null>(null)
+  const [paused, setPaused] = useState<{ result: ScriptCanvasResult; message: string; unverified: boolean } | null>(null)
   const scopeKey = JSON.stringify([projectId, sceneIds, shotIds, designId])
   const latest = useRef(props); latest.current = props
   const liveScope = useRef(scopeKey); liveScope.current = scopeKey
@@ -41,7 +41,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   const [failedUnits, setFailedUnits] = useState<NonNullable<ScriptCanvasPlan['failed_units']>>([])
   const [completedUnits, setCompletedUnits] = useState<ScriptCanvasPlan['profiles']>([])
   const [uncertain, setUncertain] = useState(false)
-  const { modelId, selectModel } = useSharedModelSelection('text', eligibleModels, { locked: !!phase || !!imported.current || !!legacy || completed })
+  const { modelId, selectModel } = useSharedModelSelection('text', eligibleModels, { locked: !!phase || !!imported.current || !!paused || completed })
   const reasoning = useTaskReasoning(eligibleModels.find(model => model.id === modelId))
   const recovery = useCanvasPreparationRecovery({ projectId, sceneIds, designId, refreshKey: JSON.stringify([modelId, [...shotIds].sort()]), paused: !!phase && phase !== 'preparing', watching: phase === 'preparing' })
   const recoveryView = referenceRecoveryView({ signature: '', scene_ids: sceneIds, profiles: completedUnits, ...recovery.plan, failed_units: failedUnits }, recovery.capabilities, modelId, recovery.snapshot?.signature)
@@ -55,7 +55,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   }, [recovery.snapshot])
   useEffect(() => {
     mounted.current = true; serial.current++; operation.current = false; phaseRef.current = null
-    imported.current = null; prepared.current = null; referencesCommitted.current = false; setFailedUnits([]); setCompletedUnits([]); setUncertain(false); setPhase(null); setError(''); setCompleted(false); setLegacy(null)
+    imported.current = null; prepared.current = null; referencesCommitted.current = false; setFailedUnits([]); setCompletedUnits([]); setUncertain(false); setPhase(null); setError(''); setCompleted(false); setPaused(null)
     return () => { mounted.current = false; serial.current++; if (phaseRef.current !== 'preparing') controller.current?.abort() }
   }, [scopeKey])
   useEffect(() => { if (prepared.current?.modelId !== modelId) prepared.current = null }, [modelId])
@@ -139,7 +139,14 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
         }), signal: abort.signal })
         if (!active()) return
         imported.current = result
-        if (result.plan_acceptance?.status === 'legacy_unverified') { setLegacy(result); return }
+        if (storyboardAcceptanceReviewGap(result.plan_acceptance)) {
+          setPaused({ result, unverified: result.plan_acceptance?.status === 'legacy_unverified',
+            message: storyboardAcceptanceNotice(result.plan_acceptance, {
+              scene: sceneId => detail.script.scenes.find(scene => scene.id === sceneId)?.heading,
+              shot: shotId => detail.shots.find(shot => shot.id === shotId)?.title,
+            }) })
+          return
+        }
       }
       transition('handoff')
       await latest.current.onComplete(imported.current)
@@ -162,26 +169,26 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
       if (active()) { operation.current = false; transition(null) }
     }
   }
-  async function completeLegacy() {
-    if (!legacy || operation.current) return
-    const result = legacy
+  async function completePaused() {
+    if (!paused || operation.current) return
+    const { result, unverified } = paused
     operation.current = true; transition('handoff'); setError('')
     try {
       await latest.current.onComplete(result)
-      if (mounted.current) { setCompleted(true); setLegacy(null) }
+      if (mounted.current) { setCompleted(true); setPaused(null) }
     } catch (issue) {
-      if (mounted.current) setError(`分镜目标未核验，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
+      if (mounted.current) setError(`${unverified ? '分镜目标未核验' : '分镜仍有未独立评审的内容'}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
     } finally {
       if (mounted.current) { operation.current = false; transition(null) }
     }
   }
   const committing = phase === 'committing' || phase === 'handoff'
-  const actionLabel = legacy ? '仍然加入画布' : completed ? '已加入画布' : imported.current ? '重试打开画布'
+  const actionLabel = paused ? '仍然加入画布' : completed ? '已加入画布' : imported.current ? '重试打开画布'
     : phase === 'checking' ? '检查中…' : phase === 'preparing' ? '整理中…'
       : phase === 'committing' ? '保存中…' : phase === 'handoff' ? '打开中…' : referencesCommitted.current ? '重试加入画布' : recoveryView.primaryLabel || (recoveryView.adopt ? '加入画布'
         : recoveryView.retries.length ? '重试' : failedUnits.length && recoveryView.coverageOnly && !recoveryView.primaryEnabled ? '' : '加入画布')
   const working = referenceIsWorking(recovery.capabilities, phase ? progress[phase] : undefined)
-  const modelNotice = legacy || recoveryView.adopt || imported.current || completed ? '' : recoveryView.retries.length ? '将调用所选模型'
+  const modelNotice = paused || recoveryView.adopt || imported.current || completed ? '' : recoveryView.retries.length ? '将调用所选模型'
     : failedUnits.length ? recoveryView.pending.some(key => failedUnits.find(unit => unit.unit_key === key)?.recovery?.model_call !== 'none') ? '将调用所选模型' : ''
       : ''
   return <Modal opened centered size="lg" zIndex={320} title="加入画布" onClose={cancel}
@@ -190,9 +197,9 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     <div className="storyboard-production-context">
     <div className="storyboard-production-summary"><strong>{shotIds.length} 个镜头</strong><span>来自 {sceneIds.length} 场</span></div>
     {!working && (eligibleModels.length ? <ReferencePreparationModel working={working} capabilities={recovery.capabilities} models={models} modelId={modelId}
-      label="参考设定模型" disabled={!!phase || !!imported.current || !!legacy || completed} onChange={value => { selectModel(value); prepared.current = null }} dropdownZIndex={330} />
+      label="参考设定模型" disabled={!!phase || !!imported.current || !!paused || completed} onChange={value => { selectModel(value); prepared.current = null }} dropdownZIndex={330} />
       : <p className="storyboard-production-help">参考设定已准备好时可直接加入；需要整理时，请先启用文本模型。</p>)}
-    {!working && <TaskReasoningSelect reasoning={reasoning} disabled={!!phase || !!imported.current || !!legacy || completed} zIndex={330} />}
+    {!working && <TaskReasoningSelect reasoning={reasoning} disabled={!!phase || !!imported.current || !!paused || completed} zIndex={330} />}
     {!working && savedReasoning && savedReasoning !== reasoning.value && (recovery.capabilities?.can_continue || recovery.capabilities?.can_retry_failed) &&
       <span className="storyboard-production-help">续跑档位 · {taskReasoningLabel(savedReasoning)}</span>}
     </div>
@@ -201,8 +208,8 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
       <ReferencePreparationRecovery simple retryAvailable={!uncertainReference && recoveryView.primaryLabel === '重试'} snapshot={recovery.snapshot} onDiscard={() => void recovery.discard()} capabilities={recovery.capabilities} sceneCount={sceneIds.length} busy={!!phase || recovery.loading || completed} error={recovery.restoreError} reading={recovery.loading}
         activity={phase ? progress[phase] : undefined} preparing={phase === 'preparing'} reason={recoveryView.reason} sourceMessage={recoveryView.sourceMessage} disabledReason={recoveryView.disabledReason} adopt={recoveryView.adopt} completed={completed}
         onReload={() => void recovery.reload()} onRestart={() => void start('restart')} onAbandon={() => void start('abandon')} />
-      {legacy && <Alert className="storyboard-production-legacy" color="yellow" icon={<AlertCircle size={16} />} role="status">
-        历史分镜没有原始目标验收记录：{(legacy.plan_acceptance?.reason || '按当前有效镜头继续').replace(/[。；;]\s*$/, '')}。继续只会使用当前已保存镜头，不会显示为独立评审通过。
+      {paused && <Alert className="storyboard-production-legacy" color="yellow" icon={<AlertCircle size={16} />} role="status">
+        {paused.message}
       </Alert>}
       {error && recovery.capabilities?.state !== 'unknown' && <Alert className="storyboard-production-error" color="red" icon={<AlertCircle size={16} />} role="alert">{error}</Alert>}
       {modelNotice && !working && <span className="storyboard-production-cost">{modelNotice}</span>}
@@ -211,9 +218,9 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     <div className={`storyboard-production-actions${modelNotice ? ' has-model-notice' : ''}`}>
       {working && <ReferencePreparationActivity capabilities={recovery.capabilities} activity={phase ? progress[phase] : undefined} preparing={phase === 'preparing'} />}
       <div className="reference-footer-primary-actions"><Button className="storyboard-production-cancel" variant="subtle" disabled={committing} onClick={cancel}>关闭</Button>
-      {(!working || legacy) && !recovery.restoreError && !(uncertainReference && !recovery.capabilities?.inspection?.can_abandon) && !(recoveryView.coverageOnly && !recoveryView.primaryEnabled) && (recovery.capabilities?.state !== 'unknown' || recovery.capabilities.inspection?.can_abandon) && <ReferencePrimaryAction key={`${recovery.capabilities?.run_id}:${legacy ? 'legacy' : recoveryView.primaryAction}`} action={legacy ? 'continue' : recoveryView.primaryAction} onAction={action => legacy ? void completeLegacy() : void start(action)} className="storyboard-production-primary" variant="filled"
+      {(!working || paused) && !recovery.restoreError && !(uncertainReference && !recovery.capabilities?.inspection?.can_abandon) && !(recoveryView.coverageOnly && !recoveryView.primaryEnabled) && (recovery.capabilities?.state !== 'unknown' || recovery.capabilities.inspection?.can_abandon) && <ReferencePrimaryAction key={`${recovery.capabilities?.run_id}:${paused ? 'paused' : recoveryView.primaryAction}`} action={paused ? 'continue' : recoveryView.primaryAction} onAction={action => paused ? void completePaused() : void start(action)} className="storyboard-production-primary" variant="filled"
         leftSection={phase ? <Loader size={15} color="currentColor" /> : <ArrowRight size={15} />}
-        disabled={legacy ? !!operation.current : !!phase || completed || recovery.loading || !!recovery.restoreError || uncertainReference && !recovery.capabilities?.inspection?.can_abandon || !sceneIds.length || !shotIds.length || !recoveryView.primaryEnabled || ['restart', 'prepare-current', 'abandon'].includes(String(recoveryView.primaryAction)) && !eligibleModels.length}>
+        disabled={paused ? !!operation.current : !!phase || completed || recovery.loading || !!recovery.restoreError || uncertainReference && !recovery.capabilities?.inspection?.can_abandon || !sceneIds.length || !shotIds.length || !recoveryView.primaryEnabled || ['restart', 'prepare-current', 'abandon'].includes(String(recoveryView.primaryAction)) && !eligibleModels.length}>
         {actionLabel}
       </ReferencePrimaryAction>}</div></div>
   </Modal>
