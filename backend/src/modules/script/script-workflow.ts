@@ -112,9 +112,19 @@ export type EpisodeSceneSlot = { success: true; data: z.infer<typeof workflowSce
  * caller supplies slot semantics (strict model contract, continuation null
  * restoration, source-ID rules); positions and rejected content stay stable. */
 export function parseEpisodeSceneSlots(items: unknown[], parse: (raw: unknown, index: number) => EpisodeSceneSlot) {
+  const checked = episodeSceneItems.safeParse(items)
+  if (!checked.success) {
+    // A legal over-capacity array is a capacity outcome, not an untyped parser
+    // crash that loses the retained candidate.
+    if (Array.isArray(items) && items.length > episodeSceneIssueLimits.items) {
+      throw Object.assign(new Error('分集场次超过当前数据结构允许的100场，已保留此前完整结果。'),
+        { statusCode: 422, code: 'stage_continuation_capacity' })
+    }
+    throw checked.error
+  }
   const scenes: z.infer<typeof workflowScene>[] = []
   const issues: NonNullable<z.infer<typeof sceneIssues>> = []
-  episodeSceneItems.parse(items).forEach((raw, index) => {
+  checked.data.forEach((raw, index) => {
     const result = parse(raw, index)
     if (result.success) scenes.push(result.data)
     else issues.push({ index, raw: boundedSceneIssueRaw(raw), problems: result.problems })
@@ -280,9 +290,11 @@ export function workflowInstructions(request: z.infer<typeof workflowRequest>, p
     `本次文档类型必须且只允许 ${scriptTaskArtifactTypes(request).join('、')}，各类型恰好一份且正文非空；非分集阶段 scenes 必须为空数组。\n`
 }
 
-export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflowRequest>): WorkflowDraft | null {
+/** `trusted` is only for the server's own serialized candidate roundtrip.
+ * Model or external text never gets to supply scene diagnostics. */
+export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflowRequest>, trusted = false): WorkflowDraft | null {
   const result = request.stage === 'episode'
-    ? parseStructuredOutput(raw, episodeCandidateEnvelope)
+    ? parseStructuredOutput(raw, trusted ? episodeCandidateEnvelope : episodeCandidateEnvelopeUntrusted)
     : parseStructuredOutput(raw, workflowEnvelope)
   if (!result) return null
   const parsed = workflowGenerationDraftSchema.safeParse({ ...request, ...result })
@@ -293,6 +305,10 @@ export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflow
 export const workflowEnvelope = z.object({ artifacts: z.array(workflowArtifact).min(1).max(maxStageArtifacts), scenes: z.array(workflowScene).max(episodeSceneIssueLimits.items).default([]) }).strict()
 const episodeCandidateEnvelope = workflowEnvelope.extend({ scenes: episodeSceneItems, scene_issues: sceneIssues })
   .transform(value => value.scene_issues ? value : { artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) })
+// Untrusted model/external text may include scene_issues; recompute from the
+// actual scenes so only server diagnostics can become candidate state.
+const episodeCandidateEnvelopeUntrusted = workflowEnvelope.extend({ scenes: episodeSceneItems })
+  .transform(value => ({ artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) }))
 
 export function workflowDraftFieldInstructions(stage: WorkflowStage, artifactTypes: readonly string[] = stageTypes[stage]): string {
   return '最外层必须是包含 artifacts 和 scenes 两个数组的完整对象，不能只返回单份文档、单个场次或场次数组。' +

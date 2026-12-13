@@ -1636,7 +1636,7 @@ function preservedStageArtifacts(projectId: string, workflow?: z.infer<typeof wo
 
 function directorResult(raw: string, data: DirectorInput, sourceText?: string, preserved: WorkflowDraft['artifacts'] = []) {
   if (data.workflow) {
-    const parsed = parseWorkflowDraft(raw, data.workflow)
+    const parsed = parseWorkflowDraft(raw, data.workflow, true)
     if (!parsed) throw Object.assign(new Error('模型未返回有效的阶段草稿，请重试；已有剧本未修改'), { statusCode: 422 })
     const draft = restorePreservedScriptDraft(parsed, preserved)
     if (sourceText) draft.artifacts[0]!.content = sourceText

@@ -194,6 +194,8 @@
 .sd-revision-state { display: inline-flex; align-items: center; gap: 4px; }
 .sd-revision-progress.needs-attention .sd-revision-state, .sd-revision-progress .sd-revision-attention { color: #d7a89b; }
 .sd-revision-progress .sd-revision-attention { margin: 4px 0 0; font-size: 10px; }
+.sd-draft-review .sd-revision-attention { margin: 0 0 10px; color: #d7a89b; font-size: 12px; line-height: 1.6; }
+.sd-scene-identity { margin: 0; color: #d7a89b; font-size: 11px; line-height: 1.6; }
 .sd-revision-.workspace-disclosure { margin-top: 9px; padding: 12px; max-height: min(300px, 35dvh); min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #444 transparent; border: 1px solid var(--border, var(--fc-border)); border-radius: 12px; background: var(--fc-surface-muted); font-size: 12px; }
 .sd-revision-detail-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .sd-revision-progress span, .sd-revision-progress small, .sd-revision-note { color: var(--text-muted, var(--fc-text-secondary)); }

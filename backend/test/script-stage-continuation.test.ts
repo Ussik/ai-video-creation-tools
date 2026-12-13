@@ -434,6 +434,29 @@ test('an old checkpoint recovers the third scene from its retained response diag
   assert.match(JSON.stringify(draft.scene_issues?.[0]?.raw), /场二/)
 })
 
+test('100 legal scenes are accepted and 101 scenes retain the capacity contract instead of a raw parser error', async () => {
+  const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]
+  const scenes = (count: number) => Array.from({ length: count }, (_, index) => scene(`场${index + 1}`))
+  const ok = await generateStageDraftWithContinuation(req, sourcePrompt, async () => JSON.stringify({ artifacts, scenes: scenes(100) }))
+  assert.equal(ok.scenes.length, 100)
+  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async () => JSON.stringify({ artifacts, scenes: scenes(101) })),
+    (error: unknown) => (error as { code?: string }).code === 'stage_continuation_capacity')
+})
+
+test('a continuation scene that would cross the 100-scene limit stops with the capacity code', async () => {
+  const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]
+  const existing = Array.from({ length: 100 }, (_, index) => scene(`场${index + 1}`))
+  const input_hash = createHash('sha256').update(JSON.stringify({ strategy: 'stage-semantic-stream-v1', request: req, prompt: sourcePrompt })).digest('hex')
+  const state = stageContinuationStateSchema.parse({ version: 1, round: 1, initialEnded: true, artifacts, scenes: existing,
+    target: 'episode_script', mode: 'scenes', blocks: [], noProgress: 0 })
+  const checkpoint: GenerationCheckpoint = { steps: { 'draft:stream:state': { input_hash, value: state } } }
+  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async () => JSON.stringify({
+    blocks: [{ id: 'scene:101', title: '第1集', content: '', scenes: [scene('新增场')] }], complete: true,
+  }), { steps: createGenerationSteps({ checkpoint }) }), (error: unknown) => (error as { code?: string }).code === 'stage_continuation_capacity')
+})
+
 test('a cutoff before any complete document switches to semantic units without repeating the failed whole response', async () => {
   let calls = 0
   const req = workflowRequest.parse({ stage: 'characters' })

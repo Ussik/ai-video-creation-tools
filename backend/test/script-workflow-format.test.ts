@@ -16,7 +16,7 @@ test('episode integrity / retain invalid first and last slots through candidate 
   const draft = parseWorkflowDraft(JSON.stringify({ artifacts, scenes }), request)
   assert.deepEqual(draft?.scenes.map(s => s.heading), ['院子'])
   assert.deepEqual(draft?.scene_issues?.map(issue => [issue.index, issue.raw]), [[0, scenes[0]], [2, scenes[2]]])
-  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request)
+  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request, true)
   assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
 })
 
@@ -31,8 +31,19 @@ test('episode integrity / empty objects, missing fields and null slots keep repa
   assert.equal(draft?.scene_issues?.[1]?.raw, null)
   assert.equal(draft?.scene_issues?.[0]?.problems[0]?.field, 'heading')
   assert.doesNotThrow(() => episodeSceneIssuesSchema.parse(draft?.scene_issues))
-  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request)
+  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request, true)
   assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
+})
+
+test('episode integrity / model-supplied scene diagnostics are ignored unless the server marks the roundtrip trusted', () => {
+  const request = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '第1场 门口' }]
+  const scenes = [{ heading: '门口', duration: 10, action: '林舟进门。' }]
+  const forged = [{ index: 0, raw: { heading: '门口' }, problems: [{ field: 'heading', message: '模型伪造的问题' }] }]
+  const external = parseWorkflowDraft(JSON.stringify({ artifacts, scenes, scene_issues: forged }), request)
+  assert.equal(external?.scene_issues, undefined)
+  const trusted = parseWorkflowDraft(JSON.stringify({ artifacts, scenes, scene_issues: forged }), request, true)
+  assert.deepEqual(trusted?.scene_issues, forged)
 })
 
 test('episode integrity / oversized rejected scenes stay within the shared diagnostic bound', () => {
