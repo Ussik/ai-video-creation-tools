@@ -77,6 +77,7 @@ export async function continueSourceOverview(options: {
     persist()
   }
   const progress = task.overview_progress
+  let firstFailure: unknown
   if (authorized) {
     progress.new_attempt = { round: options.authorizedRound! }
     delete progress.stopped
@@ -133,12 +134,23 @@ export async function continueSourceOverview(options: {
       progress.gaps = keys.filter(key => progress.retained[key] === undefined).map(key => labels[key])
       persist()
     } catch (error) {
+      if (signal.aborted || error && typeof error === 'object' && 'code' in error && error.code === 'source_request_unknown') {
+        if (!signal.aborted && window.raw !== undefined && !window.initial_started) {
+          progress.stopped = true
+          persist()
+        }
+        throw error
+      }
+      // One failed column must not starve the other independent gaps in this
+      // authorized round. Preserve the failure and finish the rest; the round
+      // still ends with the first failure so no success is misreported.
       if (!signal.aborted && window.raw !== undefined && !window.initial_started) {
         progress.stopped = true
+        firstFailure ??= error
         persist()
       }
-      throw error
     }
   }
+  if (firstFailure) throw firstFailure
   return progress.retained
 }

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
 import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
 import { currentModelRequestContext } from '../src/modules/generation/model-task-policy.js'
+import { withUnrestrictedScriptExecution } from '../src/modules/generation/model-execution.js'
 import { sourceStoryProgress, sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
 import { synthesizeSourceStory } from '../src/modules/script/script-source-story.js'
 
@@ -378,6 +379,30 @@ test('an explicit round redoes a failed ending field with a new identity', async
     assert.deepEqual(story.settings?.map(item => item.description), ['钟声'], kind)
     assert.ok(task.retry_history?.some(item => item.message?.includes('新开请求')), kind)
   }
+})
+
+test('one failed column does not stop the other independent overview gaps in the same round', async () => {
+  const { state, source } = manuscript(4)
+  const fields: string[] = []
+  await assert.rejects(withUnrestrictedScriptExecution(() => synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    const field = /仅返回 (\w+)/.exec(prompt)?.[1]
+    if (!field) throw new TextOutputLimitError('{"summary":"残', 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    fields.push(field)
+    if (field === 'ending') throw new TextOutputLimitError('{"ending":', 'length')
+    if (field === 'summary') return JSON.stringify({ summary: '钟声引发调查。' })
+    if (field === 'covered_section_ids') return JSON.stringify({ covered_section_ids: [0, 1, 2, 3] })
+    return JSON.stringify({ settings: [{ description: '钟声', section_ids: [0] }] })
+  }, () => {}, signal(), undefined, 1000, source)))
+  assert.deepEqual(fields, ['summary', 'ending', 'covered_section_ids', 'settings'])
+  const task = overviewTask(state)
+  assert.deepEqual(Object.keys(task.overview_progress?.retained || {}).sort(), ['covered_section_ids', 'settings', 'summary'])
+  assert.deepEqual(task.overview_progress?.gaps, ['结局'])
+  assert.equal(task.overview_progress?.stopped, true)
+  const pending = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.equal(pending.truncation?.recovery, 'confirm')
+  assert.deepEqual(pending.truncation?.expected_requests, { min: 1, max: 1 })
 })
 
 test('a second explicit round after repeated ending truncation uses a new round identity', async () => {
