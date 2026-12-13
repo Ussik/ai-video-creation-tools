@@ -44,7 +44,7 @@ node --import tsx --test backend/test/script-canvas-preparation.test.ts
 TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-storyboard-import.test.ts
 ```
 
-`script-source-story-parts` 与 `script-source-story-list-cursor` 旧套件在未设置 `VIDEO_STUDIO_DATA_DIR` 时会建默认 `data/studio.db`，因此移出日常复跑清单；如确需运行，只在一次性副本内设置 `VIDEO_STUDIO_DATA_DIR="$WORK/db"` 后再跑，并在结束后核对副本未生成 `data/studio.db`，不得指向既有数据库。
+`script-source-story-parts` 与 `script-source-story-list-cursor` 旧套件在未设置 `VIDEO_STUDIO_DATA_DIR` 时会建默认 `data/studio.db`，因此移出日常复跑清单；如确需运行，只在一次性副本内设置 `VIDEO_STUDIO_DATA_DIR="$WORK/db"` 后再跑，并在结束后核对副本未生成 `data/studio.db`，不得指向既有数据库。实测：设置该变量后，`script-source-story-parts` 与 `script-source-story-list-cursor` 的数据库写入 `$VIDEO_STUDIO_DATA_DIR/studio.db`，副本根目录未生成 `data/`。
 
 ## 冻结样例与真值
 
@@ -86,7 +86,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 用户真正发起单场新请求 | 用单场重算签名可正常写入 2 镜，另一场无镜头；PR #29 下凭据/验收仅含该单场 | 对照脚本 |
 | 逆序 ID | 候选逆序仍按 `scene_id` 对齐，镜头顺序跟随场景身份 | 新测试与对照脚本 |
 | 固定时长（基线） | **已知缺项**：原 8 秒被改成 5+4 后，显式 review 与独立 commit/仅保存均仍返回 200 并写入；commit 使用候选自身合计，未独立核对原目标 | 对照脚本 3 个 fail，`--strict` 退出 1 |
-| 固定时长（PR #29 副本） | 显式 review 和两种 commit 均 422，detail 明确“保留原时长”，写前写后快照不变、零派发 | `2dcadd7b`：当前脚本 32 项 29 pass/3 红；`0a9cc75`：31/32（合选红）；`0a9cc75+16763fd`：32/32 |
+| 固定时长（历史开发组合，非本轮主结论） | 显式 review 和两种 commit 均 422，detail 明确“保留原时长”，写前写后快照不变、零派发 | 历史：`2dcadd7b` 29/32；`0a9cc75` 31/32；`0a9cc75+16763fd` 32/32 |
 | 指定总时长携原凭据 | 源 30 秒经真实 `/storyboard/plan` 按 40 秒目标规划，带原凭据 review/commit 200，验收 `target_duration=40`、镜头 20+20，源场次更新为 40 | 对照脚本 `target-duration-credential-40`（真实规划入口） |
 | 指定总时长省略凭据 | `4484f04` 仍 200 实写 30（明确红项）；`2dcadd7` 恢复 40 秒目标并 422，detail“分镜规划总时长必须为 40 秒”，零镜头/验收/新证据/派发 | 对照脚本 `target-duration-credential-omitted-red` |
 | 新稿仅预览 | 旧 40 秒方案先经生产入口验证 `verified`；真实 `/storyboard/plan`+`/storyboard/preview` 返回预览 1 场，旧 shots/验收/目标不变 | 对照脚本 `target-duration-preview-only-keeps-saved` |
@@ -127,7 +127,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 固定时长 | review/commit 应 422 且 detail 明确保留原时长；零写入、零新增派发 | 基线实际 200 且写入；PR #29 副本实际 422，二者均被记录 |
 | 未知结果 | 同进程重建/独立进程重启后均 409，独立进程派发 0、总派发仍为 1 | 再发一次、独立进程新增派发或新增分析运行都会失败 |
 
-`--strict` 在基线因固定时长三项真实偏差退出 1；叠加旧分镜 `2dcadd7` 后 32 项中 29 pass、3 个明确红项（保存后镜头改时长仍 200、新式两场部分选场缺验收仍 200、两场分别保存不能合选），strict 退出 1；叠加新分镜 `0a9cc75` 后 31/32；再叠加 `16763fd` 后 32/32，strict 退出 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过；红项未被隐藏或降级。
+`--strict` 在基线因固定时长三项真实偏差退出 1。历史开发步骤（非本轮主结论）：叠加旧分镜 `2dcadd7` 后 32 项中 29 pass、3 红，strict 1；叠加 `0a9cc75` 后 31/32；再叠加 `16763fd` 后 32/32，strict 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过；红项未被隐藏或降级。
 
 ## 固定时长与单场边界
 
@@ -137,7 +137,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入可用复核凭据（基线为旧 review evidence，PR #29 为 target-bound credential），分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、凭据/验收、转制作均为零。
 3. 直接验库：镜头、方案、准备缓存、请求回执、`storyboard_plan_credentials`/`storyboard_plan_acceptances`（存在时）的写前写后快照均从 SQLite 读取，不以接口返回代替持久化事实。
 
-对照脚本当前结果：基线 32 个场景中 19 pass、3 fail、10 missing；叠加旧分镜 `2dcadd7` 后 32 项中 29 pass、3 红（保存后镜头改时长仍 200 `verified`、新式两场部分选场缺验收仍 200 `legacy_unverified`、两场分别保存不能合选）；叠加 `0a9cc75` 后 31/32；再叠加 `16763fd` 后 32/32。`--strict` 基线/`2dcadd7`/`0a9cc75` 均退出 1，`16763fd` 退出 0。基线固定时长错误是 200（并非 422），新分镜副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
+对照脚本本轮结果：基线 32 个场景中 19 pass、3 fail、10 missing；A 32/32、B 32/32、C 32/32。历史开发组合（非本轮主结论）：`2dcadd7` 29/32（3 红）、`0a9cc75` 31/32、`16763fd` 32/32；对应 strict 依次为 1/1/0。基线固定时长错误是 200（并非 422），新分镜副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
 
 保存后镜头改时长的负例不接受任意 409/422：旧版必须真的复现 200 `verified`（红项）；新版必须同时满足 422、业务码 `storyboard_production_shot_duration_changed`、detail 同时出现新时长与目标时长/恢复/重估提示、验收与画布节点与派发计数写前写后不变。恢复原时长与明确重新估时都必须走真实入口并得到 200 `verified`。
 
@@ -248,7 +248,9 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | 基线：`BASE` + #27 | 12/12，0 | 32：19 pass / 3 fail / 10 missing，0 | 1 | supported=false，0 | 1 |
 | A：`cffe0ab` + `7d5492c` | 12/12，0 | 32/32，0 | 0 | 15/15，0 | 0 |
 | B：`16763fd` + `712ae58` | 12/12，0 | 32/32，0 | 0 | 12/15，0 | 1 |
-| C：`b0aea1c` + `a67e3dd`（增量试跑） | 见报告 | 见报告 | 见报告 | 见报告 | 见报告 |
+| C：`b0aea1c` + `a67e3dd`（增量试跑） | 12/12，0 | 32/32，0 | 0 | 14/15，0 | 1 |
+
+C 的唯一红项是 `failed-receipt`：a67e3ddd 把被拒绝的业务 operation 终态从 A/B 的 `running/unknown` 改为 `failed/failed`，当前 `unknown_facts` 仍不携带拒绝原因、history 仍保留 `request_rejected`/`ai_source_conflict`/`write_not_committed`、零派发零写入。按任务要求不迁就 C，也不按版本切换预期；该差异和影响保留在报告中，采纳 C 前需显式重定“拒绝动作 vs 业务父操作终态”的断言。
 
 历史对照（旧脚本或旧锚点，非本轮主结论；只保留有明确脚本版本与实跑证据的行）：
 
