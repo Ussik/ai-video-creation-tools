@@ -53,14 +53,43 @@ const ok = async (method, url, payload, headers, label) => {
   return result.json()
 }
 const checks = []
+// Independent fixed inventory. Strict compares this list with the actual
+// records; it is never derived from what happened to run.
+const expectedChecks = [
+  'success-receipt', 'canvas-handoff-link', 'same-operation-retry', 'failed-receipt', 'negative-controls',
+  'unknown-delivery', 'recovery-child-terminal', 'parent-success-commit-409', 'cancel-control',
+  'plan-commit-link', 'candidate-not-dispatch', 'source-delivery-classification', 'stop-operation-stage',
+  'real-plan-commit-handoff', 'source-recovery-422-real',
+]
 const record = (id, expected, actual) => checks.push({ id, expected, actual, verdict: actual.ok ? 'pass' : 'fail' })
 const sameOperation = (left, right) => typeof left === 'string' && left.length > 0 && left === right
-const expectedUnknown = new Set(['storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown',
-  'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'request_rejected', 'write_not_committed', 'ai_source_conflict',
-  'unknown_delivery', 'response_lost', 'canvas_preparation_adoption_blocked', 'candidate_proposal', 'proposal_not_written',
-  'cancel_confirmed', 'cancel_unconfirmed', 'recovery_child_unknown',
-  'structure_valid', 'structure_invalid_contract', 'quality_passed', 'trace_correlation_unknown'])
-const unexpectedUnknown = value => (Array.isArray(value) ? value : []).filter(item => !expectedUnknown.has(item))
+function inventoryDiff(expected, actualIds) {
+  const counts = new Map()
+  for (const id of actualIds) counts.set(id, (counts.get(id) || 0) + 1)
+  return { missing: expected.filter(id => !counts.has(id)),
+    duplicates: [...counts].filter(([, count]) => count > 1).map(([id]) => id),
+    extra: [...counts.keys()].filter(id => !expected.includes(id)) }
+}
+function unknownViolations(facts, policy) {
+  const list = Array.isArray(facts) ? facts : []
+  return { unexpected: list.filter(fact => !policy.allowed.has(fact)), missing: policy.required.filter(fact => !list.includes(fact)) }
+}
+function unknownPolicyOk(facts, policy) {
+  const violations = unknownViolations(facts, policy)
+  return violations.unexpected.length === 0 && violations.missing.length === 0
+}
+function businessCodeMatches(actual, expected) {
+  return !!actual && actual.statusCode === expected.statusCode && actual.code === expected.code
+}
+const successUnknownPolicy = {
+  allowed: new Set(['structure_valid', 'storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown',
+    'environment_unknown', 'build_version_unknown', 'zero_dispatch_success']),
+  required: ['storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown', 'environment_unknown', 'build_version_unknown'],
+}
+const failedUnknownPolicy = {
+  allowed: new Set([...successUnknownPolicy.allowed, 'request_rejected', 'write_not_committed', 'ai_source_conflict', 'trace_correlation_unknown']),
+  required: ['request_rejected', 'ai_source_conflict', 'write_not_committed'],
+}
 
 async function project(name) {
   return ok('POST', '/api/projects', { name })
@@ -91,14 +120,14 @@ try {
   const successOp = `page-commit-success-${randomUUID()}`
   const successResponse = await ok('POST', `/api/projects/${success.project.id}/script/storyboard/commit`, success.body, { 'x-ai-operation-id': successOp })
   const successView = view(successOp)
-  record('success-receipt', { ok: successResponse.replayed === false || successResponse.replayed === undefined || successResponse.replayed === true,
-    terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved', modelDispatch: 0 },
-  { ok: successView.reconciled?.terminal?.state === 'succeeded' && successView.reconciled?.confirmation === 'confirmed'
-      && successView.reconciled?.persistence === 'saved' && successView.reconciled?.model?.dispatch_count === 0
-      && sameOperation(successView.resolved?.operation_id, successOp)
-      && unexpectedUnknown(successView.reconciled?.unknown_facts).length === 0,
+  const successUnknown = unknownViolations(successView.reconciled?.unknown_facts, successUnknownPolicy)
+  record('success-receipt', { terminal: 'succeeded', termination: 'completed', confirmation: 'confirmed', persistence: 'saved', modelDispatch: 0, unknownPolicy: 'success' },
+  { ok: successView.reconciled?.terminal?.state === 'succeeded' && successView.reconciled?.terminal?.termination === 'completed'
+      && successView.reconciled?.confirmation === 'confirmed' && successView.reconciled?.persistence === 'saved'
+      && successView.reconciled?.model?.dispatch_count === 0 && sameOperation(successView.resolved?.operation_id, successOp)
+      && successUnknown.unexpected.length === 0 && successUnknown.missing.length === 0,
     ...receipt(successView), operation_id: successView.resolved?.operation_id, expectedOperationId: successOp,
-    unexpectedUnknown: unexpectedUnknown(successView.reconciled?.unknown_facts), responseShots: successResponse.shots?.length })
+    unknownPolicy: successUnknown, responseShots: successResponse.shots?.length })
 
   const handoffOp = `page-canvas-handoff-${randomUUID()}`
   const shots = successResponse.shots || []
@@ -142,35 +171,45 @@ try {
   const failedOp = `page-commit-fail-${randomUUID()}`
   const failedResponse = await inject('POST', `/api/projects/${failed.project.id}/script/storyboard/commit`, { ...failed.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': failedOp })
   const failedView = view(failedOp)
-  const failedUnknown = failedView.reconciled?.unknown_facts || []
-  const rejected = failedUnknown.includes('request_rejected')
-  record('failed-receipt', { status: [409, 422], terminal: 'failed or unknown without business success', confirmation: 'not confirmed', persistence: 'not saved', sameAlias: true, unexpectedUnknown: [] },
+  const failedUnknown = unknownViolations(failedView.reconciled?.unknown_facts, failedUnknownPolicy)
+  const failedCode = businessCodeMatches({ statusCode: failedResponse.statusCode, code: failedView.reconciled?.unknown_facts?.includes('ai_source_conflict') ? 'ai_source_conflict' : undefined },
+    { statusCode: failedResponse.statusCode, code: 'ai_source_conflict' })
+  record('failed-receipt', { status: [409, 422], terminal: 'running', termination: 'unknown', confirmation: 'unknown', persistence: 'unknown',
+    rejectedFacts: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], sameAlias: true },
   { status: failedResponse.statusCode, ...receipt(failedView), alias: failedView.resolved?.operation_id,
-    sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), rejected, unexpectedUnknown: unexpectedUnknown(failedUnknown),
+    sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), unknownPolicy: failedUnknown, businessCode: failedCode,
     shots: one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total,
     ok: [409, 422].includes(failedResponse.statusCode) && sameOperation(failedView.resolved?.operation_id, failedOp)
-      && failedView.reconciled?.terminal?.business_success !== true
-      && failedView.reconciled?.confirmation !== 'confirmed' && failedView.reconciled?.persistence !== 'saved'
-      && (failedView.reconciled?.terminal?.state === 'failed' || rejected)
-      && unexpectedUnknown(failedUnknown).length === 0
+      && failedView.reconciled?.terminal?.state === 'running' && failedView.reconciled?.terminal?.termination === 'unknown'
+      && failedView.reconciled?.terminal?.business_success === false
+      && failedView.reconciled?.confirmation === 'unknown' && failedView.reconciled?.persistence === 'unknown'
+      && failedUnknown.unexpected.length === 0 && failedUnknown.missing.length === 0
       && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total === 0 })
 
-  const scenarioAllowed = new Set(['storyboard_snapshot_unknown'])
-  const unknownWithin = (facts, allowed) => (Array.isArray(facts) ? facts : []).every(fact => allowed.has(fact))
-  const wrongBusinessCode = { statusCode: 422, code: 'ai_source_conflict' }
+  const inventoryMissing = inventoryDiff(expectedChecks, expectedChecks.filter(id => id !== 'unknown-delivery'))
+  const inventoryDuplicate = inventoryDiff(expectedChecks, [...expectedChecks, 'unknown-delivery'])
+  const inventoryExtra = inventoryDiff(expectedChecks, [...expectedChecks, 'extra-check'])
+  const cleanSuccessFacts = [...successUnknownPolicy.required]
+  const pollutedSuccess = ['cancel_confirmed', 'unknown_delivery', 'provider_rejected']
+    .map(fact => ({ fact, rejected: !unknownPolicyOk([...cleanSuccessFacts, fact], successUnknownPolicy) }))
+  const wrongBusinessCode = businessCodeMatches({ statusCode: 422, code: 'ai_source_conflict' },
+    { statusCode: 422, code: 'storyboard_production_shot_duration_changed' })
+  const rightBusinessCode = businessCodeMatches({ statusCode: 422, code: 'storyboard_production_shot_duration_changed' },
+    { statusCode: 422, code: 'storyboard_production_shot_duration_changed' })
   const negative = {
+    missingDetected: inventoryMissing.missing.length === 1 && inventoryMissing.missing[0] === 'unknown-delivery',
+    duplicateDetected: inventoryDuplicate.duplicates.includes('unknown-delivery'),
+    extraDetected: inventoryExtra.extra.includes('extra-check'),
     doubleNull: sameOperation(undefined, undefined) === false,
     singleNull: sameOperation('op-one', undefined) === false && sameOperation(undefined, 'op-one') === false,
     mismatch: sameOperation('op-one', 'op-two') === false,
-    unexpectedUnknown: unexpectedUnknown(['storyboard_snapshot_unknown', 'unexpected_trace_fact']).includes('unexpected_trace_fact')
-      && unexpectedUnknown(['request_rejected']).length === 0,
-    foreignUnknown: !unknownWithin(['storyboard_snapshot_unknown', 'provider_rejected'], scenarioAllowed)
-      && unknownWithin(['storyboard_snapshot_unknown'], scenarioAllowed),
-    wrongBusinessCode: !(wrongBusinessCode.statusCode === 422 && wrongBusinessCode.code === 'storyboard_production_shot_duration_changed')
-      && wrongBusinessCode.statusCode === 422 && wrongBusinessCode.code === 'ai_source_conflict',
+    cleanUnknownAccepted: unknownPolicyOk(cleanSuccessFacts, successUnknownPolicy),
+    pollutedUnknownRejected: pollutedSuccess.every(item => item.rejected),
+    wrongBusinessCodeRejected: !wrongBusinessCode && rightBusinessCode,
   }
-  record('negative-controls', { doubleNull: true, singleNull: true, mismatch: true, unexpectedUnknown: true, foreignUnknown: true, wrongBusinessCode: true },
-    { ...negative, ok: Object.values(negative).every(Boolean) })
+  record('negative-controls', { missingDetected: true, duplicateDetected: true, extraDetected: true, doubleNull: true, singleNull: true,
+    mismatch: true, cleanUnknownAccepted: true, pollutedUnknownRejected: true, wrongBusinessCodeRejected: true },
+    { ...negative, pollutedSuccess, ok: Object.values(negative).every(Boolean) })
 
   // Real buildApp integration (not a synthetic Fastify instance): plan -> commit
   // -> canvas handoff with operation headers, so the links come from the app.
@@ -539,9 +578,9 @@ try {
       dispatchedUnknownDelivery: !!dispatchedUnknownDelivery && dispatchedUnknownDelivery.dispatch === 'dispatched'
         && dispatchedUnknownDelivery.settlement === 'unknown' && !dispatchedUnknownDelivery.model_success,
     }
-    record('source-delivery-classification', { attempts: 8, dispatch: 6, settlement: 3, unknownDispatch: 2, modelSuccess: 1, rejectedFact: 'provider_rejected', gapFact: 'dispatch_evidence_missing', perAttempt: 'not_sent/rejected/accepted/completed/failed-no-evidence/dispatched/unknown-delivery' },
+    record('source-delivery-classification', { attempts: 8, dispatch: 6, settlement: 3, unknownDispatch: 1, modelSuccess: 1, rejectedFact: 'provider_rejected', gapFact: 'dispatch_evidence_missing', perAttempt: 'not_sent/rejected/accepted/completed/failed-no-evidence/dispatched/unknown-delivery' },
     { ok: !deliveryError && deliveryView?.model?.attempt_count === 8 && deliveryView?.model?.dispatch_count === 6
-        && deliveryView?.model?.settlement_count === 3 && deliveryView?.model?.unknown_dispatch_count === 2
+        && deliveryView?.model?.settlement_count === 3 && deliveryView?.model?.unknown_dispatch_count === 1
         && deliveryView?.model?.model_success_count === 1 && deliveryFacts.includes('provider_rejected')
         && deliveryFacts.includes('dispatch_evidence_missing') && Object.values(perAttempt).every(Boolean),
       error: deliveryError, attempts: deliveryView?.model?.attempt_count, dispatch: deliveryView?.model?.dispatch_count,
@@ -591,9 +630,11 @@ try {
   }
   const realIntegration = checks.filter(check => check.integration)
   const pluginOnly = checks.filter(check => check.execution === 'synthetic-fastify-plugin-only')
-  console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true,
+  const inventory = inventoryDiff(expectedChecks, checks.map(check => check.id))
+  console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true, expectedChecks, inventory,
     realIntegrationChecks: realIntegration.map(check => check.id), pluginOnlyChecks: pluginOnly.map(check => check.id), checks }, null, 2))
-  if (strict && (!checks.length || checks.some(check => check.verdict === 'fail'))) process.exitCode = 1
+  const inventoryBad = inventory.missing.length > 0 || inventory.duplicates.length > 0 || inventory.extra.length > 0
+  if (strict && (inventoryBad || checks.some(check => check.verdict === 'fail'))) process.exitCode = 1
   else process.exitCode = 0
 } finally {
   await app.close()

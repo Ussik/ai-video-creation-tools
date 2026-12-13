@@ -152,6 +152,24 @@ const expectedScenarios = [
   'visual-profile-first-write-rollback-replay', 'canvas-transaction-failure', 'canvas-receipt-loss-replay',
   'harness-negative-controls',
 ]
+function inventoryDiff(expected, actualIds) {
+  const counts = new Map()
+  for (const id of actualIds) counts.set(id, (counts.get(id) || 0) + 1)
+  return { missing: expected.filter(id => !counts.has(id)),
+    duplicates: [...counts].filter(([, count]) => count > 1).map(([id]) => id),
+    extra: [...counts.keys()].filter(id => !expected.includes(id)) }
+}
+function unknownViolations(facts, policy) {
+  const list = Array.isArray(facts) ? facts : []
+  return { unexpected: list.filter(fact => !policy.allowed.has(fact)), missing: policy.required.filter(fact => !list.includes(fact)) }
+}
+function unknownPolicyOk(facts, policy) {
+  const violations = unknownViolations(facts, policy)
+  return violations.unexpected.length === 0 && violations.missing.length === 0
+}
+function businessCodePredicate(actual, expected) {
+  return !!actual && actual.statusCode === expected.statusCode && actual.code === expected.code
+}
 
 async function project(name) {
   return ok('POST', '/api/projects', { name })
@@ -1090,17 +1108,22 @@ try {
         && handoff.statusCode === 200 && JSON.stringify(stateBefore) === JSON.stringify(stateAfter) && acceptanceOk,
       details: { sceneId: sceneValue.id, contract: hasCredentialContract ? 'credential-v1' : 'legacy' } }
   })
-  const harnessAllowed = new Set(['storyboard_snapshot_unknown'])
-  const unknownWithin = (facts, allowed) => (Array.isArray(facts) ? facts : []).every(fact => allowed.has(fact))
-  const harnessMissing = expectedScenarios.filter(id => !new Set(expectedScenarios.filter(item => item !== 'fixed-duration-review')).has(id))
+  const harnessPolicy = { allowed: new Set(['storyboard_snapshot_unknown']), required: ['storyboard_snapshot_unknown'] }
+  const inventoryMissing = inventoryDiff(expectedScenarios, expectedScenarios.filter(id => id !== 'fixed-duration-review'))
+  const inventoryDuplicate = inventoryDiff(expectedScenarios, [...expectedScenarios, 'fixed-duration-review'])
+  const inventoryExtra = inventoryDiff(expectedScenarios, [...expectedScenarios, 'extra-scenario'])
   const harness = {
-    missingScenarioDetected: harnessMissing.length === 1 && harnessMissing[0] === 'fixed-duration-review',
-    foreignUnknownRejected: !unknownWithin(['storyboard_snapshot_unknown', 'provider_rejected'], harnessAllowed),
-    cleanUnknownAccepted: unknownWithin(['storyboard_snapshot_unknown'], harnessAllowed),
-    wrongBusinessCodeRejected: !('ai_source_conflict' === 'storyboard_production_shot_duration_changed'),
-    rightBusinessCodeAccepted: 'storyboard_production_shot_duration_changed' === 'storyboard_production_shot_duration_changed',
+    missingScenarioDetected: inventoryMissing.missing.length === 1 && inventoryMissing.missing[0] === 'fixed-duration-review',
+    duplicateScenarioDetected: inventoryDuplicate.duplicates.includes('fixed-duration-review'),
+    extraScenarioDetected: inventoryExtra.extra.includes('extra-scenario'),
+    foreignUnknownRejected: !unknownPolicyOk(['storyboard_snapshot_unknown', 'provider_rejected'], harnessPolicy)
+      && unknownPolicyOk(['storyboard_snapshot_unknown'], harnessPolicy),
+    wrongBusinessCodeRejected: !businessCodePredicate({ statusCode: 422, code: 'ai_source_conflict' },
+      { statusCode: 422, code: 'storyboard_production_shot_duration_changed' }),
+    rightBusinessCodeAccepted: businessCodePredicate({ statusCode: 422, code: 'storyboard_production_shot_duration_changed' },
+      { statusCode: 422, code: 'storyboard_production_shot_duration_changed' }),
   }
-  record('harness-negative-controls', '测试口径自检', 'missing/foreign unknown/wrong business code are rejected by the same predicates',
+  record('harness-negative-controls', '测试口径自检', 'missing/duplicate/extra/foreign unknown/wrong business code are rejected by the same predicates',
     { ...harness }, Object.values(harness).every(Boolean))
 } finally {
   await app.close()
@@ -1108,15 +1131,14 @@ try {
   await rm(dataDir, { recursive: true, force: true })
 }
 
-const recordedIds = new Set(records.map(record => record.id))
-const missingScenarios = expectedScenarios.filter(id => !recordedIds.has(id))
-for (const id of missingScenarios) records.push({ id, title: 'expected scenario did not execute', expected: 'executed and asserted',
+const inventory = inventoryDiff(expectedScenarios, records.map(record => record.id))
+for (const id of inventory.missing) records.push({ id, title: 'expected scenario did not execute', expected: 'executed and asserted',
   actual: { missing: hasCredentialContract ? 'scenario skipped an assertion' : 'credential/duration capability absent in this product tree' }, verdict: 'missing', details: {} })
-const unexpectedScenarios = [...recordedIds].filter(id => !expectedScenarios.includes(id))
 console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', total: records.length,
   passed: records.filter(record => record.verdict === 'pass').length,
   failed: records.filter(record => record.verdict === 'fail').map(record => record.id),
   missing: records.filter(record => record.verdict === 'missing').map(record => record.id),
-  unexpectedScenarios, records }, null, 2))
-if (strict && (records.some(record => record.verdict !== 'pass') || unexpectedScenarios.length)) process.exitCode = 1
+  inventory, records }, null, 2))
+const inventoryBad = inventory.missing.length > 0 || inventory.duplicates.length > 0 || inventory.extra.length > 0
+if (strict && (inventoryBad || records.some(record => record.verdict !== 'pass'))) process.exitCode = 1
 else process.exitCode = 0
