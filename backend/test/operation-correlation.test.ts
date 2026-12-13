@@ -1140,10 +1140,14 @@ test('source request contract, validator, reuse and evidence gaps persist across
   const first = reconcileOperationCorrelation(root.id)!
   assert.equal(first.terminal.state, 'succeeded'); assert.equal(first.terminal.source, 'domain')
   assert.equal(first.contract_version, 'attempt-contract-v9'); assert.equal(first.validation_version, 'validator-v4')
+  assert.equal(first.source_fingerprint, 'e'.repeat(64)); assert.match(first.input_fingerprint || '', /^[a-f0-9]{64}$/)
+  assert.equal(first.unknown_facts.includes('source_fingerprint_unknown'), false)
+  assert.equal(first.unknown_facts.includes('input_fingerprint_unknown'), false)
   assert.equal(first.model.reuse_count, 1); assert.equal(first.model.unknown_dispatch_count, 1)
   assert.ok(first.unknown_facts.includes('dispatch_evidence_missing'))
-  const row = db.prepare('SELECT contract_version,validation_version,result_count,reuse_count,unknown_facts,terminal_source FROM operation_correlations WHERE id=?').get(root.id) as Record<string, unknown>
+  const row = db.prepare('SELECT contract_version,validation_version,source_fingerprint,input_fingerprint,result_count,reuse_count,unknown_facts,terminal_source FROM operation_correlations WHERE id=?').get(root.id) as Record<string, unknown>
   assert.equal(row.contract_version, 'attempt-contract-v9'); assert.equal(row.validation_version, 'validator-v4')
+  assert.equal(row.source_fingerprint, 'e'.repeat(64)); assert.match(String(row.input_fingerprint), /^[a-f0-9]{64}$/)
   assert.equal(row.reuse_count, 1); assert.equal(row.terminal_source, 'domain')
   assert.ok(JSON.parse(String(row.unknown_facts)).includes('dispatch_evidence_missing'))
   assert.equal(JSON.stringify(row).includes('pipeline-v3'), false)
@@ -1154,6 +1158,7 @@ test('source request contract, validator, reuse and evidence gaps persist across
   assert.equal(restarted.terminal.state, 'succeeded'); assert.equal(restarted.contract_version, 'attempt-contract-v9')
   const exported = operationCorrelationMetadataForTrace(root.id)!
   assert.equal(exported.terminal_state, 'succeeded'); assert.equal(exported.contract_version, 'attempt-contract-v9'); assert.equal(exported.validation_version, 'validator-v4')
+  assert.equal(exported.source_fingerprint, 'e'.repeat(64)); assert.match(exported.input_fingerprint || '', /^[a-f0-9]{64}$/)
 })
 
 test('a durable business failure exports a failed root even when the model request itself succeeded', () => {
@@ -1169,4 +1174,155 @@ test('a durable business failure exports a failed root even when the model reque
   assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'failed')
   assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'failed')
   assert.equal(finishes[0]!.metadata?.terminal_state, 'failed')
+})
+
+test('a synchronous 2xx partial business result exports a failed root state, not HTTP success', () => {
+  const p = project('同步部分成功项目'), taskId = 'sync-partial-model-task'
+  const root = beginBusinessOperation({ id: 'sync-partial-operation', projectId: p, domain: 'director', modelTaskId: taskId, httpAccepted: true })!
+  recordOperationOutcome(root.id, { terminalState: 'partial', termination: 'partial', observedAt: Date.now(), allowTerminalChange: true })
+  const finishes: Array<{ value: string; metadata?: { terminal_state?: string; business_success?: boolean } }> = []
+  const tracer = { observation: () => ({ dispatch() {}, metrics() {},
+    finish(value: string, metadata?: { terminal_state?: string; business_success?: boolean }) { finishes.push({ value, metadata }) } }) }
+  const observation = createModelRequestObservation({ taskId, projectId: p, owner: 'request' }, tracer as never)
+  observation.finish('succeeded')
+  assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'failed')
+  assert.equal(finishes[0]!.metadata?.terminal_state, 'partial'); assert.equal(finishes[0]!.metadata?.business_success, false)
+})
+
+test('a recovery child that advances its parent also advances terminal_source', () => {
+  const p = project('父来源项目')
+  const parent = beginBusinessOperation({ id: 'parent-source-parent', projectId: p, domain: 'source' })!
+  recordOperationOutcome(parent.id, { terminalState: 'failed', observedAt: 10 })
+  const child = beginOperationRound(parent.id, { domain: 'source', roundKind: 'recovery', projectId: p })!
+  recordOperationOutcome(child.id, { terminalState: 'succeeded', termination: 'completed', observedAt: 20, allowTerminalChange: true,
+    propagate: true, terminalSource: 'domain' })
+  assert.equal(reconcileOperationCorrelation(parent.id)!.terminal.state, 'succeeded')
+  assert.equal(reconcileOperationCorrelation(parent.id)!.terminal.source, 'domain')
+})
+
+test('ledger evidence retracts only the solved current gap while history and other gaps remain', () => {
+  const p = project('补证撤销项目'), runId = 'evidence-retract-run', stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('evidence-retract-revision', p, '{}', '正文', 'f'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'evidence-retract-revision', '{}', 'cfg', 'v1', 'p', 's', 'v', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'ready','{}',?,?)`).run('evidence-retract-task', runId, 'story:retract', '{}', stamp, stamp)
+  for (const id of ['one', 'two']) db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,'model','contract-v1',NULL,'failed',NULL,'{}',?,?)`).run(`evidence-${id}`, 'evidence-retract-task', id === 'one' ? 1 : 2, '{}', `hash-${id}`, stamp, stamp)
+  const root = beginBusinessOperation({ id: 'evidence-retract-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  const first = reconcileOperationCorrelation(root.id)!
+  assert.equal(first.model.dispatch_count, 0); assert.equal(first.model.unknown_dispatch_count, 2)
+  assert.ok(first.unknown_facts.includes('dispatch_evidence_missing'))
+  db.prepare("UPDATE model_attempts SET status='completed',delivery='completed',provider_request_id='request-now' WHERE id='evidence-one'").run()
+  const partial = reconcileOperationCorrelation(root.id)!
+  assert.equal(partial.model.dispatch_count, 1); assert.equal(partial.model.unknown_dispatch_count, 1)
+  assert.ok(partial.unknown_facts.includes('dispatch_evidence_missing'), 'another attempt still lacks evidence')
+  assert.equal(partial.history_facts.includes('dispatch_evidence_missing_resolved'), false)
+  db.prepare("UPDATE model_attempts SET status='completed',delivery='completed',provider_request_id='request-two' WHERE id='evidence-two'").run()
+  const solved = reconcileOperationCorrelation(root.id)!
+  assert.equal(solved.model.dispatch_count, 2); assert.equal(solved.model.unknown_dispatch_count, 0)
+  assert.equal(solved.unknown_facts.includes('dispatch_evidence_missing'), false)
+  assert.ok(solved.history_facts.includes('dispatch_evidence_missing_resolved'))
+  const repeated = reconcileOperationCorrelation(root.id)!
+  assert.equal(repeated.unknown_facts.includes('dispatch_evidence_missing'), false)
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root.id)
+  const restarted = reconcileOperationCorrelation(root.id)!
+  assert.equal(restarted.unknown_facts.includes('dispatch_evidence_missing'), false)
+  assert.ok(restarted.history_facts.includes('dispatch_evidence_missing_resolved'))
+})
+
+test('storyboard replay is visible as reuse, and a review without scenes reports an explicit result-count gap', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('分镜复用项目')
+  app.post('/api/projects/:id/script/storyboard/commit', async () => ({ shots: [{ id: 'shot-one' }], replayed: true }))
+  app.post('/api/projects/:id/script/storyboard/review', async () => ({ directing_review: { status: 'passed', content_signature: 'a'.repeat(64) } }))
+  try {
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/commit`, headers: { 'x-ai-operation-id': 'storyboard-replay-commit' }, payload: { request_id: 'replay-request' } })
+    assert.equal(commit.statusCode, 200)
+    const replayed = reconcileOperationCorrelation('storyboard-replay-commit')!
+    assert.equal(replayed.terminal.state, 'succeeded'); assert.equal(replayed.model.result_count, 1); assert.equal(replayed.model.reuse_count, 1)
+    assert.ok(replayed.history_facts.includes('write_replayed'))
+    const review = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/review`, headers: { 'x-ai-operation-id': 'storyboard-review-no-scenes' }, payload: {} })
+    assert.equal(review.statusCode, 200)
+    const reviewed = reconcileOperationCorrelation('storyboard-review-no-scenes')!
+    assert.equal(reviewed.terminal.state, 'succeeded'); assert.equal(reviewed.model.result_count, 0)
+    assert.ok(reviewed.unknown_facts.includes('result_count_unknown'))
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'storyboard-review-no-scenes')
+    assert.ok(reconcileOperationCorrelation('storyboard-review-no-scenes')!.unknown_facts.includes('result_count_unknown'))
+  } finally { await app.close() }
+})
+
+test('a synchronous model observation waits for the later HTTP business receipt and exports its partial state', () => {
+  const p = project('同步迟到业务态项目'), taskId = 'sync-late-model-task'
+  const root = beginBusinessOperation({ id: 'sync-late-operation', projectId: p, domain: 'storyboard', modelTaskId: taskId, httpAccepted: true })!
+  const finishes: Array<{ value: string; metadata?: { terminal_state?: string } }> = []
+  const tracer = { observation: () => ({ dispatch() {}, metrics() {},
+    finish(value: string, metadata?: { terminal_state?: string }) { finishes.push({ value, metadata }) } }) }
+  const observation = createModelRequestObservation({ taskId, projectId: p, owner: 'request' }, tracer as never)
+  observation.finish('succeeded')
+  assert.equal(finishes.length, 0)
+  recordOperationOutcome(root.id, { terminalState: 'partial', termination: 'partial', observedAt: Date.now(), allowTerminalChange: true })
+  assert.equal(finishes.length, 1); assert.equal(finishes[0]!.value, 'failed')
+  assert.equal(finishes[0]!.metadata?.terminal_state, 'partial')
+})
+
+test('a synchronous partial business terminal is serialized as a failed root, not an HTTP success', async () => {
+  const p = project('同步根状态项目'), taskId = 'sync-root-model-task', root = beginBusinessOperation({ id: 'sync-root-operation', projectId: p, domain: 'storyboard', modelTaskId: taskId, httpAccepted: true })!
+  recordOperationOutcome(root.id, { terminalState: 'partial', termination: 'partial', observedAt: Date.now(), allowTerminalChange: true })
+  const c = capture(), observation = createModelRequestObservation({ taskId, projectId: p, owner: 'request' }, c.tracer)
+  observation.run(() => {
+    const context = currentModelRequestContext()
+    context?.onDispatch?.({ request_id: 'sync-root-request' })
+    context?.onMetrics?.({ request_id: 'sync-root-request', delivery: 'completed' })
+    return null
+  })
+  observation.finish('succeeded')
+  await c.tracer.flush()
+  const span = c.spans().find(item => !item.parentSpanId)!
+  assert.equal(metadata(span).state, 'failed'); assert.equal(metadata(span).final_state, 'failed')
+  assert.equal(metadata(span).terminal_state, 'partial'); assert.equal(metadata(span).business_success, false)
+})
+
+test('real synchronous HTTP partial business response exports a failed root while keeping the model success count', async () => {
+  const c = capture(), app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer)
+  app.post('/api/projects/:id/script/storyboard/repair', async () => {
+    const context = currentModelRequestContext()!
+    context.onDispatch?.({ request_id: 'sync-partial-model-request', transport_kind: 'text' })
+    context.onMetrics?.({ request_id: 'sync-partial-model-request', delivery: 'completed', http_status: 200 })
+    return { directing_review: { status: 'needs_work' } }
+  })
+  const p = project('同步分镜部分状态')
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/repair`, headers: { 'x-ai-operation-id': 'sync-partial-http-operation' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    await c.tracer.flush()
+    const root = c.spans().find(span => !span.parentSpanId)!
+    const data = metadata(root)
+    assert.equal(data.state, 'failed'); assert.equal(data.final_state, 'failed')
+    assert.equal(data.terminal_state, 'partial'); assert.equal(data.business_success, false)
+    assert.equal(data.operation_model_success_count, 1)
+    assert.equal(data.unknown_facts.includes('result_count_unknown'), true)
+  } finally { await app.close() }
+})
+
+test('real synchronous HTTP 200 with a failed source analysis exports a failed root', async () => {
+  const c = capture(), app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer)
+  app.post('/api/projects/:id/script/source/analysis', async () => {
+    const context = currentModelRequestContext()!
+    context.onDispatch?.({ request_id: 'sync-failed-source-request', transport_kind: 'text', operation_stage: 'source_analysis' })
+    context.onMetrics?.({ request_id: 'sync-failed-source-request', delivery: 'completed', http_status: 200 })
+    return { id: 'sync-failed-analysis', status: 'failed' }
+  })
+  const p = project('同步原稿失败状态')
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'sync-failed-source-operation' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    await c.tracer.flush()
+    const data = metadata(c.spans().find(span => !span.parentSpanId)!)
+    assert.equal(data.state, 'failed'); assert.equal(data.terminal_state, 'failed'); assert.equal(data.business_success, false)
+  } finally { await app.close() }
 })

@@ -192,6 +192,8 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
     if (safe.build_version) result.build_version = safe.build_version
     if (safe.contract_version) result.contract_version = safe.contract_version
     if (safe.validation_version) result.validation_version = safe.validation_version
+    if (safe.source_fingerprint) result.source_fingerprint = safe.source_fingerprint
+    if (safe.input_fingerprint) result.input_fingerprint = safe.input_fingerprint
     if (safe.stage) result.correlation_stage = safe.stage
     if (safe.quota_source) result.quota_source = safe.quota_source
     if (safe.trace_state) result.trace_state = safe.trace_state

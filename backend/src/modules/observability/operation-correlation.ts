@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { aiOperationHeader } from '@video-studio/shared/api/ai-operations'
 import { all, db, now, one, required, type Project } from '../../infrastructure/database/db.js'
 import {
   correlationMetadata, mergeOperationFacts, operationConfirmationStates, operationDeliveries, operationFailureCodes,
-  operationPersistenceStates, operationTerminalMap, operationTerminations, operationTraceReasons, safeOperationCount, safeOperationCode, safeOperationId,
+  operationPersistenceStates, operationTerminalMap, operationTerminations, operationTraceReasons, safeFingerprint, safeOperationCount, safeOperationCode, safeOperationId,
   safeOperationStage, safeOperationVersion,
   type OperationCorrelationMetadata, type OperationDomain, type OperationEnvironment, type OperationQuotaSource,
   type OperationConfirmationState, type OperationPersistenceState, type OperationRoundKind, type OperationTerminalState,
@@ -26,7 +26,8 @@ export type OperationAttemptReconciliation = {
 export type OperationReconciliation = {
   id: string; project_id: string; domain: OperationDomain; parent_id?: string; round_kind: OperationRoundKind; round_index: number;
   round_key?: string; operation_id?: string; business_task_id?: string; model_task_id?: string; environment: OperationEnvironment;
-  build_version: string; contract_version?: string; validation_version?: string; stage?: string; quota_source: OperationQuotaSource;
+  build_version: string; contract_version?: string; validation_version?: string; source_fingerprint?: string; input_fingerprint?: string;
+  stage?: string; quota_source: OperationQuotaSource;
   trace: { name: string; state: OperationTraceState; reason?: string; trace_id?: string; root_span_id?: string };
   terminal: { state: OperationTerminalState; termination: OperationTermination; source: OperationTerminalSource; business_success: boolean };
   confirmation: OperationConfirmationState; persistence: OperationPersistenceState;
@@ -94,6 +95,7 @@ function traceFrom(value: unknown): { state: OperationTraceState; trace_id?: str
 type DomainFacts = {
   terminal?: OperationTerminalState; trace?: { state: OperationTraceState; trace_id?: string; root_span_id?: string };
   modelTaskIds: string[]; resultCount?: number; reuseCount?: number; contractVersion?: string; validationVersion?: string;
+  sourceFingerprint?: string; inputFingerprint?: string;
   attemptCount?: number; dispatchCount?: number; settlementCount?: number; modelSuccessCount?: number;
   auxiliaryDispatchCount?: number; unknownDispatchCount?: number; attempts?: OperationAttemptReconciliation[]; unknown: string[];
 }
@@ -126,9 +128,12 @@ function sourceFacts(input: { analysisId?: string; projectId: string; operationI
   if (!hasTable('analysis_runs') || !hasTable('analysis_tasks') || !hasTable('model_attempts')) {
     return { modelTaskIds: [`source:${analysisId}`], unknown: ['source_ledger_unavailable'] }
   }
-  const run = one<{ id: string; status: string; trace_context: string; prompt_version: string; schema_version: string; validator_version: string }>(
-    'SELECT id,status,trace_context,prompt_version,schema_version,validator_version FROM analysis_runs WHERE id=? AND project_id=?', analysisId, input.projectId)
+  const run = one<{ id: string; status: string; trace_context: string; prompt_version: string; schema_version: string; validator_version: string; source_revision_id: string; config_hash: string; parser_version: string }>(
+    'SELECT id,status,trace_context,prompt_version,schema_version,validator_version,source_revision_id,config_hash,parser_version FROM analysis_runs WHERE id=? AND project_id=?', analysisId, input.projectId)
   if (!run) return { modelTaskIds: [`source:${analysisId}`], unknown: ['source_run_not_persisted'] }
+  const revision = hasTable('source_revisions') ? one<{ content_hash: string }>('SELECT content_hash FROM source_revisions WHERE id=? AND project_id=?', run.source_revision_id, input.projectId) : undefined
+  const sourceFingerprint = safeFingerprint(revision?.content_hash)
+  const inputFingerprint = createHash('sha256').update(JSON.stringify([input.projectId, run.id, run.source_revision_id, run.config_hash, run.parser_version, run.prompt_version])).digest('hex')
   const trace = traceFrom(safeJson(run.trace_context))
   const tasks = all<{ id: string; task_key: string; status: string; trace_context: string }>('SELECT id,task_key,status,trace_context FROM analysis_tasks WHERE run_id=?', analysisId)
   const attempts = tasks.length ? all<{ id: string; status: string; trace_context: string; provider_request_id: string | null;
@@ -154,6 +159,7 @@ function sourceFacts(input: { analysisId?: string; projectId: string; operationI
   const contracts = [...new Set(attempts.map(item => safeOperationVersion(item.contract_version)).filter((item): item is string => !!item))]
   return { terminal, trace: trace || attemptTrace, modelTaskIds: [`source:${analysisId}`],
     resultCount: artifacts, reuseCount: reuse, ...(contracts.length === 1 ? { contractVersion: contracts[0] } : {}),
+    ...(sourceFingerprint ? { sourceFingerprint } : {}), inputFingerprint,
     validationVersion: safeOperationVersion(run.validator_version), attemptCount: attempts.length, dispatchCount: dispatch,
     settlementCount: settled, modelSuccessCount: success, auxiliaryDispatchCount: 0, unknownDispatchCount: unknownDispatch,
     attempts: attemptViews, unknown: providerRejected ? ['provider_rejected'] : [] }
@@ -164,7 +170,7 @@ function directorFacts(input: { taskId?: string; projectId: string; operationRes
     || safeOperationId((input.operationResult as { task_id?: unknown } | undefined)?.task_id)
   if (!taskId) return
   if (!hasTable('script_director_tasks')) return { modelTaskIds: [`director:${taskId}`], unknown: ['director_task_unavailable'] }
-  const task = one<{ id: string; status: string; snapshot: string }>('SELECT id,status,snapshot FROM script_director_tasks WHERE id=? AND project_id=?', taskId, input.projectId)
+  const task = one<{ id: string; status: string; snapshot: string; request_hash: string }>('SELECT id,status,snapshot,request_hash FROM script_director_tasks WHERE id=? AND project_id=?', taskId, input.projectId)
   if (!task) return { modelTaskIds: [`director:${taskId}`], unknown: ['director_task_not_persisted'] }
   const snapshot = safeJson(task.snapshot)
   const status = String(snapshot?.status || task.status)
@@ -173,10 +179,22 @@ function directorFacts(input: { taskId?: string; projectId: string; operationRes
   const done = events.find(event => event?.type === 'done')
   const classification = done?.classification_version
   const validationVersion = safeOperationVersion(typeof classification === 'number' ? String(classification) : classification)
-  const resultCount = businessResultCount(done) ?? checkpointResultCount(input.projectId, taskId)
+  const checkpoint = checkpointFacts(input.projectId, taskId)
+  const resultCount = businessResultCount(done) ?? checkpoint.resultCount
   const candidate = !!done && (businessResultCount(done) !== undefined || done.draft !== undefined || done.tool_draft !== undefined)
   return { terminal, ...(validationVersion ? { validationVersion } : {}), ...(resultCount !== undefined ? { resultCount } : {}),
+    ...(checkpoint.sourceFingerprint ? { sourceFingerprint: checkpoint.sourceFingerprint } : {}),
+    ...(safeFingerprint(task.request_hash) ? { inputFingerprint: safeFingerprint(task.request_hash) } : {}),
     modelTaskIds: [`director:${taskId}`], unknown: terminal === 'succeeded' ? [candidate ? 'candidate_ready' : 'reply_completed'] : [] }
+}
+
+function directorToolDraftFacts(correlationId: string, projectId: string): DomainFacts | undefined {
+  const draftId = /^director-draft:([^:]+):(?:commit|discard|view)$/.exec(correlationId)?.[1]
+  if (!draftId || !hasTable('script_tool_drafts')) return
+  const draft = one<{ payload: string }>('SELECT payload FROM script_tool_drafts WHERE project_id=? AND id=?', projectId, draftId)
+  const payload = safeJson(draft?.payload)
+  const sourceVersion = payload && typeof payload === 'object' ? (payload as { source_version?: unknown }).source_version : undefined
+  return { ...(safeFingerprint(sourceVersion) ? { sourceFingerprint: safeFingerprint(sourceVersion) } : {}), modelTaskIds: [], unknown: [] }
 }
 
 function storyboardFacts(input: { taskId?: string; projectId: string; requestIds?: string[]; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
@@ -200,6 +218,8 @@ function storyboardFacts(input: { taskId?: string; projectId: string; requestIds
   const terminal: OperationTerminalState | undefined = !snapshot ? undefined : statusTerminal(status)?.terminal || 'unknown'
   const resultObject = snapshot?.result && typeof snapshot.result === 'object' ? snapshot.result as Record<string, unknown> : undefined
   const scenes = Array.isArray(resultObject?.scenes) ? resultObject.scenes.length : undefined
+  const inputFingerprint = safeFingerprint(snapshot?.input_key)
+  const sourceFingerprint = safeFingerprint(snapshot?.source_signature) || safeFingerprint(resultObject?.source_signature)
   const modelTaskIds = id ? [`storyboard:${id}`] : []
   let trace: DomainFacts['trace']
   for (const modelTaskId of modelTaskIds) {
@@ -208,7 +228,9 @@ function storyboardFacts(input: { taskId?: string; projectId: string; requestIds
     trace = task ? traceFrom(safeJson(task.trace_context)) : undefined
     if (trace?.trace_id) break
   }
-  return { ...(terminal ? { terminal } : {}), trace, modelTaskIds, ...(scenes !== undefined ? { resultCount: scenes } : {}), unknown: snapshot ? [] : ['storyboard_snapshot_unknown'] }
+  return { ...(terminal ? { terminal } : {}), trace, modelTaskIds, ...(scenes !== undefined ? { resultCount: scenes } : {}),
+    ...(sourceFingerprint ? { sourceFingerprint } : {}), ...(inputFingerprint ? { inputFingerprint } : {}),
+    unknown: snapshot ? [] : ['storyboard_snapshot_unknown'] }
 }
 
 function canvasFacts(input: { runId?: string; projectId: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
@@ -217,16 +239,16 @@ function canvasFacts(input: { runId?: string; projectId: string; operationResult
   const runId = input.runId || safeOperationId(preparation?.run_id) || safeOperationId(input.operationResult?.run_id)
   if (!runId) return
   if (!hasTable('model_unit_checkpoints')) return { modelTaskIds: [], unknown: ['canvas_run_unavailable'] }
-  let status: string | undefined, resultCount: number | undefined
-  for (const rowValue of all<{ payload: string }>(`SELECT payload FROM model_unit_checkpoints WHERE project_id=? AND namespace LIKE 'canvas-preparation-runs:%'`, input.projectId)) {
+  let status: string | undefined, resultCount: number | undefined, inputFingerprint: string | undefined
+  for (const rowValue of all<{ payload: string; identity_hash: string }>(`SELECT payload,identity_hash FROM model_unit_checkpoints WHERE project_id=? AND namespace LIKE 'canvas-preparation-runs:%'`, input.projectId)) {
     const manifest = safeJson(rowValue.payload)?.steps as Record<string, unknown> | undefined
     const value = manifest && typeof manifest.manifest === 'object' ? (manifest.manifest as Record<string, unknown>).value as Record<string, unknown> | undefined : undefined
     const runs = Array.isArray(value?.runs) ? value!.runs as Array<Record<string, unknown>> : []
     const found = runs.find(item => item.id === runId)
-    if (found) { status = String(found.state || ''); const profiles = (found.plan as { profiles?: unknown[] } | undefined)?.profiles; resultCount = Array.isArray(profiles) ? profiles.length : undefined; break }
+    if (found) { status = String(found.state || ''); const profiles = (found.plan as { profiles?: unknown[] } | undefined)?.profiles; resultCount = Array.isArray(profiles) ? profiles.length : undefined; inputFingerprint = safeFingerprint(rowValue.identity_hash); break }
   }
   const terminal: OperationTerminalState | undefined = !status ? undefined : statusTerminal(status)?.terminal || 'unknown'
-  return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [],
+  return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), ...(inputFingerprint ? { inputFingerprint } : {}), modelTaskIds: [],
     unknown: status === 'unknown' ? ['unknown_delivery'] : status ? [] : ['canvas_run_not_persisted'] }
 }
 
@@ -313,7 +335,7 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   const storyboardId = businessIdFor('storyboard', identityRows, identityAliases, operationResult, business)
   const canvasId = businessIdFor('canvas', identityRows, identityAliases, operationResult, business)
   const domainFacts = resolved.domain === 'source' ? sourceFacts({ analysisId: sourceId, projectId: resolved.project_id, operationId: resolved.operation_id || undefined, operationResult })
-    : resolved.domain === 'director' && resolved.stage === 'director_tool_draft' ? undefined
+    : resolved.domain === 'director' && resolved.stage === 'director_tool_draft' ? directorToolDraftFacts(resolved.id, resolved.project_id)
       : resolved.domain === 'director' ? directorFacts({ taskId: directorId, projectId: resolved.project_id, operationResult })
       : resolved.domain === 'storyboard' ? storyboardFacts({ taskId: storyboardId, projectId: resolved.project_id, requestIds: aliases.filter(item => item.startsWith('request:')).map(item => item.slice(8)), operationResult })
         : resolved.domain === 'canvas' ? canvasFacts({ runId: canvasId, projectId: resolved.project_id, operationResult })
@@ -353,6 +375,8 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (trace.state === 'unknown' || trace.state === 'absent') unknown.push('trace_correlation_unknown')
   if (!resolved.contract_version && !domainFacts?.contractVersion) unknown.push('contract_version_unknown')
   if (!resolved.validation_version && !domainFacts?.validationVersion) unknown.push('validation_version_unknown')
+  if (!safeFingerprint(resolved.source_fingerprint) && !domainFacts?.sourceFingerprint) unknown.push('source_fingerprint_unknown')
+  if (!safeFingerprint(resolved.input_fingerprint) && !domainFacts?.inputFingerprint) unknown.push('input_fingerprint_unknown')
   if (resolved.environment === 'unknown') unknown.push('environment_unknown')
   if (resolved.build_version === 'unknown') unknown.push('build_version_unknown')
   if (legacy.count && !usesDomainAttempts) unknown.push('dispatch_evidence_missing')
@@ -363,13 +387,21 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   const modelSuccess = domainFacts?.modelSuccessCount ?? correlated.success
   const dispatch = domainFacts?.dispatchCount ?? correlated.dispatch
   const settlement = domainFacts?.settlementCount ?? correlated.settlement
+  let managedUnknownFacts: string[] = []
   if (domainFacts) {
     // Domain evidence and gaps belong to the persisted record as well as the
     // view. Only authoritative domain facts are written here; derived facts
     // such as environment/build/trace remain view-time so they can recover.
     const persistentDomainFacts = domainFacts.unknown.filter(fact => !/(?:_not_persisted|_unavailable|_snapshot_unknown)$/.test(fact))
+    managedUnknownFacts = [
+      ...(resolved.domain === 'source' && domainFacts.dispatchCount !== undefined ? ['provider_rejected', 'dispatch_evidence_missing'] : []),
+      ...(resolved.domain === 'director' && domainFacts.terminal !== undefined ? ['candidate_ready', 'reply_completed'] : []),
+      ...(resolved.domain === 'canvas' && domainFacts.terminal !== undefined ? ['unknown_delivery'] : []),
+      ...(domainFacts.resultCount !== undefined ? ['result_count_unknown'] : []),
+    ]
     recordOperationFacts(resolved.id, { contractVersion: domainFacts.contractVersion, validationVersion: domainFacts.validationVersion,
-      resultCount: domainFacts.resultCount, reuseCount: domainFacts.reuseCount,
+      sourceFingerprint: domainFacts.sourceFingerprint, inputFingerprint: domainFacts.inputFingerprint,
+      resultCount: domainFacts.resultCount, reuseCount: domainFacts.reuseCount, replaceUnknownFacts: managedUnknownFacts,
       unknownFacts: [...persistentDomainFacts, ...(domainFacts.unknownDispatchCount ? ['dispatch_evidence_missing'] : [])] })
     if (domainFacts.trace?.trace_id && resolved.trace_state !== 'present') {
       recordOperationTrace(resolved.id, { trace_state: 'present', trace_id: domainFacts.trace.trace_id, root_span_id: domainFacts.trace.root_span_id })
@@ -379,6 +411,8 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
     && (terminalSource === 'domain' || terminalSource === 'operation')) {
     recordOperationOutcome(resolved.id, { terminalState: terminal, termination, observedAt: Date.now(), allowTerminalChange: true, terminalSource })
   }
+  const persisted = row(resolved.id) || resolved
+  const visibleUnknown = mergeOperationFacts(persisted.unknown_facts, unknown.filter(fact => !managedUnknownFacts.includes(fact)))
   const effectiveOperationId = operation?.id || resolved.operation_id || undefined
   return { id: resolved.id, project_id: resolved.project_id, domain: resolved.domain, ...(resolved.parent_id ? { parent_id: resolved.parent_id } : {}),
     round_kind: resolved.round_kind, round_index: resolved.round_index, ...(resolved.round_key ? { round_key: resolved.round_key } : {}),
@@ -386,6 +420,8 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
     ...(modelTaskIds.length ? { model_task_id: modelTaskIds[0] } : {}), environment: resolved.environment, build_version: resolved.build_version,
     ...(resolved.contract_version || domainFacts?.contractVersion ? { contract_version: resolved.contract_version || domainFacts?.contractVersion } : {}),
     ...(resolved.validation_version || domainFacts?.validationVersion ? { validation_version: resolved.validation_version || domainFacts?.validationVersion } : {}),
+    ...(safeFingerprint(resolved.source_fingerprint || domainFacts?.sourceFingerprint) ? { source_fingerprint: safeFingerprint(resolved.source_fingerprint || domainFacts?.sourceFingerprint) } : {}),
+    ...(safeFingerprint(resolved.input_fingerprint || domainFacts?.inputFingerprint) ? { input_fingerprint: safeFingerprint(resolved.input_fingerprint || domainFacts?.inputFingerprint) } : {}),
     ...(resolved.stage ? { stage: resolved.stage } : {}), quota_source: resolved.quota_source, trace,
     terminal: { state: terminal, termination, source: terminalSource,
       business_success: terminal === 'succeeded' && resolved.confirmation_state !== 'failed' && resolved.persistence_state !== 'failed' },
@@ -396,8 +432,8 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
       unknown_dispatch_count: domainFacts?.unknownDispatchCount ?? legacy.attempts.filter(item => item.dispatch === 'unknown').length,
       legacy_attempt_count: legacy.count, legacy_settled_count: legacy.settled,
       result_count: Math.max(resolved.result_count, domainFacts?.resultCount || 0), reuse_count: Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0) },
-    attempts: allAttempts, links: operationCorrelationLinks(resolved.id), unknown_facts: mergeOperationFacts(unknown),
-    history_facts: mergeOperationFacts(resolved.historical_facts), created_at: resolved.created_at, updated_at: resolved.updated_at }
+    attempts: allAttempts, links: operationCorrelationLinks(resolved.id), unknown_facts: visibleUnknown,
+    history_facts: mergeOperationFacts(persisted.historical_facts), created_at: resolved.created_at, updated_at: persisted.updated_at }
 }
 
 export function operationCorrelationMetadataForTrace(value: string): OperationCorrelationMetadata | undefined {
@@ -406,7 +442,8 @@ export function operationCorrelationMetadataForTrace(value: string): OperationCo
   return correlationMetadata({ operation_id: result.id, parent_operation_id: result.parent_id, business_task_id: result.business_task_id,
     model_task_id: result.model_task_id, domain: result.domain, round_kind: result.round_kind, round_index: result.round_index,
     environment: result.environment, build_version: result.build_version, contract_version: result.contract_version,
-    validation_version: result.validation_version, stage: result.stage, quota_source: result.quota_source, trace_name: 'ai_operation',
+    validation_version: result.validation_version, source_fingerprint: result.source_fingerprint, input_fingerprint: result.input_fingerprint,
+    stage: result.stage, quota_source: result.quota_source, trace_name: 'ai_operation',
     trace_state: result.trace.state, trace_reason: result.trace.reason, trace_id: result.trace.trace_id, root_span_id: result.trace.root_span_id,
     terminal_state: result.terminal.state, termination: result.terminal.termination, confirmation_state: result.confirmation,
     persistence_state: result.persistence, business_success: result.terminal.business_success, result_count: result.model.result_count,
@@ -557,6 +594,17 @@ function payloadVersion(value: unknown): string | undefined {
   return safeOperationVersion(typeof value === 'number' ? String(value) : value)
 }
 
+function payloadReuse(payload: Record<string, unknown>): number | undefined {
+  const explicit = safeOperationCount(payload.reuse_count)
+  if (explicit !== undefined) return explicit
+  return payload.replayed === true || payload.cache_hit === true || payload.local_reuse === true ? 1 : undefined
+}
+
+function expectsResultCount(route: string): boolean {
+  const path = route.split('?')[0] || ''
+  return /\/script\/storyboard\/(?:plan|review|repair)$/.test(path) || /\/storyboard\/clip\/(?:plan|review)$/.test(path)
+}
+
 function businessResultCount(payload: Record<string, unknown> | undefined): number | undefined {
   if (!payload) return
   const nested = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : undefined
@@ -568,18 +616,18 @@ function businessResultCount(payload: Record<string, unknown> | undefined): numb
 }
 
 /** Count distinct candidate documents kept in the project generation
- * checkpoint for this task. Accepted formal artifacts are never counted here. */
-function checkpointResultCount(projectId: string, taskId: string): number | undefined {
-  if (!hasTable('script_generation_checkpoints')) return
+ * checkpoint for this task and expose the checkpoint's source fingerprint.
+ * Accepted formal artifacts are never counted here. */
+function checkpointFacts(projectId: string, taskId: string): { resultCount?: number; sourceFingerprint?: string } {
+  if (!hasTable('script_generation_checkpoints')) return {}
   const row = one<{ payload: string }>('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', projectId)
   const state = safeJson(row?.payload)
   const steps = state?.steps && typeof state.steps === 'object' ? state.steps as Record<string, { value?: unknown }> : undefined
-  if (!steps) return
-  const source = steps['progress:source']?.value
-  const sourceTask = source && typeof source === 'object' ? (source as { task_id?: unknown }).task_id : undefined
+  if (!steps) return {}
+  const source = steps['progress:source']?.value as { task_id?: unknown; source_version?: unknown } | undefined
   // The checkpoint must be bound to this exact durable task. Historical
-  // checkpoints without a task id cannot prove this round's candidate count.
-  if (typeof sourceTask !== 'string' || sourceTask !== taskId) return
+  // checkpoints without a task id cannot prove this round's facts.
+  if (!source || typeof source.task_id !== 'string' || source.task_id !== taskId) return {}
   const documents = new Set<string>()
   for (const [key, entry] of Object.entries(steps)) {
     if (key !== 'draft' && key !== 'draft:whole' && !/^work:(?:document:)?[^/]+\/draft$/.test(key)) continue
@@ -591,7 +639,8 @@ function checkpointResultCount(projectId: string, taskId: string): number | unde
       if (typeof item.artifact_type === 'string') documents.add(`${item.artifact_type}:${safeOperationCount(item.episode_number) || 0}`)
     }
   }
-  return documents.size || undefined
+  const sourceFingerprint = safeFingerprint(source.source_version)
+  return { ...(documents.size ? { resultCount: documents.size } : {}), ...(sourceFingerprint ? { sourceFingerprint } : {}) }
 }
 
 function stableCanvasKey(keys: StableKeys): string | undefined {
@@ -918,18 +967,25 @@ export function registerOperationCorrelation(app: FastifyInstance) {
             : parsed.saved === true || parsed.committed === true ? 'saved'
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.persistence_state
           const receiptResultCount = businessResultCount(parsed)
+          const resultCountUnknown = receiptResultCount === undefined && expectsResultCount(request.routeOptions.url || request.url)
+          const reuseCount = payloadReuse(parsed)
+          const replayed = parsed.replayed === true || parsed.cache_hit === true || parsed.local_reuse === true
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
+          if (receiptResultCount !== undefined) recordOperationFacts(target.id, { replaceUnknownFacts: ['result_count_unknown'] })
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
             observedAt: requestStartedAt.get(request),
             allowTerminalChange: semantics.allowTerminalChange || (outcome.terminal === 'succeeded' && (writeReceipt || isActionOnlyRoute(request.routeOptions.url || request.url))),
             propagate,
-            ...(outcome.unknownFacts?.length ? { unknownFacts: outcome.unknownFacts } : {}),
+            unknownFacts: [...(outcome.unknownFacts || []), ...(resultCountUnknown ? ['result_count_unknown'] : [])],
             ...(confirmation !== target.confirmation_state ? { confirmation } : {}),
             ...(persistence !== target.persistence_state ? { persistence } : {}),
-            ...(writeFailure ? { historicalFacts: ['write_failed'] } : {}),
+            historicalFacts: [
+              ...(writeFailure ? ['write_failed'] : []),
+              ...(replayed ? [writeReceipt ? 'write_replayed' : 'result_reused'] : []),
+            ],
             ...(receiptResultCount !== undefined ? { resultCount: receiptResultCount } : {}),
             ...(payloadVersion(parsed.classification_version) ? { validationVersion: payloadVersion(parsed.classification_version) } : {}),
-            ...(safeOperationCount(parsed.reuse_count) !== undefined ? { reuseCount: parsed.reuse_count } : {}) })
+            ...(reuseCount !== undefined ? { reuseCount } : {}) })
         }
       }
     })

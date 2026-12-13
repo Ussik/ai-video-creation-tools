@@ -4,7 +4,7 @@ import {
   mergeOperationFacts, operationConfirmationStates, operationDeliveries, operationEnvironment, operationEnvironments,
   operationFailureCodes, operationPersistenceStates, operationQuotaSources, operationRoundKinds, operationTerminalMap,
   operationTraceReasons,
-  operationTerminalStates, operationTerminations, safeOperationCode, safeOperationCount, safeOperationFacts, safeOperationId,
+  operationTerminalStates, operationTerminations, safeFingerprint, safeOperationCode, safeOperationCount, safeOperationFacts, safeOperationId,
   safeOperationStage, safeOperationVersion,
   type OperationConfirmationState, type OperationCorrelationMetadata, type OperationDomain, type OperationEnvironment,
   type OperationPersistenceState, type OperationQuotaSource, type OperationRoundKind, type OperationTerminalState,
@@ -17,7 +17,8 @@ export type OperationCorrelationRow = {
   id: string; project_id: string; domain: OperationDomain; parent_id: string | null; round_kind: OperationRoundKind;
   round_index: number; round_key: string | null; operation_id: string | null; business_task_id: string | null;
   model_task_id: string | null; stage: string | null; environment: OperationEnvironment; build_version: string;
-  contract_version: string | null; validation_version: string | null; quota_source: OperationQuotaSource;
+  contract_version: string | null; validation_version: string | null; source_fingerprint: string | null; input_fingerprint: string | null;
+  quota_source: OperationQuotaSource;
   trace_name: string; trace_state: OperationTraceState; trace_reason: string | null; trace_id: string | null; root_span_id: string | null;
   confirmation_state: OperationConfirmationState; persistence_state: OperationPersistenceState;
   terminal_state: OperationTerminalState; termination: OperationTermination; terminal_source: OperationTerminalSource;
@@ -79,7 +80,7 @@ export function initOperationCorrelation() {
     domain TEXT NOT NULL, parent_id TEXT, round_kind TEXT NOT NULL, round_index INTEGER NOT NULL DEFAULT 0,
     round_key TEXT, operation_id TEXT, business_task_id TEXT, model_task_id TEXT, stage TEXT,
     environment TEXT NOT NULL, build_version TEXT NOT NULL, contract_version TEXT, validation_version TEXT,
-    quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown', trace_reason TEXT,
+    source_fingerprint TEXT, input_fingerprint TEXT, quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown', trace_reason TEXT,
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
     termination TEXT NOT NULL DEFAULT 'unknown', terminal_source TEXT NOT NULL DEFAULT 'correlation',
@@ -109,6 +110,8 @@ export function initOperationCorrelation() {
     alias TEXT PRIMARY KEY, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_aliases_target ON operation_correlation_aliases(correlation_id);`)
     const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'source_fingerprint')) db.exec('ALTER TABLE operation_correlations ADD COLUMN source_fingerprint TEXT')
+    if (!columns.some(column => column.name === 'input_fingerprint')) db.exec('ALTER TABLE operation_correlations ADD COLUMN input_fingerprint TEXT')
     if (!columns.some(column => column.name === 'terminal_source')) db.exec("ALTER TABLE operation_correlations ADD COLUMN terminal_source TEXT NOT NULL DEFAULT 'correlation'")
     if (!columns.some(column => column.name === 'terminal_at')) db.exec('ALTER TABLE operation_correlations ADD COLUMN terminal_at INTEGER NOT NULL DEFAULT 0')
     if (!columns.some(column => column.name === 'http_accepted')) db.exec('ALTER TABLE operation_correlations ADD COLUMN http_accepted INTEGER NOT NULL DEFAULT 0')
@@ -198,16 +201,16 @@ export function beginBusinessOperation(input: BeginOperationInput, meta?: { crea
   const stamp = now()
   db.prepare(`INSERT INTO operation_correlations
     (id,project_id,domain,parent_id,round_kind,round_index,round_key,operation_id,business_task_id,model_task_id,stage,
-     environment,build_version,contract_version,validation_version,quota_source,trace_name,trace_state,
+     environment,build_version,contract_version,validation_version,source_fingerprint,input_fingerprint,quota_source,trace_name,trace_state,
      confirmation_state,persistence_state,terminal_state,termination,terminal_source,terminal_at,result_count,reuse_count,
      http_accepted,model_expected,unknown_facts,historical_facts,runtime_id,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown','correlation',0,0,0,?,?,?,'[]',?,?,?)`)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown','correlation',0,0,0,?,?,?,'[]',?,?,?)`)
     .run(id, input.projectId, input.domain, parent?.id || safeOperationId(input.parentId) || null, roundKind, roundIndex,
       safeOperationId(input.roundKey) || null, crossProject ? null : safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
       safeOperationId(input.modelTaskId) || null, safeOperationStage(input.stage) || null,
       operationEnvironments.includes(input.environment as OperationEnvironment) ? input.environment : operationEnvironment(),
       safeOperationVersion(input.buildVersion) || buildVersion(),
-      safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
+      safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null, null, null,
       operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : 'unknown',
       input.httpAccepted === true ? 1 : 0, input.modelExpected === false ? 0 : 1, JSON.stringify(safeOperationFacts(input.unknownFacts)), runtimeId, stamp, stamp)
   if (parent && id !== parent.id) db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)')
@@ -374,8 +377,9 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
         || ['failed', 'cancelled'].includes(terminal) && !['succeeded', 'failed', 'cancelled'].includes(parent.terminal_state))
       if (parentReplace) {
         const parentAt = parent.terminal_state === terminal ? parent.terminal_at : observedAt
-        db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_at=?,stage=coalesce(?,stage),result_count=max(result_count,?),
-          reuse_count=max(reuse_count,?),unknown_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, parentAt, safeOperationStage(input.stage) || null,
+        const parentSource = input.terminalSource || 'correlation'
+        db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_source=?,terminal_at=?,stage=coalesce(?,stage),result_count=max(result_count,?),
+          reuse_count=max(reuse_count,?),unknown_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, parentSource, parentAt, safeOperationStage(input.stage) || null,
           safeOperationCount(input.resultCount) ?? 0, safeOperationCount(input.reuseCount) ?? 0,
           JSON.stringify(mergeOperationFacts(parent.unknown_facts, facts)), now(), parent.id)
       } else db.prepare('UPDATE operation_correlations SET unknown_facts=?,updated_at=? WHERE id=?')
@@ -390,17 +394,24 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
  * counts and evidence gaps as the first reconciliation view. */
 export function recordOperationFacts(correlationId: string | undefined, input: {
   contractVersion?: string; validationVersion?: string; resultCount?: unknown; reuseCount?: unknown;
-  unknownFacts?: readonly string[]; historicalFacts?: readonly string[]
+  sourceFingerprint?: string; inputFingerprint?: string;
+  unknownFacts?: readonly string[]; replaceUnknownFacts?: readonly string[]; historicalFacts?: readonly string[]
 }): void {
   initOperationCorrelation()
   if (!tablesAvailable) return
   const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   if (!resolved) return
-  const facts = mergeOperationFacts(resolved.unknown_facts, input.unknownFacts)
-  const history = mergeOperationFacts(resolved.historical_facts, input.historicalFacts)
+  const previous = mergeOperationFacts(resolved.unknown_facts)
+  const replace = new Set(safeOperationFacts(input.replaceUnknownFacts))
+  const desired = new Set(safeOperationFacts(input.unknownFacts))
+  const resolvedFacts = previous.filter(fact => replace.has(fact) && !desired.has(fact)).map(fact => `${fact}_resolved`)
+  const facts = mergeOperationFacts(previous.filter(fact => !replace.has(fact)), input.unknownFacts)
+  const history = mergeOperationFacts(resolved.historical_facts, input.historicalFacts, resolvedFacts)
   db.prepare(`UPDATE operation_correlations SET contract_version=coalesce(contract_version,?),validation_version=coalesce(validation_version,?),
+    source_fingerprint=coalesce(source_fingerprint,?),input_fingerprint=coalesce(input_fingerprint,?),
     result_count=max(result_count,?),reuse_count=max(reuse_count,?),unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`)
     .run(safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
+      safeFingerprint(input.sourceFingerprint) || null, safeFingerprint(input.inputFingerprint) || null,
       safeOperationCount(input.resultCount) ?? 0, safeOperationCount(input.reuseCount) ?? 0,
       JSON.stringify(facts), JSON.stringify(history), now(), resolved.id)
 }

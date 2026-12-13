@@ -495,6 +495,8 @@ test('durable director stream viewer disconnect reconciles from the task instead
   const view = reconcileOperationCorrelation(`director:${taskId}`)!
   assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
   assert.equal(view.model.result_count, 9)
+  assert.match(view.input_fingerprint || '', /^[a-f0-9]{64}$/)
+  assert.equal(view.unknown_facts.includes('input_fingerprint_unknown'), false)
   assert.equal(operationCorrelationMetadataForTrace(`director:${taskId}`)!.result_count, 9)
   assert.equal(view.unknown_facts.includes('stream_terminal_unobserved'), false)
   assert.ok(view.history_facts.includes('stream_view_disconnected'))

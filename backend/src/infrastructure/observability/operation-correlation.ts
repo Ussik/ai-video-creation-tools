@@ -45,6 +45,8 @@ export type OperationCorrelationMetadata = Readonly<{
   build_version?: string
   contract_version?: string
   validation_version?: string
+  source_fingerprint?: string
+  input_fingerprint?: string
   stage?: string
   quota_source?: OperationQuotaSource
   trace_name?: string
@@ -76,6 +78,9 @@ export const safeOperationId = (value: unknown): string | undefined =>
 
 export const safeOperationVersion = (value: unknown): string | undefined =>
   typeof value === 'string' && version.test(value) ? value : undefined
+
+export const safeFingerprint = (value: unknown): string | undefined =>
+  typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : undefined
 
 export const safeOperationStage = (value: unknown): string | undefined =>
   typeof value === 'string' && stageName.test(value) ? value : undefined
@@ -116,9 +121,13 @@ export function correlationMetadata(value: Partial<OperationCorrelationMetadata>
   const buildVersion = safeOperationVersion(value.build_version)
   const contractVersion = safeOperationVersion(value.contract_version)
   const validationVersion = safeOperationVersion(value.validation_version)
+  const sourceFingerprint = safeFingerprint(value.source_fingerprint)
+  const inputFingerprint = safeFingerprint(value.input_fingerprint)
   if (buildVersion) result.build_version = buildVersion
   if (contractVersion) result.contract_version = contractVersion
   if (validationVersion) result.validation_version = validationVersion
+  if (sourceFingerprint) result.source_fingerprint = sourceFingerprint
+  if (inputFingerprint) result.input_fingerprint = inputFingerprint
   const stage = safeOperationStage(value.stage)
   if (stage) result.stage = stage
   if (operationQuotaSources.includes(value.quota_source as OperationQuotaSource)) result.quota_source = value.quota_source

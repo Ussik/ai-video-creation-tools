@@ -182,7 +182,7 @@ export function createModelRequestObservation(options: ObservationOptions, trace
     quietTrace(() => {
       const metadata = correlationForTrace()
       let finalized = false
-      const finalize = (timedOut = false, alignBusiness = false) => {
+      const finalize = (timedOut = false) => {
         if (finalized) return; finalized = true
         quietTrace(() => {
           const latest = correlationForTrace()
@@ -190,11 +190,12 @@ export function createModelRequestObservation(options: ObservationOptions, trace
             ? { ...latest, terminal_state: 'unknown' as const, termination: 'unknown' as const, business_success: false,
               unknown_facts: [...(latest.unknown_facts || []), 'terminal_export_timeout'] }
             : latest
-          // The durable ai_operation root is the business root. A persisted
-          // task failure/cancel/interruption must not export as a model success.
+          // The ai_operation root is the business root, for both synchronous
+          // and durable requests. HTTP/model success cannot turn a failed,
+          // partial, cancelled or unknown business result into a green root.
           const businessState = finalMetadata?.terminal_state === 'cancelled' ? 'cancelled' as const
             : finalMetadata?.terminal_state && finalMetadata.terminal_state !== 'succeeded' ? 'failed' as const : next
-          trace?.finish(alignBusiness ? businessState : next, finalMetadata); persistTrace()
+          trace?.finish(businessState, finalMetadata); persistTrace()
         })
       }
       if (correlationId && trace && metadata?.terminal_state === 'running' && operationCorrelationHttpAccepted(correlationId)) {
@@ -208,11 +209,11 @@ export function createModelRequestObservation(options: ObservationOptions, trace
         const deadline = Date.now() + 10 * 60_000
         timer = setInterval(() => {
           const latest = correlationForTrace()
-          if (latest?.terminal_state && latest.terminal_state !== 'running') { stop(); finalize(false, true) }
-          else if (Date.now() >= deadline) { stop(); finalize(true, true) }
+          if (latest?.terminal_state && latest.terminal_state !== 'running') { stop(); finalize() }
+          else if (Date.now() >= deadline) { stop(); finalize(true) }
         }, 2_000)
         timer.unref()
-        off = onOperationTerminal(correlationId, () => { stop(); finalize(false, true) })
+        off = onOperationTerminal(correlationId, () => { stop(); finalize() })
       } else finalize()
     })
     closed = true
