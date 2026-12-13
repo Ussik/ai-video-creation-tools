@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1366,19 +1367,31 @@ test('both independent review routes map their top-level conclusion to the busin
   }
 })
 
-test('source prepare reused responses record local reuse without inventing a dispatch or model success', async () => {
+test('source prepare counts actual local validation work, not its idempotent receipt', async () => {
   const app = Fastify(); registerOperationCorrelation(app)
   const p = project('原稿准备复用项目')
-  app.post('/api/projects/:id/script/source/analysis/request-recovery/prepare', async () => ({ reused: true, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
+  let reused = false, localTasks = 1
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/prepare', async () => ({ reused,
+    recovery: { outcome: 'completed', model_requests_started: false },
+    analysis: { status: 'ready', ...(localTasks ? { local_validation: { reused_tasks: localTasks } } : {}) } }))
   app.post('/api/projects/:id/script/source/analysis/request-recovery/reconcile', async () => ({ reused: false, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
   try {
-    const reused = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/prepare`, headers: { 'x-ai-operation-id': 'source-prepare-reused' }, payload: {} })
-    assert.equal(reused.statusCode, 200)
+    const first = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/prepare`, headers: { 'x-ai-operation-id': 'source-prepare-reused' }, payload: {} })
+    assert.equal(first.statusCode, 200)
     const reusedView = reconcileOperationCorrelation('source-prepare-reused')!
     assert.equal(reusedView.terminal.state, 'succeeded'); assert.equal(reusedView.model.reuse_count, 1)
     assert.equal(reusedView.model.dispatch_count, 0); assert.equal(reusedView.model.model_success_count, 0)
     assert.equal(reusedView.unknown_facts.includes('zero_dispatch_success'), false)
-    assert.ok(reusedView.history_facts.includes('result_reused'))
+    assert.ok(reusedView.history_facts.includes('local_validation_reused'))
+    assert.equal(reusedView.history_facts.includes('idempotent_receipt'), false)
+    assert.equal((db.prepare('SELECT model_expected FROM operation_correlations WHERE id=?').get(reusedView.id) as { model_expected: number }).model_expected, 0)
+    reused = true
+    const repeated = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/prepare`, headers: { 'x-ai-operation-id': 'source-prepare-reused' }, payload: {} })
+    assert.equal(repeated.statusCode, 200)
+    const repeatedView = reconcileOperationCorrelation('source-prepare-reused')!
+    assert.equal(repeatedView.model.reuse_count, 1, 'an idempotent receipt adds no new local work')
+    assert.ok(repeatedView.history_facts.includes('idempotent_receipt'))
+    assert.equal(repeatedView.history_facts.filter(fact => fact === 'local_validation_reused').length, 1)
     const fresh = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/reconcile`, headers: { 'x-ai-operation-id': 'source-prepare-fresh' }, payload: {} })
     assert.equal(fresh.statusCode, 200)
     const freshView = reconcileOperationCorrelation('source-prepare-fresh')!
@@ -1455,12 +1468,12 @@ test('clip plan, commit and canvas are linked through the clip identity without 
     const planId = 'clip-plan-op'
     assert.equal(reconcileOperationCorrelation(planId)!.terminal.state, 'succeeded')
     const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': 'clip-commit-op' },
-      payload: { request_id: clip, signature: 'a'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '保持原文动作', shots: [{ id: 'one' }] } })
+      payload: { request_id: clip, plan_operation_id: planId, signature: 'a'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '保持原文动作', shots: [{ id: 'one' }] } })
     assert.equal(commit.statusCode, 200)
     const commitView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:commit')!
     assert.equal(commitView.terminal.state, 'succeeded'); assert.equal(commitView.confirmation, 'confirmed'); assert.equal(commitView.persistence, 'saved')
     assert.equal(commitView.model.result_count, 1)
-    assert.ok(commitView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === planId))
+    assert.ok(commitView.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === planId))
     const canvas = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/canvas`, headers: { 'x-ai-operation-id': 'clip-canvas-op' }, payload: { design_id: clip } })
     assert.equal(canvas.statusCode, 200)
     const canvasView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:canvas')!
@@ -1541,6 +1554,13 @@ test('build version uses injected build identity and package version is a separa
     const row = db.prepare('SELECT build_version,package_version FROM operation_correlations WHERE id=?').get(built.id) as { build_version: string; package_version: string }
     assert.equal(row.build_version, 'build-2026-12-14'); assert.equal(row.package_version, '0.1.0')
     assert.equal(reconcileOperationCorrelation(built.id)!.package_version, '0.1.0')
+    assert.equal(reconcileOperationCorrelation(built.id)!.unknown_facts.includes('package_version_unknown'), false)
+    delete process.env.npm_package_version
+    const missingPackage = beginBusinessOperation({ id: 'package-version-unknown', projectId: p, domain: 'other' })!
+    const missingView = reconcileOperationCorrelation(missingPackage.id)!
+    assert.equal(missingView.package_version, undefined)
+    assert.ok(missingView.unknown_facts.includes('package_version_unknown'))
+    assert.ok(operationCorrelationMetadataForTrace(missingPackage.id)!.unknown_facts?.includes('package_version_unknown'))
     delete process.env.VIDEO_STUDIO_BUILD_VERSION; delete process.env.BUILD_VERSION
     const unknown = beginBusinessOperation({ id: 'build-version-unknown', projectId: p, domain: 'other' })!
     assert.equal((db.prepare('SELECT build_version FROM operation_correlations WHERE id=?').get(unknown.id) as { build_version: string }).build_version, 'unknown')
@@ -1601,8 +1621,8 @@ test('two clip plans with different instructions do not cross-link when committe
   const p = project('片段乱序项目')
   app.post('/api/projects/:id/storyboard/clip/plan', async request => {
     const body = request.body as { signature: string; source_text: string; total_duration: number; instructions: string }
-    return { directing_review: { status: 'passed' }, signature: body.signature, source_text: body.source_text,
-      total_duration: body.total_duration, instructions: body.instructions, shots: [{ id: body.instructions }] }
+    return { plan_operation_id: request.headers['x-ai-operation-id'], directing_review: { status: 'passed' }, signature: body.signature,
+      source_text: body.source_text, total_duration: body.total_duration, instructions: body.instructions, shots: [{ id: body.instructions }] }
   })
   app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
   const base = { signature: 'b'.repeat(64), source_text: '同一片段原文', total_duration: 10 }
@@ -1612,17 +1632,17 @@ test('two clip plans with different instructions do not cross-link when committe
         payload: { ...base, instructions } })
       assert.equal(response.statusCode, 200)
     }
-    for (const [design, instructions] of [['design-b', '动作乙'], ['design-a', '动作甲']] as const) {
+    for (const [design, instructions, planOperation] of [['design-b', '动作乙', 'clip-plan-b'], ['design-a', '动作甲', 'clip-plan-a']] as const) {
       const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': `clip-commit-${design}` },
-        payload: { ...base, request_id: design, instructions, shots: [{ id: 'one' }] } })
+        payload: { ...base, request_id: design, plan_operation_id: planOperation, instructions, shots: [{ id: 'one' }] } })
       assert.equal(response.statusCode, 200)
     }
     const commitB = reconcileOperationCorrelation('storyboard-clip:design-b:commit')!
     const commitA = reconcileOperationCorrelation('storyboard-clip:design-a:commit')!
-    assert.ok(commitB.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-b'))
-    assert.equal(commitB.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-a'), false)
-    assert.ok(commitA.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-a'))
-    assert.equal(commitA.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-b'), false)
+    assert.ok(commitB.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === 'clip-plan-b'))
+    assert.equal(commitB.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === 'clip-plan-a'), false)
+    assert.ok(commitA.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === 'clip-plan-a'))
+    assert.equal(commitA.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === 'clip-plan-b'), false)
   } finally { await app.close() }
 })
 
@@ -1646,10 +1666,13 @@ test('a rejected plan does not become a candidate source for a later commit', as
   } finally { await app.close() }
 })
 
-test('source reconcile reused responses record reconcile reuse exactly once without model success', async () => {
+test('source reconcile records saved-answer reuse once and a repeat receipt adds nothing', async () => {
   const app = Fastify(); registerOperationCorrelation(app)
   const p = project('原稿对账复用项目')
-  app.post('/api/projects/:id/script/source/analysis/request-recovery/reconcile', async () => ({ reused: true, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
+  let reused = false
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/reconcile', async () => ({ reused,
+    recovery: { outcome: 'completed', model_requests_started: false },
+    analysis: { status: 'ready', local_validation: { reused_tasks: 1 } } }))
   try {
     const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/reconcile`, headers: { 'x-ai-operation-id': 'source-reconcile-reused' }, payload: {} })
     assert.equal(response.statusCode, 200)
@@ -1657,10 +1680,14 @@ test('source reconcile reused responses record reconcile reuse exactly once with
     assert.equal(first.terminal.state, 'succeeded'); assert.equal(first.model.reuse_count, 1)
     assert.equal(first.model.dispatch_count, 0); assert.equal(first.model.model_success_count, 0)
     assert.equal(first.unknown_facts.includes('zero_dispatch_success'), false)
-    assert.ok(first.history_facts.includes('reconcile_reused'))
+    assert.ok(first.history_facts.includes('local_validation_reused'))
+    reused = true
+    const repeated = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/reconcile`, headers: { 'x-ai-operation-id': 'source-reconcile-reused' }, payload: {} })
+    assert.equal(repeated.statusCode, 200)
     const second = reconcileOperationCorrelation('source-reconcile-reused')!
     assert.equal(second.model.reuse_count, 1)
-    assert.equal(second.history_facts.filter(fact => fact === 'reconcile_reused').length, 1)
+    assert.equal(second.history_facts.filter(fact => fact === 'local_validation_reused').length, 1)
+    assert.ok(second.history_facts.includes('idempotent_receipt'))
   } finally { await app.close() }
 })
 
@@ -1676,6 +1703,122 @@ test('a rejected clip plan is not linked as a candidate source', async () => {
       payload: { ...base, request_id: 'design-after-reject', shots: [{ id: 'one' }] } })
     assert.equal(commit.statusCode, 200)
     const commitView = reconcileOperationCorrelation('storyboard-clip:design-after-reject:commit')!
-    assert.equal(commitView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'rejected-clip-plan'), false)
+    assert.equal(commitView.links.some(link => link.kind === 'storyboard_clip_adopt' && link.to_id === 'rejected-clip-plan'), false)
+  } finally { await app.close() }
+})
+
+test('saved-answer replay attempts are local reuse, never dispatch, settlement or model success', () => {
+  const p = project('来源重放项目'), stamp = now(), runId = 'source-replay-run'
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-replay-revision', p, '{}', '正文', 'a'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'source-replay-revision', '{}', 'cfg', 'v1', 'p', 's', 'v', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'completed','{}',?,?)`).run('source-replay-task', runId, 'story:replay', '{}', stamp, stamp)
+  const attempt = (id: string, no: number, provider: string | null, context: Record<string, unknown>) =>
+    db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,delivery,trace_context,created_at,updated_at)
+      VALUES (?,?,?,?,?,'model','contract-v1',?,'completed','completed',?,?,?)`)
+      .run(id, 'source-replay-task', no, '{}', `hash-${id}`, provider, JSON.stringify(context), stamp, stamp)
+  attempt('source-replay-original', 1, 'upstream-original', {})
+  const flags = ['local_replay', 'replay', 'legacy_checkpoint_replay', 'local_projection', 'completed_request_read']
+  flags.forEach((flag, index) => attempt(`source-replay-${flag}`, index + 2, null, { [flag]: true }))
+  const root = beginBusinessOperation({ id: 'source-replay-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.source, 'domain')
+  assert.equal(view.model.dispatch_count, 1, 'the genuinely dispatched original keeps its remote fact')
+  assert.equal(view.model.settlement_count, 1)
+  assert.equal(view.model.model_success_count, 1)
+  assert.equal(view.model.reuse_count, flags.length)
+  assert.equal(view.attempts.filter(item => item.result_reused).length, flags.length)
+  for (const item of view.attempts.filter(item => item.result_reused)) {
+    assert.equal(item.dispatch, 'not_dispatched'); assert.equal(item.settlement, 'unknown'); assert.equal(item.model_success, false)
+  }
+  assert.equal(view.unknown_facts.includes('zero_dispatch_success'), false)
+  const exported = operationCorrelationMetadataForTrace(root.id)!
+  assert.equal(exported.model_dispatch_count, 1); assert.equal(exported.model_settlement_count, 1)
+  assert.equal(exported.model_success_count, 1); assert.equal(exported.reuse_count, flags.length)
+  const stored = db.prepare('SELECT reuse_count,terminal_source FROM operation_correlations WHERE id=?').get(root.id) as { reuse_count: number; terminal_source: string }
+  assert.equal(stored.reuse_count, flags.length); assert.equal(stored.terminal_source, 'domain')
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root.id)
+  assert.deepEqual(reconcileOperationCorrelation(root.id)!.model, view.model, 'a restart adds no dispatch or reuse')
+})
+
+test('a ready run with only a replay attempt is business success with reuse and no model success', () => {
+  const p = project('仅有重放项目'), stamp = now(), runId = 'source-replay-only-run'
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-replay-only-revision', p, '{}', '正文', 'b'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'source-replay-only-revision', '{}', 'cfg', 'v1', 'p', 's', 'v', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'completed','{}',?,?)`).run('source-replay-only-task', runId, 'story:replay', '{}', stamp, stamp)
+  db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,1,'{}','hash','model','contract-v1',NULL,'completed','completed',?,?,?)`)
+    .run('source-replay-only-attempt', 'source-replay-only-task', JSON.stringify({ local_replay: true }), stamp, stamp)
+  const root = beginBusinessOperation({ id: 'source-replay-only-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'succeeded')
+  assert.equal(view.model.dispatch_count, 0); assert.equal(view.model.settlement_count, 0)
+  assert.equal(view.model.model_success_count, 0); assert.equal(view.model.reuse_count, 1)
+  assert.equal(view.unknown_facts.includes('zero_dispatch_success'), false)
+  assert.equal(operationCorrelationMetadataForTrace(root.id)!.model_success_count, 0)
+})
+
+test('a completed synchronous 2xx without a recognizable terminal records the missing evidence', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('无终态回执项目')
+  app.post('/api/projects/:id/script/storyboard/plan', async () => ({ accepted: true }))
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/plan`, headers: { 'x-ai-operation-id': 'no-terminal-receipt' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    const view = reconcileOperationCorrelation('no-terminal-receipt')!
+    assert.equal(view.terminal.state, 'running')
+    assert.ok(view.unknown_facts.includes('terminal_unobserved'))
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'no-terminal-receipt')
+    const restarted = reconcileOperationCorrelation('no-terminal-receipt')!
+    assert.equal(restarted.terminal.state, 'interrupted')
+    assert.ok(restarted.unknown_facts.includes('terminal_unobserved'))
+    assert.ok(restarted.unknown_facts.includes('restart_unknown_outcome'))
+  } finally { await app.close() }
+})
+
+test('a durable director snapshot terminal records the domain as its terminal source', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('导演终态来源项目'), taskId = 'director-domain-source'
+  directorTask(p, taskId, 'succeeded')
+  app.post('/api/projects/:id/script/director/tasks/:taskId/continue', async () => ({ status: 'running' }))
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tasks/${taskId}/continue`,
+      headers: { 'x-ai-operation-id': 'director-domain-source-op' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    const view = reconcileOperationCorrelation(`director:${taskId}`)!
+    assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.source, 'domain')
+  } finally { await app.close() }
+})
+
+test('a duplicated candidate identity is ambiguous instead of linking by guess', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('片段歧义项目')
+  app.post('/api/projects/:id/storyboard/clip/plan', async request => ({ plan_operation_id: request.headers['x-ai-operation-id'],
+    directing_review: { status: 'passed' }, signature: 'e'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '动作', shots: [{ id: 'one' }] }))
+  app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }] }))
+  const commit = (design: string) => app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': `commit-${design}` },
+    payload: { request_id: design, plan_operation_id: 'ambiguous-plan', signature: 'e'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '动作', shots: [{ id: 'one' }] } })
+  try {
+    assert.equal((await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'ambiguous-plan' }, payload: {} })).statusCode, 200)
+    const copy = beginBusinessOperation({ id: 'ambiguous-plan-copy', projectId: p, domain: 'storyboard' })!
+    db.prepare('INSERT INTO operation_correlation_keys (project_id,correlation_id,kind,key_hash,created_at) VALUES (?,?,?,?,?)')
+      .run(p, copy.id, 'storyboard_clip_plan', createHash('sha256').update('ambiguous-plan').digest('hex'), now())
+    assert.equal((await commit('ambiguous-design')).statusCode, 200)
+    const ambiguous = reconcileOperationCorrelation('storyboard-clip:ambiguous-design:commit')!
+    assert.equal(ambiguous.links.length, 0)
+    assert.ok(ambiguous.unknown_facts.includes('clip_plan_identity_ambiguous'))
+    db.prepare('DELETE FROM operation_correlation_keys WHERE correlation_id=?').run(copy.id)
+    assert.equal((await commit('unambiguous-design')).statusCode, 200)
+    const resolved = reconcileOperationCorrelation('storyboard-clip:unambiguous-design:commit')!
+    assert.deepEqual(resolved.links.map(link => ({ kind: link.kind, to: link.to_id })), [{ kind: 'storyboard_clip_adopt', to: 'ambiguous-plan' }])
+    assert.equal(resolved.unknown_facts.includes('clip_plan_identity_ambiguous'), false)
   } finally { await app.close() }
 })

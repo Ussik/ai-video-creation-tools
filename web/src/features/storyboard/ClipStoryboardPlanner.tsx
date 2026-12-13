@@ -150,7 +150,8 @@ function ClipStoryboardPlannerContent({ opened, onClose, detail, models, onRefre
     try {
       const report = await api<NonNullable<ClipStoryboardResult['directing_review']>>(`/projects/${detail.id}/storyboard/clip/review`, { ...json('POST', {
         signature: candidate.signature, source_text: candidate.source_text, total_duration: candidate.total_duration, instructions: candidate.instructions,
-        shots: candidate.shots, model_id: currentModel, ...reasoning.request, ...(candidate.target_video_model_id ? { target_video_model_id: candidate.target_video_model_id } : {}),
+        shots: candidate.shots, model_id: currentModel, ...reasoning.request, ...(candidate.plan_operation_id ? { plan_operation_id: candidate.plan_operation_id } : {}),
+        ...(candidate.target_video_model_id ? { target_video_model_id: candidate.target_video_model_id } : {}),
       }), signal: abort.signal })
       if (live.current && turn === serial.current && !abort.signal.aborted) setResult(current => current === candidate ? { ...current, directing_review: report } : current)
     } catch (issue) { if (live.current && turn === serial.current && !abort.signal.aborted) setError(errorText(issue)) }
@@ -166,6 +167,7 @@ function ClipStoryboardPlannerContent({ opened, onClose, detail, models, onRefre
       if (!applied.current && result) {
         const input: ClipStoryboardCommitInput = { request_id: requestId.current, review_id: result.directing_review?.review_id, signature: result.signature, source_text: result.source_text,
           total_duration: result.total_duration, instructions: result.instructions, shots: result.shots,
+          ...(result.plan_operation_id ? { plan_operation_id: result.plan_operation_id } : {}),
           ...(result.target_video_model_id ? { target_video_model_id: result.target_video_model_id } : {}) }
         const saved = await api<ScriptCanvasResult>(`/projects/${detail.id}/storyboard/clip/commit`, { ...json('POST', input), signal: abort.signal })
         if (!active()) return

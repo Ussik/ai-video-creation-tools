@@ -1,4 +1,5 @@
 import { bindTaskReasoningById, textGenerationOptionsInput } from '../../infrastructure/providers/task-reasoning.js'
+import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
 import { escapeManagedPromptMarkers } from '@video-studio/shared/visuals/prompt-document'
 import { retainCandidateReview, readCandidateReview, reviewModelSignature } from '../generation/candidate-review-evidence.js'
 import { repairStoryboardTargets } from './storyboard-targeted-repair.js'
@@ -45,7 +46,7 @@ const directedClipReferenceSchema = directedDraft.extend({
 })
 const targetInput = { target_video_model_id: id.optional() }
 const planInput = source.extend({ signature, model_id: id, text_generation_options: textGenerationOptionsInput, shots_count: z.number().int().min(1).max(30).optional(), skill_ids: skillIdsInput.optional(), ...targetInput })
-const commitInput = source.extend({ request_id: z.uuid(), signature, shots: draft.shape.shots, ...targetInput, review_id: id.optional() })
+const commitInput = source.extend({ request_id: z.uuid(), signature, shots: draft.shape.shots, ...targetInput, review_id: id.optional(), plan_operation_id: id.optional() })
 const canvasInput = z.object({ design_id: id, shot_ids: z.array(id).min(1).max(30)
   .refine(ids => new Set(ids).size === ids.length, '镜头选择不可重复') }).strict()
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -201,9 +202,13 @@ export function registerClipStoryboardRoutes(app: FastifyInstance, context: Cont
       current(); return report
     }
     let candidate = await makePlan(fullTask), report: z.infer<typeof storyboardDirectingReviewSchema> | undefined, repaired = false, reviewError: unknown
+    // Correlation identity of this exact candidate. Review/commit echo it, so
+    // two plans with identical inputs but different outputs stay distinct.
+    const planOperationId = currentOperationCorrelation()?.id
     const candidateResult = (quality: Record<string, unknown>) => ({
       signature: sourceSignature(state.signature, input, target?.signature), source_text: input.source_text, total_duration: input.total_duration,
-      instructions: input.instructions, ...(target ? { target_video_model_id: target.id } : {}), shots: candidate.value.shots,
+      instructions: input.instructions, ...(planOperationId ? { plan_operation_id: planOperationId } : {}),
+      ...(target ? { target_video_model_id: target.id } : {}), shots: candidate.value.shots,
       used_skills: rules.skills, skill_assignment: rules.assignment, motion_skills: motionRules.skills, directing_review: quality,
     })
     const checkpoint = () => {
@@ -291,7 +296,8 @@ export function registerClipStoryboardRoutes(app: FastifyInstance, context: Cont
     const projectId = z.object({ id }).parse(request.params).id, input = commitInput.parse(request.body)
     required<Project>('projects', projectId)
     // A receipt proves quality; it never changes an already submitted plan's identity.
-    const { review_id: _review, ...content } = input
+    // The plan operation id is observability evidence, never part of the saved payload.
+    const { review_id: _review, plan_operation_id: _plan, ...content } = input
     const payloadHash = hash(content)
     return db.transaction(() => {
       const previous = one<StoryboardClipPlan>('SELECT * FROM storyboard_clip_plans WHERE design_id=?', input.request_id)

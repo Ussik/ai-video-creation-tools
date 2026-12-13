@@ -26,7 +26,7 @@ const skills = [{ id: 'skill', name: '短片分镜技能', description: '镜头�
 const context = { signature, project: { name: detail.name, brief: '', ratio: '9:16', style: '日漫' }, skills, default_skill_ids: ['skill'],
   skill_policy: { stage: 'storyboard', label: '分镜规划', primary_id: 'skill', auxiliary_ids: [], source: 'global', warning: '', skills } }
 const acceptedReview = { status: 'passed', review_id: 'clip-review', repaired: false, issues: [], content_signature: 'c'.repeat(64) }
-const draft = { directing_review: acceptedReview, signature: planSignature, source_text: source, total_duration: 30, instructions: '', shots: [
+const draft = { plan_operation_id: 'clip-plan-operation', directing_review: acceptedReview, signature: planSignature, source_text: source, total_duration: 30, instructions: '', shots: [
   { title: '进站', prompt: '少女进入车站', image_prompt: '少女站在车站门口', video_prompt: '少女推门进入，镜头跟随', duration: 15, start_state: '站在门外', end_state: '进入月台', cut_note: '接空月台' },
   { title: '空站台', prompt: '少女望向空月台', image_prompt: '少女与空月台', video_prompt: '少女停下，镜头推近', duration: 15, start_state: '进入月台', end_state: '低头', cut_note: '' },
 ], used_skills: [{ ...skills[0], files: ['SKILL.md'], role: 'primary' }], skill_assignment: { ids: ['skill'], source: 'automatic', reason: '这段内容需要突出转折和人物反应。' } }
@@ -133,6 +133,7 @@ test('manual clip edits can be explicitly reviewed without saving or replacing t
     await waitFor(() => document.body.textContent!.includes('首帧、运镜、声音设计与接镜文字复核已完成'), '当前草稿复核完成')
     const review = requests.find(request => request.path.endsWith('/review'))!
     assert.equal(review.body.shots[0].image_prompt, '手改低头起点，尚未抬眼')
+    assert.equal(review.body.plan_operation_id, 'clip-plan-operation')
     assert.equal(input('镜头 1 首帧图片提示词').value, '手改低头起点，尚未抬眼')
     assert.match(document.body.textContent!, /首帧、运镜、声音设计与接镜文字复核已完成/)
     assert.equal(requests.some(request => request.path.endsWith('/commit')), false)
@@ -172,6 +173,7 @@ test('edited preview validates total duration and saves only the clip plan befor
     assert.equal(commit.shots[0].image_prompt, '修改后的开镜'); assert.equal(commit.signature, planSignature)
     assert.equal(commit.source_text, source); assert.equal(commit.total_duration, 30)
     assert.equal(commit.review_id, 'reviewed-clip')
+    assert.equal(commit.plan_operation_id, 'clip-plan-operation')
     assert.match(commit.request_id, /^[\da-f-]{36}$/)
     assert.deepEqual(order, ['refresh', 'saved', 'close'])
     assert.equal(requests.some(item => /canvas|prepare/.test(item.path)), false)

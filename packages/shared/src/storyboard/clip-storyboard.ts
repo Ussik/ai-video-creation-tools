@@ -21,6 +21,9 @@ export interface ClipStoryboardPlanInput {
 export interface ClipStoryboardCommitInput {
   request_id: string
   review_id?: string
+  /** Observability identity of the exact plan candidate this draft came from.
+   * It is evidence only: it never changes save or replay behavior. */
+  plan_operation_id?: string
   signature: string
   source_text: string
   total_duration: number
@@ -34,6 +37,9 @@ export interface ClipStoryboardResult {
   total_duration: number
   instructions: string
   target_video_model_id?: string
+  /** Stable operation identity of this plan, echoed back by review/commit so
+   * observability can link the adopted candidate without guessing by input. */
+  plan_operation_id?: string
   shots: ClipStoryboardShotDraft[]
   used_skills: Array<{ id: string; name: string; revision: string; files: string[]; role?: 'primary' | 'auxiliary' }>
   skill_assignment: { ids: string[]; source: 'manual' | 'automatic' | 'default' | 'fixed'; reason: string }

@@ -43,7 +43,7 @@ const requestStableKeys = new WeakMap<FastifyRequest, StableKeys>()
 const requestRejections = new WeakSet<FastifyRequest>()
 const preexistingCorrelations = new WeakSet<FastifyRequest>()
 const canvasCommitCodes = new WeakMap<FastifyRequest, string>()
-type StableKeys = { signature?: string; designId?: string; shotIds?: string[]; draftId?: string; clipId?: string; clipPlanKey?: string }
+type StableKeys = { signature?: string; designId?: string; shotIds?: string[]; draftId?: string; clipId?: string; clipPlanOperationId?: string }
 const runtimeId = operationCorrelationRuntimeId
 export function operationCorrelationForRequest(request: FastifyRequest): string | undefined {
   return requestCorrelations.get(request)
@@ -104,17 +104,23 @@ type DomainFacts = {
 function sourceAttemptFact(item: { id: string; status: string; provider_request_id: string | null; source_request_key: string | null;
   response_key: string | null; delivery: string | null; trace_context: string; task_key: string }, analysisId: string): { view: OperationAttemptReconciliation; dispatch: boolean; settled: boolean; success: boolean; unknownDispatch: boolean; rejected: boolean } {
   const delivery = operationDeliveries.has(String(item.delivery)) ? String(item.delivery) : undefined
-  const dispatch = delivery === 'not_sent' ? false
-    : delivery && ['rejected', 'accepted', 'output_started', 'completed'].includes(delivery) ? true
-      : ['dispatched', 'output_started', 'settled', 'completed'].includes(item.status)
-  const settled = delivery === 'not_sent' ? false
-    : delivery && ['rejected', 'completed'].includes(delivery) ? true
-      : ['settled', 'completed'].includes(item.status)
-  const success = item.status === 'completed' && dispatch
-  const unknownDispatch = !dispatch && (delivery === 'unknown' || !delivery && ['failed', 'unknown'].includes(item.status))
-  const rejected = delivery === 'rejected'
   const context = safeJson(item.trace_context) as { local_replay?: unknown; replay?: unknown; legacy_checkpoint_replay?: unknown; local_projection?: unknown; completed_request_read?: unknown } | undefined
+  // A saved-answer read is local work. It may report a completed delivery, but
+  // it never dispatched, settled or succeeded at the provider by itself. A
+  // genuinely dispatched original attempt is a separate ledger row and keeps
+  // its own remote facts.
   const reused = context?.local_replay === true || context?.replay === true || context?.legacy_checkpoint_replay === true || context?.local_projection === true || context?.completed_request_read === true
+  const dispatch = reused ? false
+    : delivery === 'not_sent' ? false
+      : delivery && ['rejected', 'accepted', 'output_started', 'completed'].includes(delivery) ? true
+        : ['dispatched', 'output_started', 'settled', 'completed'].includes(item.status)
+  const settled = reused ? false
+    : delivery === 'not_sent' ? false
+      : delivery && ['rejected', 'completed'].includes(delivery) ? true
+        : ['settled', 'completed'].includes(item.status)
+  const success = !reused && item.status === 'completed' && dispatch
+  const unknownDispatch = !reused && !dispatch && (delivery === 'unknown' || !delivery && ['failed', 'unknown'].includes(item.status))
+  const rejected = !reused && delivery === 'rejected'
   const view: OperationAttemptReconciliation = { request_id: safeOperationId(item.provider_request_id) || safeOperationId(item.id) || `attempt:${item.id}`,
     model_task_id: `source:${analysisId}`, ...(safeOperationStage(item.task_key) ? { stage: item.task_key } : {}), transport: 'text',
     dispatch: dispatch ? 'dispatched' : unknownDispatch ? 'unknown' : 'not_dispatched', settlement: settled ? 'settled' : 'unknown',
@@ -387,9 +393,13 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (!safeFingerprint(resolved.input_fingerprint) && !domainFacts?.inputFingerprint) unknown.push('input_fingerprint_unknown')
   if (resolved.environment === 'unknown') unknown.push('environment_unknown')
   if (resolved.build_version === 'unknown') unknown.push('build_version_unknown')
+  if (!resolved.package_version) unknown.push('package_version_unknown')
   if (legacy.count && !usesDomainAttempts) unknown.push('dispatch_evidence_missing')
   if (domainFacts?.unknownDispatchCount) unknown.push('dispatch_evidence_missing')
-  if (terminal === 'succeeded' && resolved.model_expected === 1 && resolved.reuse_count === 0
+  // Local reuse is real evidence of how a result was obtained, so a ready
+  // business result with reused work is not a zero-dispatch success.
+  const evidenceReuse = Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0)
+  if (terminal === 'succeeded' && resolved.model_expected === 1 && evidenceReuse === 0
     && correlated.dispatch === 0 && lineageDispatch === 0 && !domainFacts?.dispatchCount) unknown.push('zero_dispatch_success')
   if (terminal === 'interrupted' && resolved.runtime_id !== runtimeId) unknown.push('restart_unknown_outcome')
   if (terminal === 'partial') unknown.push('partial_result')
@@ -616,12 +626,12 @@ function stableKeysFrom(value: Record<string, unknown> | undefined): StableKeys 
   const shotIds = [...new Set([...(Array.isArray(value.shot_ids) ? value.shot_ids : []), ...shots.map(item => nested(item)?.id)]
     .filter((item): item is string => typeof item === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(item)))].sort()
   const clipId = [value.request_id, value.design_id].find(item => typeof item === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(item)) as string | undefined
-  const clipSource = [value.signature, value.source_text, value.total_duration, value.instructions, value.target_video_model_id]
-  const clipPlanKey = typeof clipSource[0] === 'string' && /^[a-f0-9]{64}$/.test(clipSource[0])
-    && typeof clipSource[1] === 'string' && typeof clipSource[2] === 'number' && Number.isSafeInteger(clipSource[2]) && typeof clipSource[3] === 'string'
-    ? createHash('sha256').update(JSON.stringify(clipSource)).digest('hex') : undefined
+  // Candidate identity is the plan operation that produced this exact output,
+  // echoed by the page through review and commit. Input fields alone cannot
+  // distinguish two plans with identical requests but different shots.
+  const clipPlanOperationId = safeOperationId(value.plan_operation_id)
   return { ...(signature ? { signature } : {}), ...(designId ? { designId } : {}), ...(shotIds.length ? { shotIds } : {}),
-    ...(draftId ? { draftId } : {}), ...(clipId ? { clipId } : {}), ...(clipPlanKey ? { clipPlanKey } : {}) }
+    ...(draftId ? { draftId } : {}), ...(clipId ? { clipId } : {}), ...(clipPlanOperationId ? { clipPlanOperationId } : {}) }
 }
 function payloadVersion(value: unknown): string | undefined {
   return safeOperationVersion(typeof value === 'number' ? String(value) : value)
@@ -631,6 +641,14 @@ function payloadReuse(payload: Record<string, unknown>): number | undefined {
   const explicit = safeOperationCount(payload.reuse_count)
   if (explicit !== undefined) return explicit
   return payload.replayed === true || payload.cache_hit === true || payload.local_reuse === true ? 1 : undefined
+}
+
+/** Actual local-validation workload reported by source recovery. It is not
+ * the idempotent `reused` receipt: a repeated request does no new work. */
+function localValidationReuse(payload: Record<string, unknown>): number | undefined {
+  const analysis = payload.analysis && typeof payload.analysis === 'object' ? payload.analysis as Record<string, unknown> : undefined
+  const local = analysis?.local_validation && typeof analysis.local_validation === 'object' ? analysis.local_validation as Record<string, unknown> : undefined
+  return safeOperationCount(local?.reused_tasks)
 }
 
 function expectsResultCount(route: string): boolean {
@@ -680,8 +698,9 @@ function stableCanvasKey(keys: StableKeys): string | undefined {
   if (keys.designId) return `design:${keys.designId}`
   if (keys.shotIds?.length) return `shots:${keys.shotIds.join(',')}`
 }
-function recordStableLinks(target: OperationCorrelationRow, route: string, keys: StableKeys) {
-  const path = route.split('?')[0] || ''
+type StableLinkGaps = { clipPlanMissing?: boolean; clipPlanAmbiguous?: boolean }
+function recordStableLinks(target: OperationCorrelationRow, route: string, keys: StableKeys): StableLinkGaps {
+  const path = route.split('?')[0] || '', gaps: StableLinkGaps = {}
   if (keys.signature) {
     const commit = /\/script\/storyboard\/commit$/.test(path)
     const plan = /\/script\/storyboard\/(?:tasks|plan)$/.test(path)
@@ -702,11 +721,20 @@ function recordStableLinks(target: OperationCorrelationRow, route: string, keys:
       }
     }
   }
-  if (keys.clipPlanKey) {
-    if (/\/storyboard\/clip\/(?:plan|review)$/.test(path)) recordOperationKey(target.id, 'storyboard_clip_plan', keys.clipPlanKey)
-    if (/\/storyboard\/clip\/(?:review|commit)$/.test(path)) {
-      for (const source of operationCorrelationsByKey(target.project_id, 'storyboard_clip_plan', keys.clipPlanKey)) {
-        recordOperationLink(target.id, source, 'storyboard_clip_plan', keys.clipPlanKey)
+  if (/\/storyboard\/clip\/plan$/.test(path)) {
+    // The plan operation is the candidate identity; its own id is authoritative
+    // even when an older response did not echo it.
+    recordOperationKey(target.id, 'storyboard_clip_plan', keys.clipPlanOperationId || target.id)
+  } else if (/\/storyboard\/clip\/(?:review|commit)$/.test(path)) {
+    const planId = keys.clipPlanOperationId
+    if (!planId) gaps.clipPlanMissing = true
+    else {
+      const sources = operationCorrelationsByKey(target.project_id, 'storyboard_clip_plan', planId)
+      if (sources.length > 1) gaps.clipPlanAmbiguous = true
+      else {
+        const source = sources[0] || (resolveOperationCorrelation(planId)?.project_id === target.project_id ? planId : undefined)
+        if (!source) gaps.clipPlanMissing = true
+        else recordOperationLink(target.id, source, /\/review$/.test(path) ? 'storyboard_clip_review' : 'storyboard_clip_adopt', planId)
       }
     }
   }
@@ -719,11 +747,12 @@ function recordStableLinks(target: OperationCorrelationRow, route: string, keys:
     }
   }
   const canvasKey = stableCanvasKey(keys)
-  if (!canvasKey) return
+  if (!canvasKey) return gaps
   if (/\/script\/storyboard\/commit$/.test(path)) recordOperationKey(target.id, 'canvas_handoff_commit', canvasKey)
   if (/\/script\/storyboard\/canvas$/.test(path)) for (const commit of operationCorrelationsByKey(target.project_id, 'canvas_handoff_commit', canvasKey)) {
     recordOperationLink(target.id, commit, 'canvas_handoff_commit', canvasKey)
   }
+  return gaps
 }
 
 function isActionOnlyRoute(route: string) {
@@ -972,9 +1001,6 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       if (headerId) linkOperationAlias(correlation.id, headerId)
       const requestKeys = { ...stableKeysFrom((request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : undefined) as Record<string, unknown> | undefined),
         ...(safeOperationId((request.params as Record<string, unknown> | undefined)?.draftId) ? { draftId: safeOperationId((request.params as Record<string, unknown>).draftId) } : {}) }
-      // Clip plan receives the context signature, not the source signature used
-      // by commit/review. Its stable key can only come from the successful response.
-      if (/\/storyboard\/clip\/plan$/.test(route)) delete (requestKeys as StableKeys).clipPlanKey
       requestStableKeys.set(request, requestKeys)
       requestStartedAt.set(request, Date.now())
       try { reconcileOperationCorrelation(correlation.id) } catch { /* Persist only authoritative facts. */ }
@@ -1048,7 +1074,8 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         // Only a successful response may become a candidate source. A rejected
         // or aborted plan keeps its failure row but must not be linked from a
         // later commit/review.
-        if (reply.statusCode < 400) recordStableLinks(target, route, stableKeys)
+        const stableGaps: StableLinkGaps = {}
+        if (reply.statusCode < 400) Object.assign(stableGaps, recordStableLinks(target, route, stableKeys))
         const discardedAction = parsed.discarded === true && /\/script\/director\/(?:generation-progress|resolutions\/[^/]+)\/discard$/.test(route)
         const outcome = directorDiscardConclusion(route, parsed)
           || clipCanvasConclusion(route, parsed)
@@ -1071,13 +1098,21 @@ export function registerOperationCorrelation(app: FastifyInstance) {
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.persistence_state
           const receiptResultCount = businessResultCount(parsed)
           const resultCountUnknown = receiptResultCount === undefined && expectsResultCount(request.routeOptions.url || request.url)
-          const clipPlanGap = /\/storyboard\/clip\/(?:plan|review)$/.test(route) && !stableKeys.clipPlanKey
+          const clipPlanGap = stableGaps.clipPlanMissing === true
+          const clipPlanAmbiguous = stableGaps.clipPlanAmbiguous === true
           const clipDesignGap = /\/storyboard\/clip\/(?:commit|canvas)$/.test(route) && !stableKeys.clipId
           const sourcePrepare = /\/script\/source\/analysis\/request-recovery\/prepare$/.test(request.routeOptions.url || request.url)
           const sourceReconcile = /\/script\/source\/analysis\/request-recovery\/reconcile$/.test(request.routeOptions.url || request.url)
-          const localReuse = parsed.reused === true && (sourcePrepare || sourceReconcile)
-          const reuseCount = localReuse ? 1 : payloadReuse(parsed)
-          const replayed = parsed.replayed === true || localReuse || parsed.cache_hit === true || parsed.local_reuse === true
+          const sourceLocal = sourcePrepare || sourceReconcile
+          // `reused` only confirms an idempotent receipt of the same action. The
+          // actual local work is the analyzer's saved-answer reuse count, and a
+          // repeat or restart must not add another unit.
+          const localValidationCount = sourceLocal ? localValidationReuse(parsed) : undefined
+          const idempotentReceipt = sourceLocal && parsed.reused === true
+          const recovery = parsed.recovery && typeof parsed.recovery === 'object' ? parsed.recovery as Record<string, unknown> : undefined
+          const noModelStarted = sourceLocal && recovery?.model_requests_started === false
+          const reuseCount = Math.max(target.reuse_count, localValidationCount ?? payloadReuse(parsed) ?? 0)
+          const replayed = parsed.replayed === true || parsed.cache_hit === true || parsed.local_reuse === true
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
           if (receiptResultCount !== undefined) recordOperationFacts(target.id, { replaceUnknownFacts: ['result_count_unknown'] })
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
@@ -1085,19 +1120,27 @@ export function registerOperationCorrelation(app: FastifyInstance) {
             allowTerminalChange: semantics.allowTerminalChange || (outcome.terminal === 'succeeded' && (writeReceipt || isActionOnlyRoute(request.routeOptions.url || request.url))),
             propagate,
             unknownFacts: [...(outcome.unknownFacts || []), ...(resultCountUnknown ? ['result_count_unknown'] : []),
-              ...(clipPlanGap ? ['clip_plan_key_unknown'] : []), ...(clipDesignGap ? ['clip_design_key_unknown'] : [])],
+              ...(clipPlanGap ? ['clip_plan_key_unknown'] : []), ...(clipPlanAmbiguous ? ['clip_plan_identity_ambiguous'] : []),
+              ...(clipDesignGap ? ['clip_design_key_unknown'] : [])],
             ...(confirmation !== target.confirmation_state ? { confirmation } : {}),
             ...(persistence !== target.persistence_state ? { persistence } : {}),
             historicalFacts: [
               ...(writeFailure ? ['write_failed'] : []),
               ...(replayed ? [writeReceipt ? 'write_replayed' : 'result_reused'] : []),
-              ...(localReuse ? [sourcePrepare ? 'prepare_reused' : 'reconcile_reused'] : []),
+              ...(idempotentReceipt ? ['idempotent_receipt'] : []),
+              ...(localValidationCount ? ['local_validation_reused'] : []),
               ...(discardedAction ? ['candidate_discarded'] : []),
             ],
             ...(receiptResultCount !== undefined ? { resultCount: receiptResultCount } : {}),
             ...(payloadVersion(parsed.classification_version) ? { validationVersion: payloadVersion(parsed.classification_version) } : {}),
-            ...(reuseCount !== undefined ? { reuseCount } : {}),
-            ...(localReuse ? { modelExpected: false } : {}) })
+            ...(reuseCount > 0 ? { reuseCount } : {}),
+            ...(noModelStarted ? { modelExpected: false } : {}) })
+        } else if (semantics.terminal && !semantics.stream && !semantics.directorTask && reply.statusCode < 400
+          && ['running', 'unknown'].includes(target.terminal_state)) {
+          // A completed 2xx with no recognizable business status is an API
+          // receipt, not proof of success or of a still-running task. Keep the
+          // state open but make the missing evidence explicit.
+          recordOperationOutcome(target.id, { observedAt: requestStartedAt.get(request), propagate: false, unknownFacts: ['terminal_unobserved'] })
         }
       }
     })
@@ -1141,7 +1184,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         const mapped = status ? statusTerminal(status) : undefined
         if (mapped && mapped.terminal !== 'running') {
           recordOperationOutcome(target.id, { terminalState: mapped.terminal, termination: mapped.termination, observedAt,
-            allowTerminalChange: semantics.allowTerminalChange, propagate: semantics.propagate })
+            allowTerminalChange: semantics.allowTerminalChange, propagate: semantics.propagate, terminalSource: 'domain' })
           return
         }
       }
