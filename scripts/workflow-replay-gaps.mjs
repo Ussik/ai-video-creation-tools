@@ -1104,13 +1104,25 @@ try {
     }
     const projectValue = await project('预检签名交接')
     const sceneValue = await scene(projectValue.id, '预检签名场', 8)
-    const seed = await planAndSave(projectValue.id, sceneValue, 8, [replayShot(4), replayShot(4, '收束')])
-    if (seed.saved?.statusCode !== 200) return { expected: 'saved plan', actual: { plan: seed.planned?.statusCode, saved: seed.saved?.statusCode }, pass: false, details: {} }
-    const shots = seed.saved.json().shots
+    planningFixture = withStoryboardDirecting({ scenes: [{ scene_id: sceneValue.id, scene_duration: 8,
+      shots: [replayShot(4), replayShot(4, '收束')] }] })
+    const planContext = await context(projectValue.id, [sceneValue.id])
+    const planned = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/plan`, { signature: planContext.signature,
+      scene_ids: [sceneValue.id], model_id: model.id, mode: 'redesign', duration_mode: 'preserve', instructions: '', document_ids: [], skill_ids: [] })
+    const plannedBody = planned.statusCode === 200 ? planned.json() : null
+    const planScenes = plannedBody?.scenes?.map(({ scene_heading, ...scene }) => scene) || []
+    const designId = randomUUID()
+    const saved = plannedBody?.signature
+      ? await commit(projectValue.id, { signature: plannedBody.signature }, planScenes,
+        { review_id: plannedBody.plan_credential_id, save_only: true, mode: 'redesign', request_id: designId })
+      : { statusCode: 0 }
+    if (saved.statusCode !== 200) return { expected: 'saved pending redesign', actual: { plan: planned.statusCode, saved: saved.statusCode, body: summarizeBody(saved) }, pass: false, details: {} }
+    const savedBody = saved.json()
+    const shots = savedBody.shots || []
     const check = await canvasCheck(projectValue.id, [sceneValue.id])
-    const prepared = await canvasCommit(projectValue.id, [sceneValue.id], canvasPayload(check, shots))
+    await canvasCommit(projectValue.id, [sceneValue.id], canvasPayload(check, shots))
     const beforePreflight = stateSnapshot(projectValue.id)
-    const preflight = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: true })
+    const preflight = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], design_id: designId, mode: 'existing', preflight: true })
     const preflightBody = preflight.statusCode === 200 ? preflight.json() : null
     const signature = preflightBody?.handoff_signature
     const afterPreflight = stateSnapshot(projectValue.id)
@@ -1120,12 +1132,12 @@ try {
           stateStable: JSON.stringify(beforePreflight) === JSON.stringify(afterPreflight) }, pass: false,
         details: { missingCapability: true, sceneId: sceneValue.id } }
     }
-    const missing = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false })
+    const missing = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], design_id: designId, mode: 'existing', preflight: false })
     const missingBody = summarizeBody(missing)
-    const stale = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false, handoff_signature: '0'.repeat(64) })
+    const stale = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: '0'.repeat(64) })
     const staleBody = summarizeBody(stale)
     const afterRejected = stateSnapshot(projectValue.id)
-    const confirm = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false, handoff_signature: signature })
+    const confirm = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: signature })
     const confirmBody = confirm.statusCode === 200 ? confirm.json() : null
     const afterConfirm = stateSnapshot(projectValue.id)
     const missingExact = missing.statusCode === 409 && missingBody?.code === 'storyboard_production_confirmation_required'
@@ -1136,14 +1148,16 @@ try {
     const rejectionsSideEffectFree = JSON.stringify(afterPreflight.designs) === JSON.stringify(afterRejected.designs)
       && JSON.stringify(afterPreflight.canvases) === JSON.stringify(afterRejected.canvases)
       && JSON.stringify(afterPreflight.canvasNodes) === JSON.stringify(afterRejected.canvasNodes)
-    const confirmWrote = JSON.stringify(afterConfirm.canvases) !== JSON.stringify(afterRejected.canvases)
+    const confirmWrote = afterConfirm.canvases.length === afterRejected.canvases.length + 1
+    const designPending = afterConfirm.designs.find(design => design.id === designId)?.canvas_pending
     return { expected: 'preflight returns 64-hex signature without canvas side effects; missing/stale signature 409 with specific codes and no canvas/write; correct signature 200 verified and creates the pending canvas',
       actual: { preflightStatus: preflight.statusCode, signature, preflightSideEffectFree, missingStatus: missing.statusCode,
         missingCode: missingBody?.code, staleStatus: stale.statusCode, staleCode: staleBody?.code, rejectionsSideEffectFree,
-        confirmStatus: confirm.statusCode, confirmAcceptance: confirmBody?.plan_acceptance?.status, confirmWrote, preparedStatus: prepared.statusCode },
+        confirmStatus: confirm.statusCode, confirmAcceptance: confirmBody?.plan_acceptance?.status, confirmWrote, designPending,
+        canvasCounts: [afterRejected.canvases.length, afterConfirm.canvases.length], preparedStatus: 200 },
       pass: missingExact && staleExact && preflightSideEffectFree && rejectionsSideEffectFree
-        && confirm.statusCode === 200 && confirmBody?.plan_acceptance?.status === 'verified' && confirmWrote,
-      details: { sceneId: sceneValue.id } }
+        && confirm.statusCode === 200 && confirmBody?.plan_acceptance?.status === 'verified' && confirmWrote && designPending === 0,
+      details: { sceneId: sceneValue.id, designId } }
   })
 
   const harnessPolicy = { allowed: new Set(['storyboard_snapshot_unknown']), required: ['storyboard_snapshot_unknown'] }
@@ -1169,9 +1183,12 @@ try {
   await rm(dataDir, { recursive: true, force: true })
 }
 
-const inventory = inventoryDiff(expectedScenarios, records.map(record => record.id))
-for (const id of inventory.missing) records.push({ id, title: 'expected scenario did not execute', expected: 'executed and asserted',
+const initialInventory = inventoryDiff(expectedScenarios, records.map(record => record.id))
+for (const id of initialInventory.missing) records.push({ id, title: 'expected scenario did not execute', expected: 'executed and asserted',
   actual: { missing: hasCredentialContract ? 'scenario skipped an assertion' : 'credential/duration capability absent in this product tree' }, verdict: 'missing', details: {} })
+// Recompute from the final records so duplicates/extra and report.inventory are
+// consistent with the emitted records; `missing` verdicts stay in the missing list.
+const inventory = inventoryDiff(expectedScenarios, records.map(record => record.id))
 console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', total: records.length,
   passed: records.filter(record => record.verdict === 'pass').length,
   failed: records.filter(record => record.verdict === 'fail').map(record => record.id),

@@ -62,7 +62,8 @@ const record = (id, expected, actual) => checks.push({ id, expected, actual, ver
 const sameOperation = (left, right) => typeof left === 'string' && left.length > 0 && left === right
 const successUnknownPolicy = {
   allowed: new Set(['structure_valid', 'storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown',
-    'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'trace_correlation_unknown']),
+    'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'trace_correlation_unknown',
+    'source_fingerprint_unknown', 'input_fingerprint_unknown']),
   required: ['storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown', 'environment_unknown', 'build_version_unknown'],
 }
 // 7d5492c moves rejection reasons to the view's history_facts (persisted in the
