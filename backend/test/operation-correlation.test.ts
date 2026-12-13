@@ -511,6 +511,8 @@ test('source counts use the task ledger as one authority and expose missing disp
   assert.equal(view.model.unknown_dispatch_count, 6)
   assert.equal(view.model.auxiliary_dispatch_count, 0)
   assert.equal(view.model.model_success_count, 1)
+  assert.equal(view.attempts.length, 7)
+  assert.ok(view.attempts.some(item => item.model_success))
   assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
   assert.equal(view.terminal.state, 'failed')
   assert.equal(view.terminal.business_success, false)
@@ -623,6 +625,7 @@ test('trace absence keeps its explicit reason instead of collapsing to disabled'
   recordOperationTrace(root.id, { trace_state: 'unknown', trace_reason: 'missing_credentials' })
   const view = reconcileOperationCorrelation(root.id)!
   assert.equal(view.trace.state, 'unknown'); assert.equal(view.trace.reason, 'missing_credentials')
+  assert.equal(operationCorrelationMetadataForTrace(root.id)!.trace_reason, 'missing_credentials')
 })
 
 test('a canvas run with unknown state stays unknown instead of being reported as interrupted', () => {
@@ -673,8 +676,13 @@ test('recovery child rounds resolve their own domain identity instead of the par
     VALUES (?,?,?,?,?,?,?,?,?)`).run('child-source-revision', p, '{}', '正文', 'c'.repeat(64), 'v1', '{}', '{}', stamp)
   db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run('child-source-run', p, 'child-source-revision', '{}', 'cfg', 'v1', 'p-v1', 's-v1', 'v-v1', stamp, stamp)
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('child-source-own-revision', p, '{}', '正文', 'e'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run('child-source-own', p, 'child-source-own-revision', '{}', 'cfg', 'v1', 'p-v1', 's-v1', 'v-v1', stamp, stamp)
   const sourceRoot = beginBusinessOperation({ id: 'source:child-source-run', projectId: p, domain: 'source' })!
   const sourceChild = beginOperationRound(sourceRoot.id, { domain: 'source', roundKind: 'recovery', projectId: p })!
+  linkOperationAlias(sourceChild.id, 'source:child-source-own')
   // Director domain: the durable task id lives in the root.
   directorTask(p, 'child-director-task', 'succeeded')
   const directorRoot = beginBusinessOperation({ id: 'director:child-director-task', projectId: p, domain: 'director' })!
@@ -693,7 +701,7 @@ test('recovery child rounds resolve their own domain identity instead of the par
   const canvasRoot = beginBusinessOperation({ id: 'canvas:child-canvas', projectId: p, domain: 'canvas' })!
   const canvasChild = beginOperationRound(canvasRoot.id, { domain: 'canvas', roundKind: 'recovery', projectId: p })!
   for (const child of [sourceChild, directorChild, storyboardChild, canvasChild]) {
-    recordOperationOutcome(child.id, { terminalState: 'running', termination: 'unknown' })
+    if (child !== sourceChild) recordOperationOutcome(child.id, { terminalState: 'succeeded', termination: 'completed' })
     const view = reconcileOperationCorrelation(child.id)!
     assert.equal(view.terminal.state, 'succeeded', child.id)
     assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get(child.id) as { terminal_state: string }).terminal_state, 'succeeded')
@@ -842,6 +850,36 @@ test('source dispatch and settlement follow delivery enums, not failed status or
   assert.equal(view.model.unknown_dispatch_count, 1)
   assert.equal(view.model.auxiliary_dispatch_count, 0)
   assert.equal(view.model.model_success_count, 1)
+  assert.equal(view.attempts.length, 7)
+  assert.ok(view.attempts.some(item => item.delivery === 'not_sent' && item.dispatch === 'not_dispatched' && item.settlement === 'unknown'))
+  assert.ok(view.attempts.some(item => item.delivery === 'rejected' && item.dispatch === 'dispatched' && item.settlement === 'settled' && item.failure === 'provider_rejected'))
+  assert.ok(view.attempts.some(item => item.delivery === 'accepted' && item.dispatch === 'dispatched' && item.settlement === 'unknown'))
   assert.ok(view.unknown_facts.includes('provider_rejected'))
   assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
+})
+
+test('director tool-draft commit and discard are separate actions and late conflicts cannot undo success', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/director/tool-drafts/:draftId/commit', async (request, reply) => {
+    const fail = (request.body as { fail?: string } | undefined)?.fail
+    if (fail === '409') return reply.code(409).send({ code: 'draft_changed' })
+    return { status: 'saved' }
+  })
+  app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async () => ({ status: 'discarded' }))
+  const p = project()
+  try {
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: {} })
+    assert.equal(commit.statusCode, 200)
+    let view = reconcileOperationCorrelation('director-draft:draft-one')!
+    assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.confirmation, 'confirmed'); assert.equal(view.persistence, 'saved')
+    const late = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: { fail: '409' } })
+    assert.equal(late.statusCode, 409)
+    view = reconcileOperationCorrelation('director-draft:draft-one')!
+    assert.equal(view.terminal.state, 'succeeded'); assert.ok(view.unknown_facts.includes('request_rejected'))
+    const discard = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-two/discard`, payload: {} })
+    assert.equal(discard.statusCode, 200)
+    const discarded = reconcileOperationCorrelation('director-draft:draft-two')!
+    assert.equal(discarded.terminal.state, 'cancelled'); assert.equal(discarded.terminal.business_success, false)
+    assert.equal(discarded.model.model_success_count, 0)
+  } finally { await app.close() }
 })

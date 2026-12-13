@@ -11,6 +11,7 @@ export const operationRoundKinds = ['business', 'subtask', 'recovery'] as const
 export type OperationRoundKind = typeof operationRoundKinds[number]
 
 export const operationTraceStates = ['present', 'absent', 'unsampled', 'disabled', 'unknown'] as const
+export const operationTraceReasons = ['disabled', 'missing_credentials', 'invalid_endpoint', 'invalid_configuration', 'not_sampled', 'queue_saturated', 'unknown'] as const
 export type OperationTraceState = typeof operationTraceStates[number]
 
 export const operationTerminalStates = ['running', 'succeeded', 'failed', 'cancelled', 'interrupted', 'partial', 'unknown'] as const
@@ -123,6 +124,7 @@ export function correlationMetadata(value: Partial<OperationCorrelationMetadata>
   if (operationQuotaSources.includes(value.quota_source as OperationQuotaSource)) result.quota_source = value.quota_source
   if (value.trace_name === 'ai_operation') result.trace_name = value.trace_name
   if (operationTraceStates.includes(value.trace_state as OperationTraceState)) result.trace_state = value.trace_state
+  if (operationTraceReasons.includes(value.trace_reason as typeof operationTraceReasons[number])) result.trace_reason = value.trace_reason
   const traceId = safeOperationId(value.trace_id), rootSpanId = safeOperationId(value.root_span_id)
   if (traceId) result.trace_id = traceId
   if (rootSpanId) result.root_span_id = rootSpanId

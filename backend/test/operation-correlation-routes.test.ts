@@ -14,7 +14,7 @@ const { scriptSourceVersion } = await import('../src/modules/script/script-sourc
 const { sourceAnalysisPipelineVersion } = await import('../src/modules/script/script-source-map.js')
 const { sourceAnalysisConfiguration } = await import('../src/modules/script/script-source-analysis.js')
 const { sourceAnalysisConfigurationHash } = await import('../src/modules/script/script-source-revision-reuse.js')
-const { beginBusinessOperation, beginOperationRound, linkOperationAlias, listOperationCorrelations, reconcileOperationCorrelation, recordOperationOutcome } = await import('../src/modules/observability/operation-correlation.js')
+const { beginBusinessOperation, beginOperationRound, linkOperationAlias, listOperationCorrelations, operationCorrelationMetadataForTrace, reconcileOperationCorrelation, recordOperationOutcome } = await import('../src/modules/observability/operation-correlation.js')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(dataDir, { recursive: true, force: true }) })
 
@@ -137,4 +137,46 @@ test('a real director SSE route that fails settles the business task instead of 
   const view = reconcileOperationCorrelation(`director:${taskId}`)!
   assert.ok(['failed', 'cancelled', 'interrupted'].includes(view.terminal.state), view.terminal.state)
   assert.equal(view.terminal.business_success, false)
+})
+
+
+function sourceRun(fixture: { id: string; analysisId: string }, status: string) {
+  const stamp = new Date().toISOString()
+  db.prepare(`INSERT OR REPLACE INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(`revision-${fixture.id}`, fixture.id, '{}', '正文', 'a'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT OR REPLACE INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,'{}',?,?)`).run(fixture.analysisId, fixture.id, `revision-${fixture.id}`, '{}', 'cfg', 'v1', 'p', 's', 'v', status, stamp, stamp)
+}
+
+test('real source recovery 422 stays with the rejected action and never rewrites the parent or borrows old success', async t => {
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('validation rejection must not dispatch a provider'))
+  const provider = (await app.inject({ method: 'POST', url: '/api/providers', payload: { name: 'reject-fixture', base_url: 'https://reject.invalid' } })).json()
+  const model = (await app.inject({ method: 'POST', url: '/api/models', payload: { provider_id: provider.id, name: 'reject-model', remote_id: 'reject', modality: 'text', protocol: 'responses', settings: { request_path: 'responses', request_template: { model: '{{model}}', input: '{{prompt}}' }, text_path: 'output_text' } } })).json()
+  // Parent/run already successful: a rejected child must not inherit that success.
+  const ready = sourceFixture(model, provider); sourceRun(ready, 'ready')
+  const readyParent = beginBusinessOperation({ id: `parent-${ready.id}`, projectId: ready.id, domain: 'source' })!
+  linkOperationAlias(readyParent.id, `source:${ready.analysisId}`)
+  recordOperationOutcome(readyParent.id, { terminalState: 'succeeded', observedAt: 10 })
+  const rejected = await app.inject({ method: 'POST', url: `/api/projects/${ready.id}/script/source/analysis/request-recovery/prepare`,
+    headers: { 'x-ai-operation-id': 'rejected-source-child' }, payload: { analysis_id: ready.analysisId, cas_token: 'bad', client_action_id: 'rejected-action', decision: 'reconcile_local' } })
+  assert.equal(rejected.statusCode, 422, rejected.body)
+  const child = listOperationCorrelations(ready.id).find(item => item.parent_id === readyParent.id)!
+  assert.ok(child); assert.equal(child.terminal.state, 'failed'); assert.equal(child.terminal.business_success, false)
+  assert.equal(reconcileOperationCorrelation(readyParent.id)!.terminal.state, 'succeeded')
+  assert.equal(operationCorrelationMetadataForTrace(readyParent.id)!.terminal_state, 'succeeded')
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', readyParent.id)
+  assert.equal(reconcileOperationCorrelation(readyParent.id)!.terminal.state, 'succeeded')
+  // Parent still running and the run later becomes ready: only the parent's own facts decide.
+  const running = sourceFixture(model, provider); sourceRun(running, 'running')
+  const runningParent = beginBusinessOperation({ id: `parent-${running.id}`, projectId: running.id, domain: 'source' })!
+  linkOperationAlias(runningParent.id, `source:${running.analysisId}`)
+  recordOperationOutcome(runningParent.id, { terminalState: 'running', termination: 'unknown' })
+  const rejectedWhileRunning = await app.inject({ method: 'POST', url: `/api/projects/${running.id}/script/source/analysis/request-recovery/prepare`,
+    headers: { 'x-ai-operation-id': 'rejected-running-child' }, payload: { analysis_id: running.analysisId, cas_token: 'bad', client_action_id: 'rejected-running-action', decision: 'reconcile_local' } })
+  assert.equal(rejectedWhileRunning.statusCode, 422)
+  assert.equal(reconcileOperationCorrelation(runningParent.id)!.terminal.state, 'running')
+  db.prepare("UPDATE analysis_runs SET status='ready' WHERE id=?").run(running.analysisId)
+  assert.equal(reconcileOperationCorrelation(runningParent.id)!.terminal.state, 'succeeded')
+  assert.equal(reconcileOperationCorrelation(runningParent.id)!.terminal.business_success, true)
+  assert.equal(operationCorrelationMetadataForTrace(runningParent.id)!.terminal_state, 'succeeded')
 })
