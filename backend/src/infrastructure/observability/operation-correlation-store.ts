@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { all, db, now, one } from '../../infrastructure/database/db.js'
 import {
-  operationConfirmationStates, operationEnvironment, operationEnvironments,
-  operationPersistenceStates, operationQuotaSources, operationRoundKinds, operationTerminalStates, operationTerminations,
-  safeOperationCode, safeOperationCount, safeOperationFacts, safeOperationId, safeOperationStage, safeOperationVersion,
+  mergeOperationFacts, operationConfirmationStates, operationDeliveries, operationEnvironment, operationEnvironments,
+  operationFailureCodes, operationPersistenceStates, operationQuotaSources, operationRoundKinds, operationTerminalMap,
+  operationTerminalStates, operationTerminations, safeOperationCode, safeOperationCount, safeOperationFacts, safeOperationId,
+  safeOperationStage, safeOperationVersion,
   type OperationConfirmationState, type OperationCorrelationMetadata, type OperationDomain, type OperationEnvironment,
   type OperationPersistenceState, type OperationQuotaSource, type OperationRoundKind, type OperationTerminalState,
   type OperationTermination, type OperationTraceState,
@@ -61,12 +62,6 @@ type OutcomeInput = { terminalState?: OperationTerminalState; termination?: Oper
   observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean }
 
 const runtimeId = randomUUID()
-const deliveries = new Set(['not_sent', 'rejected', 'accepted', 'output_started', 'completed', 'unknown'])
-const failureCodes = new Set(['output_limit', 'context_overflow', 'disconnected', 'refusal', 'invalid_tool', 'invalid_response',
-  'upstream_error', 'cancelled', 'network', 'rate_limit', 'timeout', 'http_error', 'unknown'])
-const terminalMap: Record<Exclude<OperationTerminalState, 'running'>, OperationTermination> = {
-  succeeded: 'completed', failed: 'failed', cancelled: 'cancelled', interrupted: 'unknown', partial: 'partial', unknown: 'unknown',
-}
 let tablesReady = false
 
 function buildVersion() {
@@ -126,10 +121,6 @@ export function resolveOperationCorrelation(value: string): OperationCorrelation
   return id ? row(id) || aliasTarget(id) : undefined
 }
 
-function mergeFacts(...values: Array<readonly string[] | string | undefined>): string[] {
-  return safeOperationFacts(values.flatMap(value => typeof value === 'string' ? (() => { try { return JSON.parse(value) as unknown } catch { return [] } })() : value))
-}
-
 export function beginBusinessOperation(input: BeginOperationInput): OperationCorrelationRow | undefined {
   initOperationCorrelation()
   const requested = safeOperationId(input.id) || randomUUID()
@@ -143,7 +134,7 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
       contract_version: existing.contract_version || safeOperationVersion(input.contractVersion),
       validation_version: existing.validation_version || safeOperationVersion(input.validationVersion),
       quota_source: existing.quota_source !== 'unknown' ? existing.quota_source : operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource! : existing.quota_source,
-      unknown_facts: mergeFacts(existing.unknown_facts, input.unknownFacts),
+      unknown_facts: mergeOperationFacts(existing.unknown_facts, input.unknownFacts),
     }
     db.prepare(`UPDATE operation_correlations SET operation_id=?,business_task_id=?,model_task_id=?,stage=?,contract_version=?,
       validation_version=?,quota_source=?,unknown_facts=?,updated_at=? WHERE id=?`).run(next.operation_id || null, next.business_task_id || null,
@@ -225,8 +216,8 @@ export function recordOperationSettlement(correlationId: string | undefined, inp
   const requestId = safeOperationId(input.requestId)
   if (!requestId) return
   const stamp = now(), existing = attempt(resolved.id, requestId)
-  const delivery = deliveries.has(String(input.delivery)) ? String(input.delivery) : 'unknown'
-  const failure = failureCodes.has(String(input.failureReason)) ? String(input.failureReason) : undefined
+  const delivery = operationDeliveries.has(String(input.delivery)) ? String(input.delivery) : 'unknown'
+  const failure = operationFailureCodes.has(String(input.failureReason)) ? String(input.failureReason) : undefined
   const httpStatus = safeOperationCount(input.httpStatus)
   const dispatched = existing?.dispatch_state === 'dispatched'
   const modelSuccess = dispatched && delivery === 'completed' && !failure && (httpStatus === undefined || httpStatus < 400)
@@ -277,7 +268,7 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   const forcedFailure = persistence === 'failed' || confirmation === 'failed'
   const requested: OperationTerminalState = forcedFailure && !['failed', 'cancelled'].includes(String(requestedTerminal)) ? 'failed' : requestedTerminal
   const requestedTermination = operationTerminations.includes(input.termination as OperationTermination) ? input.termination
-    : requested === 'running' ? 'unknown' : terminalMap[requested as Exclude<OperationTerminalState, 'running'>] || 'unknown'
+    : requested === 'running' ? 'unknown' : operationTerminalMap[requested as Exclude<OperationTerminalState, 'running'>] || 'unknown'
   const observedAt = typeof input.observedAt === 'number' && Number.isSafeInteger(input.observedAt) && input.observedAt >= 0
     ? input.observedAt : Date.now()
   const changed = requested !== resolved.terminal_state
@@ -290,7 +281,7 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   const terminal = replace ? requested : resolved.terminal_state
   const termination = replace ? requestedTermination : resolved.termination
   const terminalAt = replace && changed ? observedAt : resolved.terminal_at
-  const facts = mergeFacts(resolved.unknown_facts, input.unknownFacts)
+  const facts = mergeOperationFacts(resolved.unknown_facts, input.unknownFacts)
   if (!replace) facts.push('late_terminal_ignored')
   db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_at=?,confirmation_state=?,persistence_state=?,stage=coalesce(?,stage),
     result_count=coalesce(?,result_count),reuse_count=coalesce(?,reuse_count),business_task_id=coalesce(?,business_task_id),
@@ -316,9 +307,9 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
         db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_at=?,stage=coalesce(?,stage),result_count=max(result_count,?),
           reuse_count=max(reuse_count,?),unknown_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, parentAt, safeOperationStage(input.stage) || null,
           safeOperationCount(input.resultCount) ?? 0, safeOperationCount(input.reuseCount) ?? 0,
-          JSON.stringify(mergeFacts(parent.unknown_facts, facts)), now(), parent.id)
+          JSON.stringify(mergeOperationFacts(parent.unknown_facts, facts)), now(), parent.id)
       } else db.prepare('UPDATE operation_correlations SET unknown_facts=?,updated_at=? WHERE id=?')
-        .run(JSON.stringify(mergeFacts(parent.unknown_facts, ['late_terminal_ignored'])), now(), parent.id)
+        .run(JSON.stringify(mergeOperationFacts(parent.unknown_facts, ['late_terminal_ignored'])), now(), parent.id)
     }
   }
 }
@@ -342,7 +333,7 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
       db.prepare('UPDATE operation_correlations SET parent_id=? WHERE parent_id=?').run(target.id, other.id)
       db.prepare('UPDATE operation_correlation_aliases SET correlation_id=? WHERE correlation_id=?').run(target.id, other.id)
       db.prepare('UPDATE operation_correlations SET result_count=max(result_count,?),reuse_count=max(reuse_count,?),unknown_facts=?,updated_at=? WHERE id=?')
-        .run(other.result_count, other.reuse_count, JSON.stringify(mergeFacts(target.unknown_facts, other.unknown_facts)), stamp, target.id)
+        .run(other.result_count, other.reuse_count, JSON.stringify(mergeOperationFacts(target.unknown_facts, other.unknown_facts)), stamp, target.id)
       db.prepare('DELETE FROM operation_correlations WHERE id=?').run(other.id)
     }
     db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)').run(alias, target.id, stamp)

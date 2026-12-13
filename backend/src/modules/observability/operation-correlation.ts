@@ -3,8 +3,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { aiOperationHeader } from '@video-studio/shared/api/ai-operations'
 import { all, db, now, one, required, type Project } from '../../infrastructure/database/db.js'
 import {
-  correlationMetadata, operationConfirmationStates, operationPersistenceStates, operationTerminations, safeOperationCount, safeOperationCode,
-  safeOperationFacts, safeOperationId, safeOperationStage, safeOperationVersion,
+  correlationMetadata, mergeOperationFacts, operationConfirmationStates, operationDeliveries, operationFailureCodes,
+  operationPersistenceStates, operationTerminalMap, operationTerminations, safeOperationCount, safeOperationCode, safeOperationId,
+  safeOperationStage, safeOperationVersion,
   type OperationCorrelationMetadata, type OperationDomain, type OperationEnvironment, type OperationQuotaSource,
   type OperationConfirmationState, type OperationPersistenceState, type OperationRoundKind, type OperationTerminalState,
   type OperationTermination, type OperationTraceState,
@@ -34,15 +35,6 @@ export type OperationReconciliation = {
 const requestCorrelations = new WeakMap<FastifyRequest, string>()
 const requestStartedAt = new WeakMap<FastifyRequest, number>()
 const runtimeId = operationCorrelationRuntimeId
-const terminalMap: Record<Exclude<OperationTerminalState, 'running'>, OperationTermination> = {
-  succeeded: 'completed', failed: 'failed', cancelled: 'cancelled', interrupted: 'unknown', partial: 'partial', unknown: 'unknown',
-}
-const deliveries = new Set(['not_sent', 'rejected', 'accepted', 'output_started', 'completed', 'unknown'])
-const failureCodes = new Set(['output_limit', 'context_overflow', 'disconnected', 'refusal', 'invalid_tool', 'invalid_response',
-  'upstream_error', 'cancelled', 'network', 'rate_limit', 'timeout', 'http_error', 'unknown'])
-function mergeFacts(...values: Array<readonly string[] | string | undefined>): string[] {
-  return safeOperationFacts(values.flatMap(value => typeof value === 'string' ? (() => { try { return JSON.parse(value) as unknown } catch { return [] } })() : value))
-}
 export function operationCorrelationForRequest(request: FastifyRequest): string | undefined {
   return requestCorrelations.get(request)
 }
@@ -224,8 +216,8 @@ function legacyModelFacts(modelTaskIds: string[], correlated: Set<string>) {
       if (item.state === 'settled') settled++
       let metrics: Record<string, unknown> = {}
       try { metrics = JSON.parse(item.metrics) as Record<string, unknown> } catch { /* categories only */ }
-      const delivery = deliveries.has(String(metrics.delivery)) ? String(metrics.delivery) : undefined
-      const failure = failureCodes.has(String(metrics.failure_reason)) ? String(metrics.failure_reason) : undefined
+      const delivery = operationDeliveries.has(String(metrics.delivery)) ? String(metrics.delivery) : undefined
+      const failure = operationFailureCodes.has(String(metrics.failure_reason)) ? String(metrics.failure_reason) : undefined
       attempts.push({ request_id: item.id, model_task_id: id, transport: safeOperationCode(metrics.transport_kind) || 'unknown',
         dispatch: 'unknown', settlement: item.state === 'settled' ? 'settled' : 'unknown', ...(delivery ? { delivery } : {}),
         model_success: false, metrics_only: item.state === 'settled', result_reused: false, ...(failure ? { failure } : {}),
@@ -277,11 +269,11 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   }
   if (terminal === 'running' && resolved.runtime_id !== runtimeId) { terminal = 'interrupted'; terminalSource = 'runtime' }
   const termination = operationTerminations.includes(resolved.termination) && resolved.termination !== 'unknown'
-    ? resolved.termination : terminal === 'running' ? 'unknown' : terminalMap[terminal as Exclude<OperationTerminalState, 'running'>] || 'unknown'
+    ? resolved.termination : terminal === 'running' ? 'unknown' : operationTerminalMap[terminal as Exclude<OperationTerminalState, 'running'>] || 'unknown'
   const trace = resolved.trace_id ? { name: 'ai_operation', state: 'present' as const, trace_id: resolved.trace_id, ...(resolved.root_span_id ? { root_span_id: resolved.root_span_id } : {}) }
     : domainFacts?.trace?.trace_id ? { name: 'ai_operation', ...domainFacts.trace }
       : { name: 'ai_operation', state: resolved.trace_state === 'unknown' ? 'unknown' as const : resolved.trace_state }
-  const unknown = mergeFacts(resolved.unknown_facts, domainFacts?.unknown, [])
+  const unknown = mergeOperationFacts(resolved.unknown_facts, domainFacts?.unknown, [])
   if (trace.state === 'unknown' || trace.state === 'absent') unknown.push('trace_correlation_unknown')
   if (!resolved.contract_version && !domainFacts?.contractVersion) unknown.push('contract_version_unknown')
   if (!resolved.validation_version && !domainFacts?.validationVersion) unknown.push('validation_version_unknown')
@@ -309,7 +301,7 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
       metrics_only_count: correlated.metricsOnly, auxiliary_dispatch_count: correlated.auxiliary,
       legacy_attempt_count: legacy.count, legacy_settled_count: legacy.settled,
       result_count: Math.max(resolved.result_count, domainFacts?.resultCount || 0), reuse_count: Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0) },
-    attempts: allAttempts, unknown_facts: mergeFacts(unknown), created_at: resolved.created_at, updated_at: resolved.updated_at }
+    attempts: allAttempts, unknown_facts: mergeOperationFacts(unknown), created_at: resolved.created_at, updated_at: resolved.updated_at }
 }
 
 export function operationCorrelationMetadataForTrace(value: string): OperationCorrelationMetadata | undefined {

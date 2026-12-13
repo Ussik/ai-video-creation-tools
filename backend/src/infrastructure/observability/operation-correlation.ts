@@ -138,3 +138,17 @@ export function correlationMetadata(value: Partial<OperationCorrelationMetadata>
   if (facts.length) result.unknown_facts = facts
   return result as OperationCorrelationMetadata
 }
+
+/** One code-owned mapping is shared by the store and the reconciliation view;
+ * stages may still project different business meanings from these facts. */
+export const operationDeliveries = new Set(['not_sent', 'rejected', 'accepted', 'output_started', 'completed', 'unknown'])
+export const operationFailureCodes = new Set(['output_limit', 'context_overflow', 'disconnected', 'refusal', 'invalid_tool',
+  'invalid_response', 'upstream_error', 'cancelled', 'network', 'rate_limit', 'timeout', 'http_error', 'unknown'])
+export const operationTerminalMap: Record<Exclude<OperationTerminalState, 'running'>, OperationTermination> = {
+  succeeded: 'completed', failed: 'failed', cancelled: 'cancelled', interrupted: 'unknown', partial: 'partial', unknown: 'unknown',
+}
+export function mergeOperationFacts(...values: Array<readonly string[] | string | undefined>): string[] {
+  return safeOperationFacts(values.flatMap(value => typeof value === 'string' ? (() => {
+    try { return JSON.parse(value) as unknown } catch { return [] }
+  })() : value))
+}
