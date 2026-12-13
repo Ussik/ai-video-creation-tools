@@ -420,3 +420,9 @@ test('missing relationships or one of the nine outline columns are rejected by t
     .map(type => ({ artifact_type: type, title: type, content: `${type}正文。` })), scenes: [] }
   assert.throws(() => workflowGenerationDraftSchema.parse(outline), /分集大纲/)
 })
+
+test('fixture guards fail closed instead of guessing a stage or inventing a scene identity', () => {
+  assert.throws(() => workflowReplayArtifactTypes('没有类型的供应商提示', workflowReplayStageTypes.outline), /does not declare/)
+  assert.throws(() => workflowReplayArtifactTypes('本次文档类型必须且只允许 characters、relationships', workflowReplayStageTypes.outline), /expected/)
+  assert.throws(() => workflowReplayCoverage([{ id: 'shot-without-scene', source_scene_id: null, prompt: '人物进入画面' }]), /no source scene/)
+})
