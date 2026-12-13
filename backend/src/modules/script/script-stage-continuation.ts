@@ -309,6 +309,9 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
     } else if (!(state.scenes.every((scene, index) => incoming.scenes[index] && signature(scene) === signature(incoming.scenes[index])) &&
       incomingIssues.length >= state.sceneIssues.length)) {
       const offset = state.scenes.length + state.sceneIssues.length
+      if (offset + incoming.scenes.length + incomingIssues.length > episodeSceneIssueLimits.items) {
+        throw failure('分集场次超过当前数据结构允许的100场，已保留此前完整结果。', 'stage_continuation_capacity')
+      }
       state.scenes.push(...incoming.scenes)
       state.sceneIssues.push(...incomingIssues.map(issue => ({ ...issue, index: issue.index + offset })))
     } else {
@@ -745,7 +748,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
             if (attempt > 1) options.onProgress?.('正在纠正输出格式，保留已生成正文；完成后重新校验。')
             options.onAttempt?.(attempt, diagnostics)
           }, onRetry: options.onRetry })
-        return done(finalDraft(result))
+        return done(finalDraft({ artifacts: state.artifacts, scenes: state.scenes }))
       } catch (error) {
         if (error === repairProjectScenes) return correctProjectScenes()
         if (error === retainedSceneIssues) { state.initialEnded = true; persist(); return done(finalDraft({ artifacts: state.artifacts, scenes: state.scenes })) }

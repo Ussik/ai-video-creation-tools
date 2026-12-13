@@ -25,7 +25,8 @@ export function scriptOperationSkillTask(action: DocumentAction | null, workflow
   if (workflow) return { workflow_stage: workflow.stage, ...(workflow.intent === 'source_outline' ? { task_kind: 'source_analysis' } : {}) }
   return undefined
 }
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: Array<{ id: string; heading: string }> }
+export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[] }
 export type ScriptToolDraft = {
   source_update?: ScriptSourceUpdate;
   source_version?: string | null;

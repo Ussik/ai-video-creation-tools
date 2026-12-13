@@ -125,7 +125,7 @@ import { findingIdentity, rememberFindingResolutions, reconcileFindingResolution
 import { semanticContinuitySchema, semanticContinuityPrompt, parseSemanticContinuity } from './modules/storyboard/continuity-semantics.js'
 import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, type ScriptToolDraft } from './modules/script/script-document-tools.js'
 import { documentHealth, documentReviewSchema } from './modules/script/script-document-review.js'
-import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, saveWorkflowScenes } from './modules/script/script-document-tools.js'
+import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, saveWorkflowScenes, bindEpisodeSceneIdentities, episodeDraftCoverage } from './modules/script/script-document-tools.js'
 import { canRepairEpisodeSceneIdentity, repairEpisodeSceneIdentity } from './modules/script/script-episode-scene-identity.js'
 import { registerModelRoutes } from './modules/models/routes.js'
 import { checkProtocol, validateSettings } from './modules/models/validation.js'
@@ -2440,6 +2440,10 @@ function directorGenerationSteps(store: ReturnType<typeof generationCheckpointSt
   } })
 }
 
+export function legacyEpisodeStageValue(result: Pick<WorkflowDraft, 'artifacts' | 'scenes' | 'scene_issues'>) {
+  return { artifacts: result.artifacts, scenes: result.scenes, ...(result.scene_issues?.length ? { scene_issues: result.scene_issues } : {}) }
+}
+
 async function directorTextOutput(project: Project, model: Model, provider: Provider, data: DirectorInput, prompt: string,
   onEvent: (event: Record<string, unknown>) => void = () => {}, signal?: AbortSignal, activity?: ReturnType<typeof activityRecorder>, validate?: (draft: Parameters<typeof validateWorkflowScenes>[1]) => void, _preserveSource = false,
   onMetrics?: (metrics: TextRequestMetrics) => void, checkpointContext?: string, legacyCheckpointContext?: string,
@@ -2577,8 +2581,8 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
         activity.finish(step, 'succeeded', { summary: '已请求一次格式修正，结果将重新校验' })
       } },
     })
-    return { artifacts: result.artifacts, scenes: result.scenes }
-  }, value => { const result = workflowEnvelope.parse(value); validateAuthoredDraft(workflowGenerationDraftSchema.parse({ ...data.workflow!, ...result })); return result }) : await executeScriptWorkPlan({
+    return legacyEpisodeStageValue(result)
+  }, value => { const result = workflowGenerationDraftSchema.parse({ ...data.workflow!, ...(value as object) }); validateAuthoredDraft(result); return legacyEpisodeStageValue(result) }) : await executeScriptWorkPlan({
     request: data.workflow, steps: steps!, signal, contextRetrieval: true, contextSource,
     ...(designCatalogType && manuscript ? { manuscriptDesign: {
       instructions: buildScriptDirectorChatPrompt(project, data, designCatalogType === 'props' ? { propUnit: true } : { locationUnit: true }),
@@ -2879,11 +2883,12 @@ export function buildApp(): FastifyInstance {
   registerJobQueueRoutes(app)
   void app.register(multipart, { limits: { fileSize: 300 * 1024 * 1024, files: 1, fields: 2 } })
   app.setErrorHandler((error, request, reply) => {
-    const issue = error as Error & { statusCode?: number; raw_output?: string; diagnostics?: string; code?: unknown; diagnostic?: unknown; retryAt?: number }
+    const issue = error as Error & { statusCode?: number; raw_output?: string; diagnostics?: string; code?: unknown; diagnostic?: unknown; identity_review?: unknown; retryAt?: number }
     const code = currentModelRequestContext()?.signal?.aborted ? 499 : error instanceof ZodError ? 422 : Math.max(400, Math.min(Number(issue.statusCode) || 500, 599))
     reply.code(code).send({ ...aiErrorFields(issue, code), detail: code === 500 ? '服务器处理失败' : issue.message,
       ...(code !== 500 && issue.raw_output ? { raw_output: issue.raw_output } : {}), ...(code !== 500 && issue.diagnostics ? { diagnostics: issue.diagnostics } : {}),
       ...(code !== 500 && issue.diagnostic ? { diagnostic: issue.diagnostic } : {}),
+      ...(code !== 500 && Array.isArray(issue.identity_review) ? { identity_review: issue.identity_review } : {}),
       ...(typeof issue.retryAt === 'number' ? { retry_at: issue.retryAt } : {}) })
     if (code === 500) console.error(error)
     else if (code >= 500 && issue.diagnostics) console.error('模型请求失败', {
@@ -3611,6 +3616,20 @@ export function buildApp(): FastifyInstance {
     const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)
     required<Project>('projects', id)
     return discardToolDraft(id, draftId, z.object({ version: z.string().min(1) }).strict().parse(request.body).version)
+  })
+  app.post('/api/projects/:id/script/director/draft/check', async request => {
+    const { id } = parse(idParams, request.params)
+    required<Project>('projects', id)
+    const data = parse(workflowCommitInput, request.body)
+    if (data.stage !== 'episode') return { identity_review: [], scenes: data.scenes, coverage: null }
+    if (data.operation === 'regenerate') invalid('分集重新设计须先生成可预览的版本草稿，再从草稿确认保存，不能直接覆盖正文与场次')
+    const current = projectScript(id)
+    if (data.episode_version && data.episode_version !== episodeVersion(id, current, data)) {
+      throw Object.assign(new Error('本集版本或分场数量已变化，请重新核对完整草稿'), { statusCode: 409 })
+    }
+    // Temporary identity check only: no document, scene or task write.
+    const identity_review = bindEpisodeSceneIdentities(data, current, { allowReview: true, allowPartial: true })
+    return { identity_review, scenes: data.scenes, coverage: episodeDraftCoverage(data) }
   })
   app.put('/api/projects/:id/script/director/draft', async request => {
     const { id } = parse(idParams, request.params)

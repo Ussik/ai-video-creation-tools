@@ -352,9 +352,11 @@ function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: st
   }
 }
 
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: Array<{ id: string; heading: string }> }
-function sourceCandidates(sources: ScriptScene[]) {
-  return sources.map(source => ({ id: source.id, heading: source.heading }))
+export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[] }
+function sourceCandidates(sources: ScriptScene[]): SceneIdentityCandidate[] {
+  return sources.map(({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }) =>
+    ({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }))
 }
 function sceneMatchScore(scene: WorkflowDraft['scenes'][number], source: ScriptScene) {
   const evidence = sceneEvidence(scene), saved = sceneEvidence(source)
@@ -385,7 +387,7 @@ export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: Script
   }
   for (const [index, scene] of draft.scenes.entries()) {
     if (assigned.has(index) || issues.some(issue => issue.scene_index === index)) continue
-    const scoredAll = sources.map(source => ({ id: source.id, heading: source.heading, score: sceneMatchScore(scene, source) }))
+    const scoredAll = sources.map(source => ({ source, id: source.id, heading: source.heading, score: sceneMatchScore(scene, source) }))
       .filter(item => item.score > 0).sort((a, b) => b.score - a.score)
     const scored = scoredAll.filter(item => !claimed.has(item.id))
     if (scored.length && (scored.length === 1 || scored[0]!.score > scored[1]!.score)) {
@@ -396,10 +398,10 @@ export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: Script
       claimed.set(scored[0]!.id, index); assigned.set(index, scored[0]!.id)
     } else if (scored.length) {
       issues.push({ scene_index: index, message: `第 ${index + 1} 场无法唯一确认对应旧场，请修改标题/正文或填写原场次ID`,
-        candidates: scored.map(({ id, heading }) => ({ id, heading })) })
+        candidates: scored.map(item => sourceCandidates([item.source])[0]!) })
     } else if (scoredAll.length) {
       issues.push({ scene_index: index, message: `第 ${index + 1} 场与已对应旧场内容相近，但没有剩余旧场可唯一对应；请确认它是新场并修改差异，或填写原场次ID`,
-        candidates: scoredAll.map(({ id, heading }) => ({ id, heading })) })
+        candidates: scoredAll.map(item => sourceCandidates([item.source])[0]!) })
     }
   }
   const mentioned = new Set(issues.flatMap(issue => issue.candidates.map(candidate => candidate.id)))
@@ -408,7 +410,7 @@ export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: Script
     const bad = draft.scene_issues?.find(issue => (issue.raw as { source_scene_id?: unknown } | null)?.source_scene_id === source.id)
     if (bad) { claimed.set(source.id, -1); continue }
     if (mentioned.has(source.id)) continue
-    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`, candidates: sourceCandidates(sources) })
+    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`, candidates: sourceCandidates([source]) })
   }
   draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
   if (issues.length && !options.allowReview) {

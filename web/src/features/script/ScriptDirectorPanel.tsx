@@ -43,7 +43,7 @@ import {
   Ellipsis,
   BookOpen,
 } from 'lucide-react'
-import { api, json } from '../../shared/api/api'
+import { api, json, type ApiError } from '../../shared/api/api'
 import type { Asset, Job, Model, ProjectDetail, Provider, ScriptArtifact, ScriptArtifactType, ScriptGenerationOptions } from '../../shared/api/api'
 import type { ScriptAction } from '../canvas/ProjectCanvas'
 import CreativeSkillSelector from '../skills/CreativeSkillSelector'
@@ -97,7 +97,7 @@ import { workflowRequestForStage, workflowRequestSnapshot, outlineGenerationIssu
 import { canAdoptReply, classificationBatch, classificationKey, followingMessages, replyRecognitionState, activeReplyChoice, replyChoices, replyDisplayText, replyClassificationVersion, contextualReplyTypes, type ReplyClassification } from './script-reply'
 import { regenerationSource } from './director-regeneration'
 import { directorChatContext } from './director-chat-context'
-import { documentTaskPrompt, scriptOperationSkillTask, toolDraftArtifacts, toolDraftScenes, toolDraftStage, toolDraftOutcome, editedToolDraft, type DocumentAction, type ScriptToolDraft, type StoryDecision } from './script-tools'
+import { documentTaskPrompt, scriptOperationSkillTask, toolDraftArtifacts, toolDraftScenes, toolDraftStage, toolDraftOutcome, editedToolDraft, type DocumentAction, type ScriptToolDraft, type SceneIdentityReview, type StoryDecision } from './script-tools'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import { useThemeVisuals } from './useThemeVisuals'
 import { isScriptThemeCategory, neutralThemeArtwork, scriptThemeArtwork, scriptThemeCategories } from '@video-studio/shared/script/script-theme-catalog'
@@ -127,6 +127,7 @@ type GeneratedArtifact = {
 type GenerationCheckpointReference = { checkpoint_key: string; updated_at: string }
 type GeneratedScript = {
   episode_version?: string
+  identity_review?: SceneIdentityReview[]
   scene_issues?: WorkflowDraft['scene_issues']
   source_version?: string | null
   source_update?: ScriptSourceUpdate
@@ -347,6 +348,7 @@ function restoreWorkflowDraft(projectId: string, script?: ProjectDetail['script'
       ...(value.source_version !== undefined ? { source_version: value.source_version } : {}),
       episode_version: value.episode_version,
       scene_issues: value.scene_issues ?? value.tool_draft?.workflow?.scene_issues,
+      identity_review: Array.isArray(value.identity_review) ? value.identity_review : value.tool_draft?.identity_review,
       ...(value.workflow ? { workflow: workflowRequestSnapshot(value.workflow) } : {}),
       ...(value.tool_draft ? { tool_draft: value.tool_draft } : {}),
       ...(value.source_update ? { source_update: value.source_update } : value.tool_draft?.source_update ? { source_update: value.tool_draft.source_update } : {}),
@@ -770,7 +772,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   }), [models, providers])
   const [options, setOptions] = useState<ScriptGenerationOptions>(() => restoreWorkflowDraft(detail.id, detail.script)?.generation_options || optionsFromDetail(detail))
   const [idea, setIdea] = useState(detail.brief || '')
-  const [working, setWorking] = useState<'chat' | 'prompt' | 'save' | 'shots' | null>(null)
+  const [working, setWorking] = useState<'chat' | 'prompt' | 'save' | 'recheck' | 'shots' | null>(null)
   const [canvasNodeProposalBusy, setCanvasNodeProposalBusy] = useState(false)
   const { modelId, selectModel } = useSharedModelSelection('text', availableModels, {
     locked: working !== null || sourceUploading || canvasNodeProposalBusy, active: !hidden,
@@ -1921,7 +1923,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     if (!draft || draft.status === 'discarded') { setGenerated(current => current?.tool_draft ? null : current); setPreviewOpen(false); return }
     const artifacts = toolDraftArtifacts(draft)
     if (draft.status === 'saved' && artifacts.length) setLastSavedArtifactKey(artifactKey(artifacts[0]))
-    setGenerated({ tool_draft: draft, source_update: draft.source_update, ...(draft.workflow ? { workflow: draft.workflow } : {}), resource_changes: draft.resource_changes,
+    setGenerated({ tool_draft: draft, source_update: draft.source_update, ...(draft.workflow ? { workflow: draft.workflow } : {}), identity_review: draft.identity_review, resource_changes: draft.resource_changes,
       scene_issues: draft.workflow?.scene_issues,
       outline: artifacts.find(item => item.artifact_type === 'outline')?.content || detail.script.outline,
       characters: artifacts.find(item => item.artifact_type === 'characters')?.content || detail.script.characters,
@@ -2626,6 +2628,40 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     finally { if (mountedRef.current && version === sourceReadVersion.current) setSourceLoading(false) }
   }
 
+  async function recheckGeneratedIdentity() {
+    if (!generated || busy || scriptSaved) return
+    setWorking('recheck'); setError(null)
+    try {
+      if (generated.tool_draft) {
+        const draft = await syncEditedToolDraft()
+        if (draft?.identity_review?.length) setError('仍有分场身份待核对：请从本集旧场中认领，或更正标题和正文后重新核对。')
+        else onNotice('分场身份已核对，可以确认保存')
+        return
+      }
+      if (!generated.workflow) return
+      const payload = {
+        ...generated.workflow,
+        ...(generated.source_version !== undefined ? { source_version: generated.source_version } : {}),
+        episode_version: generated.episode_version,
+        scene_issues: generated.scene_issues?.length ? generated.scene_issues : undefined,
+        ...(generated.source_update ? { source_update: generated.source_update } : {}),
+        artifacts: generated.artifacts.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
+        scenes: generated.scenes.map(({ episode_number: _episode, ...scene }) => scene),
+      }
+      const result = await api<{ identity_review?: SceneIdentityReview[] }>(`/projects/${detail.id}/script/director/draft/check`, json('POST', payload))
+      const review = result.identity_review || []
+      setGenerated(current => current ? { ...current, identity_review: review } : current)
+      setPreviewOpen(true)
+      if (review.length) setError('仍有分场身份待核对：请从本集旧场中认领，或更正标题和正文后重新核对。')
+      else onNotice('分场身份已核对，可以确认保存')
+    } catch (issue) {
+      const review = (issue as ApiError).identity_review
+      if (Array.isArray(review)) setGenerated(current => current ? { ...current, identity_review: review as SceneIdentityReview[] } : current)
+      setPreviewOpen(true)
+      setError(`核对分场身份失败：${readableError(issue)}`)
+    } finally { setWorking(null) }
+  }
+
   async function saveGenerated(confirmed?: boolean) {
     const coverage = confirmed ? { scene_coverage_confirmed: true } : {}
     const brief = messages.find((message) => message.role === 'user')?.text.trim() || idea.trim()
@@ -2728,6 +2764,11 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         onNotice('剧本已写入项目，项目刷新失败，请稍后重试')
       }
     } catch (issue) {
+      const review = (issue as ApiError).identity_review
+      if (Array.isArray(review)) {
+        setGenerated(current => current ? { ...current, identity_review: review as SceneIdentityReview[] } : current)
+        setPreviewOpen(true)
+      }
       setError(`保存失败：${readableError(issue)}`)
     } finally {
       setWorking(null)
@@ -3252,7 +3293,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     <DirectorCandidatePreview projectId={detail.id} resolution={draftResolution} opened={candidatePreviewOpen && activeFocus === 'all' && !hidden && !minimized}
       onClose={() => setCandidatePreviewOpen(false)} onRefresh={refreshToolState} />
     {liveRevision && <RevisionProgress task={liveRevision} working={working === 'chat'} />}
-    {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={confirmed => void saveGenerated(confirmed)} onDiscard={() => void discardGenerated()}
+    {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={confirmed => void saveGenerated(confirmed)} onRecheck={() => void recheckGeneratedIdentity()} onDiscard={() => void discardGenerated()}
       onContinue={generated.tool_draft?.revision_task ? continueRevisionTask : undefined}
       profileNames={Object.fromEntries((detail.visual_profiles || []).map(profile => [profile.id, `${profile.name} · ${profile.variant}`]))} sceneNames={Object.fromEntries(detail.script.scenes.map(scene => [scene.id, scene.heading]))} />}
     {!artifactsOpen && !workflowOpen && <>

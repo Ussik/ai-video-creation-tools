@@ -444,6 +444,27 @@ test('100 legal scenes are accepted and 101 scenes retain the capacity contract 
     (error: unknown) => (error as { code?: string }).code === 'stage_continuation_capacity')
 })
 
+test('cumulative 60+40 keeps all scenes and 60+41 returns capacity without losing the retained prefix', async () => {
+  const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]
+  const initial = Array.from({ length: 60 }, (_, index) => scene(`旧场${index + 1}`))
+  const extra = (count: number) => Array.from({ length: count }, (_, index) => scene(`续场${index + 1}`))
+  const input_hash = createHash('sha256').update(JSON.stringify({ strategy: 'stage-semantic-stream-v1', request: req, prompt: sourcePrompt })).digest('hex')
+  const state = stageContinuationStateSchema.parse({ version: 1, round: 1, initialEnded: true, artifacts, scenes: initial,
+    target: 'episode_script', mode: 'scenes', blocks: [], noProgress: 0 })
+  const checkpoint: GenerationCheckpoint = { steps: { 'draft:stream:state': { input_hash, value: state } } }
+  const page = (count: number) => JSON.stringify({ blocks: extra(count).map((item, index) => ({ id: `scene:${count}:${index}`, title: '第1集', content: '', scenes: [item] })), complete: true })
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async () => page(40), { steps: createGenerationSteps({ checkpoint }) })
+  assert.equal(draft.scenes.length, 100)
+  assert.deepEqual(draft.scenes.slice(0, 60), initial)
+  const store = { checkpoint: structuredClone(checkpoint) }
+  const steps = createGenerationSteps({ checkpoint: store.checkpoint, save: value => { store.checkpoint = structuredClone(value) } })
+  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async () => page(41), { steps }),
+    (error: unknown) => (error as { code?: string }).code === 'stage_continuation_capacity')
+  const retained = store.checkpoint.steps['draft:stream:state']!.value as { scenes: unknown[] }
+  assert.equal(retained.scenes.length, 60)
+})
+
 test('a continuation scene that would cross the 100-scene limit stops with the capacity code', async () => {
   const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
   const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]

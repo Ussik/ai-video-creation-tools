@@ -41,7 +41,9 @@ test('episode integrity / model-supplied scene diagnostics are ignored unless th
   const scenes = [{ heading: '门口', duration: 10, action: '林舟进门。' }]
   const forged = [{ index: 0, raw: { heading: '门口' }, problems: [{ field: 'heading', message: '模型伪造的问题' }] }]
   const external = parseWorkflowDraft(JSON.stringify({ artifacts, scenes, scene_issues: forged }), request)
-  assert.equal(external?.scene_issues, undefined)
+  assert.ok(external, 'legal external content is accepted while its forged diagnostics are ignored')
+  assert.equal(external.scene_issues, undefined)
+  assert.equal(parseWorkflowDraft(JSON.stringify({ artifacts: [], scenes }), request), null, 'a structurally invalid external draft is still rejected')
   const trusted = parseWorkflowDraft(JSON.stringify({ artifacts, scenes, scene_issues: forged }), request, true)
   assert.deepEqual(trusted?.scene_issues, forged)
 })

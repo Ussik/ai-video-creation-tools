@@ -75,7 +75,9 @@ export const workflowScene = z.object({
     .describe('本场完整剧情的估计表演时长，单位为秒，1至600的整数；按完整对白、旁白、动作与必要停顿估计，不是镜头秒数，不按固定字速或机械均分'),
 })
 
-// Only the server adds these diagnostics. Keep them out of model request schemas.
+// Only the server adds these diagnostics. Model/external candidates may carry
+// scene_issues, but parseWorkflowDraft ignores them unless this is the server's
+// own trusted serialization roundtrip.
 const episodeSceneItems = z.array(z.unknown()).max(episodeSceneIssueLimits.items)
 const generatedScene = workflowScene.strict()
 
@@ -307,7 +309,7 @@ const episodeCandidateEnvelope = workflowEnvelope.extend({ scenes: episodeSceneI
   .transform(value => value.scene_issues ? value : { artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) })
 // Untrusted model/external text may include scene_issues; recompute from the
 // actual scenes so only server diagnostics can become candidate state.
-const episodeCandidateEnvelopeUntrusted = workflowEnvelope.extend({ scenes: episodeSceneItems })
+const episodeCandidateEnvelopeUntrusted = workflowEnvelope.extend({ scenes: episodeSceneItems, scene_issues: z.unknown().optional() })
   .transform(value => ({ artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) }))
 
 export function workflowDraftFieldInstructions(stage: WorkflowStage, artifactTypes: readonly string[] = stageTypes[stage]): string {

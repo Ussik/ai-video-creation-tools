@@ -11,6 +11,7 @@ process.env.VIDEO_STUDIO_DATA_DIR = directory
 const { buildApp } = await import('../src/app.js')
 const { db, all } = await import('../src/infrastructure/database/db.js')
 const { episodeVersion } = await import('../src/modules/script/script-document-tools.js')
+const { stageContinuationStateSchema } = await import('../src/modules/script/script-stage-continuation.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'episode continuation regression uses an isolated database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -476,6 +477,47 @@ test('tool supplement persists ambiguous identity for reopen and resolves only w
   await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: edited.version, approved: true, scene_coverage_confirmed: true })
   assert.deepEqual(f.formal().scenes.map(scene => scene.id), [ids[1], ids[0]])
   assert.equal(counter.calls, 1)
+})
+
+test('ordinary and adopted drafts expose a temporary identity check without writing before explicit ids resolve', async () => {
+  const f = await fixture()
+  const twin = { ...threeScenes[0], heading: '同名场', action: '完全相同的动作。', dialogue: '完全相同的对白。' }
+  const body = `第1场 ${twin.heading}\n${twin.action}\n第2场 ${twin.heading}\n${twin.action}`
+  await adopt(f, { draft: legacyDraft([twin, twin], body) }, 200, true)
+  const ids = f.formal().scenes.map(scene => scene.id)
+  const shots = await api('POST', `/api/projects/${f.project.id}/script/convert-to-shots`, { scene_ids: ids })
+  const snapshot = () => { const formal = f.formal(); return { outline: formal.script[0]?.outline || '', characters: formal.script[0]?.characters || '',
+    generation_options: {}, artifacts: formal.documents, scenes: formal.scenes } }
+  const draft = (scenes: unknown[]) => ({ stage: 'episode', operation: 'generate', episode_number: 1, source_version: null,
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: body }], scenes })
+  const version = (scenes: unknown[]) => episodeVersion(f.project.id, snapshot() as never, draft(scenes) as never)
+  const before = JSON.stringify(f.formal().scenes)
+  const blocked = await app.inject({ method: 'PUT', url: `${f.director}/draft`, payload: { ...draft([twin, twin]), scene_coverage_confirmed: true, episode_version: version([twin, twin]) } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'episode_scene_identity_review_required')
+  assert.ok(JSON.parse(blocked.body).identity_review.length)
+  assert.equal(JSON.stringify(f.formal().scenes), before, 'a rejected ordinary save writes no scene')
+  const check = await api('POST', `${f.director}/draft/check`, { ...draft([twin, twin]), episode_version: version([twin, twin]) })
+  assert.equal(check.identity_review.length, 2)
+  assert.equal(JSON.stringify(f.formal().scenes), before, 'the temporary check writes no scene')
+  const explicit = [{ ...twin, source_scene_id: ids[1] }, { ...twin, source_scene_id: ids[0] }]
+  const checked = await api('POST', `${f.director}/draft/check`, { ...draft(explicit), episode_version: version(explicit) })
+  assert.deepEqual(checked.identity_review, [])
+  assert.equal(JSON.stringify(f.formal().scenes), before, 'a successful check still writes nothing')
+  await api('PUT', `${f.director}/draft`, { ...draft(explicit), episode_version: version(explicit), scene_coverage_confirmed: true })
+  assert.deepEqual(f.formal().scenes.map(scene => scene.id), [ids[1], ids[0]])
+  const savedShots = all<{ id: string; source_scene_id: string }>('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+  for (const shot of shots.shots) assert.equal(savedShots.find(item => item.id === shot.id)?.source_scene_id, shot.source_scene_id)
+})
+
+test('the legacy app stage roundtrip carries server scene diagnostics into the checkpoint value', async () => {
+  const { legacyEpisodeStageValue } = await import('../src/app.js')
+  const scenario = { artifacts: [{ artifact_type: 'episode_script' as const, title: '第1集', content: '正文' }],
+    scenes: [threeScenes[0]!, threeScenes[2]!],
+    scene_issues: [{ index: 1, raw: { ...threeScenes[1], heading: '', duration: 0 }, problems: [{ field: 'heading', message: '标题不能为空' }] }] }
+  const value = legacyEpisodeStageValue(scenario)
+  assert.deepEqual(value.scene_issues, scenario.scene_issues)
+  assert.deepEqual(value.scenes, scenario.scenes)
 })
 
 test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {

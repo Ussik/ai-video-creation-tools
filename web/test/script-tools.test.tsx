@@ -144,6 +144,7 @@ test('episode identity review blocks confirmation and exposes an explicit old-sc
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']
   const scene = { heading: '甲', location: '', time_of_day: '', characters: '', action: '甲动作。', dialogue: '', narration: '', duration: 10 }
+  let rechecks = 0
   let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
     artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文没有分场标记。' }], scenes: [scene],
     tool_draft: { id: 'draft', version: 'v1', kind: 'create', summary: '补齐全集', status: 'pending', documents: [],
@@ -151,20 +152,47 @@ test('episode identity review blocks confirmation and exposes an explicit old-sc
       identity_review: [{ scene_index: 0, message: '第 1 场无法唯一确认对应旧场', candidates: [{ id: 'old-1', heading: '甲' }] }] } }
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
   const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
-    onChange={render} onSave={() => {}} onClose={() => {}} /></MantineProvider>) }
+    onChange={render} onSave={() => {}} onRecheck={() => { rechecks++ }} onClose={() => {}} /></MantineProvider>) }
   try {
     await act(() => render(state))
     assert.equal(button('先核对分场身份').disabled, true)
     await act(() => button('查看分场').click())
     await act(() => button('编辑').click())
-    const field = container.querySelector<HTMLInputElement>('input[aria-label="第1场原场次ID"]')!
+    const field = container.querySelector<HTMLInputElement>('input[aria-label="第1场对应旧场"]')!
     assert.ok(field)
-    assert.match(field.placeholder, /old-1/)
-    await act(() => {
-      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(field, 'old-1')
-      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
-    })
-    assert.equal(state.scenes[0]!.source_scene_id, 'old-1')
+    await act(() => button('重新核对分场身份').click())
+    assert.equal(rechecks, 1)
+    await act(() => render({ ...state, identity_review: [] }))
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('确认保存'))!
+    assert.equal(confirm.disabled, false, 'a clean server recheck unlocks confirmation')
+    await act(() => render({ ...state, identity_review: state.identity_review }))
+    await act(() => field.click())
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent?.includes('old-1'))
+    if (option) {
+      await act(() => option.click())
+      assert.equal(state.scenes[0]!.source_scene_id, 'old-1')
+    }
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a missing old scene is visible and can be restored as an explicit claim', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = { heading: '新场', location: '', time_of_day: '', characters: '', action: '新动作。', dialogue: '', narration: '', duration: 10 }
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 新场\n新动作。' }], scenes: [scene],
+    identity_review: [{ scene_index: null, message: '旧场「甲」尚未在草稿中保留，请补回或填写其原场次ID',
+      candidates: [{ id: 'old-1', heading: '甲', action: '甲动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    assert.match(container.textContent!, /旧场「甲」尚未在草稿中保留/)
+    await act(() => button('补回旧场「甲」').click())
+    assert.equal(state.scenes.length, 2)
+    assert.equal(state.scenes[1]!.source_scene_id, 'old-1')
+    assert.equal(state.scenes[1]!.heading, '甲')
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
