@@ -74,7 +74,7 @@ async function setup() {
     assert.equal(response.statusCode, status, response.body); return response.json()
   }
   const planningContext = (sceneIds = [scene.id]) => invoke('context', { scene_ids: sceneIds })
-  return { project, scene, other, routes, calls,
+  return { project, scene, other, routes, calls, context,
     setPlan: (value: PlanValue) => { planValue = value },
     setReview: (value: { issues: unknown[] }, throws = false) => { reviewResult = value; reviewThrows = throws },
     plan: async (extra: object = {}, status = 200) => {
@@ -205,13 +205,20 @@ test('save-only then existing production is revalidated against the original tar
   run('UPDATE shots SET deleted_at=NULL WHERE id=?', shots[1]!.id)
   const repeated = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
   assert.equal(repeated.plan_acceptance.status, 'verified')
-  // A new plan with a credential but no acceptance is not old history.
+  // A new plan with a saved credential but no acceptance is not old history.
+  const marked = one<{ id: string }>("SELECT id FROM storyboard_plan_credentials WHERE project_id=? AND saved_request_id != ''", f.project.id)!
+  assert.ok(marked.id)
   run('DELETE FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  // An unrelated unsaved same-scene redesign preview must not mask the lost
+  // acceptance of the saved plan.
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(10), shot(10), shot(10, '收束')] }] })
+  const preview = await f.plan({ mode: 'redesign' })
+  assert.notEqual(preview.plan_credential_id, marked.id)
   const missing = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
   assert.match(missing.message, /缺少原始目标验收记录/)
-  // Only when both the acceptance and the new credential are absent does the
-  // project follow the explicit historical path.
-  run('DELETE FROM storyboard_plan_credentials WHERE project_id=?', f.project.id)
+  // Deleting only the saved credential leaves an unmarked preview. The old
+  // saved plan then follows the explicit historical path, not a fresh block.
+  run('DELETE FROM storyboard_plan_credentials WHERE id=?', marked.id)
   const legacy = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
   assert.equal(legacy.plan_acceptance.status, 'legacy_unverified')
   assert.match(legacy.plan_acceptance.reason, /历史分镜/)
@@ -543,17 +550,20 @@ test('a manual shot added after save keeps the original target and is not treate
   assert.equal(restored.plan_acceptance.status, 'verified')
 })
 
-test('review without a draft credential never uses the candidate sum as the original target', async t => {
+test('review without a draft credential recovers the original total instead of using the candidate sum', async t => {
   const f = await setup(); t.after(() => f.close())
   run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
   f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
   const planned = await f.plan({ target_duration: 40 })
-  const before = all<{ id: string }>('SELECT id FROM storyboard_plan_credentials WHERE project_id=?', f.project.id).length
   const preserveReview = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
-    instructions: planned.instructions, duration_mode: 'preserve', scenes: draftScenes(planned) }, 422)
-  assert.match(preserveReview.message, /保留原时长|目标|时长/)
-  assert.equal(all<{ id: string }>('SELECT id FROM storyboard_plan_credentials WHERE project_id=?', f.project.id).length, before,
-    'a rejected review issues no pass credential')
+    instructions: planned.instructions, duration_mode: 'preserve', scenes: draftScenes(planned) })
+  assert.equal(preserveReview.status, 'passed')
+  const issued = findStoryboardCredential(f.project.id, preserveReview.review_id)!
+  assert.equal(issued.target.target_duration, 40, 'the recovered original total is bound to the new review credential')
+  const preserveSaved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: preserveReview.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(preserveSaved.created_shots, 2)
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', f.scene.id)!.duration, 40)
 
   const reestimated = await setup(); t.after(() => reestimated.close())
   run('UPDATE script_scenes SET duration=30 WHERE id=?', reestimated.scene.id)
@@ -568,4 +578,135 @@ test('review without a draft credential never uses the candidate sum as the orig
   assert.equal(saved.created_shots, 2)
   assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', reestimated.scene.id)!.duration, 40,
     'the explicit re-estimate remains the only path that changes source duration without a credential')
+})
+
+test('review without plan_credential_id recovers the original 40-second intent instead of accepting a 30-second re-sign', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const planned = await f.plan({ target_duration: 40 })
+  const changed = structuredClone(draftScenes(planned))
+  changed[0]!.scene_duration = 30
+  changed[0]!.shots[0]!.duration = 15
+  changed[0]!.shots[1]!.duration = 15
+  const rejected = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', scenes: changed }, 422)
+  assert.match(rejected.message, /总时长必须为 40 秒/)
+  assert.equal(all('SELECT id FROM storyboard_plan_credentials WHERE project_id=? AND kind=?', f.project.id, 'independent').length, 0,
+    'a rejected review issues no evidence')
+  const seeded = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: changed,
+    source: planned.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const commitRejected = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: seeded.review_id, mode: planned.mode, instructions: planned.instructions, scenes: changed }, 422)
+  assert.match(commitRejected.message, /总时长必须为 40 秒/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  const legal = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', scenes: draftScenes(planned) })
+  assert.equal(legal.status, 'passed')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: legal.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(saved.created_shots, 2)
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', f.scene.id)!.duration, 40)
+})
+
+test('multiple distinct target intents for the same scene are rejected instead of guessed', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const forty = await f.plan({ target_duration: 40 })
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 50, shots: [shot(25), shot(25, '收束')] }] })
+  const fifty = await f.plan({ target_duration: 50 })
+  assert.notEqual(forty.plan_credential_id, fifty.plan_credential_id)
+  const candidate = draftScenes(forty)
+  const ambiguous = await f.invoke('review', { signature: forty.signature, model_id: 'mock-text', mode: forty.mode,
+    instructions: forty.instructions, duration_mode: 'preserve', scenes: candidate }, 409)
+  assert.match(ambiguous.message, /多个不同的规划目标|指定总时长/)
+  assert.equal(all<{ id: string }>('SELECT id FROM storyboard_plan_credentials WHERE project_id=? AND kind=?', f.project.id, 'independent').length, 0,
+    'ambiguous resolution does not issue a review credential')
+  const explicit = await f.invoke('review', { signature: forty.signature, model_id: 'mock-text', mode: forty.mode,
+    instructions: forty.instructions, duration_mode: 'preserve', plan_credential_id: forty.plan_credential_id, scenes: candidate })
+  assert.equal(explicit.status, 'passed')
+  const issued = findStoryboardCredential(f.project.id, explicit.review_id)!
+  assert.equal(issued.target.target_duration, 40)
+})
+
+test('legacy rule evidence transfers as not_reviewed while a stale source has a recognizable 422 code', async t => {
+  const legacy = await setup(); t.after(() => legacy.close())
+  legacy.setPlan({ scenes: [{ scene_id: legacy.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '收束')] }] })
+  const planned = await legacy.plan()
+  const evidence = retainCandidateReview({ projectId: legacy.project.id, family: 'storyboard', candidate: draftScenes(planned),
+    source: planned.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  await legacy.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: evidence.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  const acceptance = JSON.parse(one<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', legacy.project.id)!.payload)
+  assert.equal(acceptance.credential_id, null, 'legacy evidence has no target-bound credential')
+  await legacy.prepareReferences()
+  const transferred = await legacy.invoke('canvas', { scene_ids: [legacy.scene.id], mode: 'existing' })
+  assert.equal(transferred.plan_acceptance.status, 'verified')
+  assert.equal(transferred.plan_acceptance.review_status, 'not_reviewed',
+    'rule evidence direct transfer must say independent review was not performed')
+
+  const stale = await setup(); t.after(() => stale.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', stale.scene.id)
+  stale.setPlan({ scenes: [{ scene_id: stale.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const fresh = await stale.plan()
+  await stale.invoke('commit', { signature: fresh.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: fresh.plan_credential_id, mode: fresh.mode, instructions: fresh.instructions, scenes: draftScenes(fresh) })
+  await stale.prepareReferences()
+  run('UPDATE script_scenes SET action=? WHERE id=?', '来源在保存后发生变化', stale.scene.id)
+  const rejected = await stale.invoke('canvas', { scene_ids: [stale.scene.id], mode: 'existing' }, 422)
+  assert.equal(rejected.code, 'storyboard_production_source_changed')
+})
+
+test('editing one shot keeps the other shot media and timeline while the whole-group review expires', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan()
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(saved.shots.length, 2)
+  const ids = saved.shots.map((item: { id: string }) => item.id)
+  for (const [index, id] of ids.entries()) {
+    const assetId = `asset-${id}`
+    run(`INSERT INTO assets (id,project_id,shot_id,kind,filename,path,source,created_at) VALUES (?,?,?,'video',?,?,'import',?)`,
+      assetId, f.project.id, id, `${id}.mp4`, 'mock.mp4', new Date().toISOString())
+    run('UPDATE shots SET selected_asset_id=? WHERE id=?', assetId, id)
+    run('INSERT INTO timeline_clips (id,project_id,shot_id,asset_id,in_ms,out_ms) VALUES (?,?,?,?,0,4000)', `clip-${index}`, f.project.id, id, assetId)
+  }
+  const current = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const edited = draftScenes(planned)
+  edited[0]!.shots.forEach((shot, index) => { shot.shot_id = ids[index] })
+  edited[0]!.shots[0]!.prompt = '只修改第一镜的叙事描述'
+  const evidence = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: edited,
+    source: current.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const committed = await f.invoke('commit', { signature: current.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: evidence.review_id, mode: 'update', instructions: '', scenes: edited })
+  assert.equal(committed.shots.length, 2)
+  const first = one<{ selected_asset_id: string | null }>('SELECT selected_asset_id FROM shots WHERE id=?', ids[0])
+  const second = one<{ selected_asset_id: string | null }>('SELECT selected_asset_id FROM shots WHERE id=?', ids[1])
+  assert.equal(first!.selected_asset_id, null, 'the edited shot loses its prior result')
+  assert.ok(second!.selected_asset_id, 'the untouched shot keeps its prior result')
+  assert.equal(all('SELECT id FROM timeline_clips WHERE shot_id=?', ids[0]).length, 0)
+  assert.equal(all('SELECT id FROM timeline_clips WHERE shot_id=?', ids[1]).length, 1)
+})
+
+test('a new service instance resolves the persisted original target after a restart', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const planned = await f.plan({ target_duration: 40 })
+  const restarted = Fastify(); t.after(() => restarted.close())
+  registerStoryboardPlanningRoutes(restarted, f.context)
+  const review = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/review`, payload: {
+    signature: planned.signature, model_id: 'mock-text', mode: planned.mode, instructions: planned.instructions,
+    duration_mode: 'preserve', scenes: draftScenes(planned) } })
+  assert.equal(review.statusCode, 200, review.body)
+  const issued = findStoryboardCredential(f.project.id, review.json().review_id)!
+  assert.equal(issued.target.target_duration, 40)
+  const commit = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/commit`, payload: {
+    signature: planned.signature, request_id: crypto.randomUUID(), save_only: true, review_id: review.json().review_id,
+    mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) } })
+  assert.equal(commit.statusCode, 200, commit.body)
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', f.scene.id)!.duration, 40)
 })

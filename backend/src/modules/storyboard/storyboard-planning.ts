@@ -44,7 +44,7 @@ import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext 
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
-import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, hasStoryboardCredentialForSceneScope, normalizeLegacyStoryboardReview,
+import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, hasSavedStoryboardCredentialForSceneScope, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
   readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
   storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
@@ -743,11 +743,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     const withReasoning = bindTaskReasoningById(input.model_id, input.text_generation_options)
     const sceneIds = input.scenes.map(scene => scene.scene_id), state = snapshot(id, sceneIds, context)
     const target = storyboardTargetModel(input.target_video_model_id), reviewRuntime = reviewModelSignature(input.model_id)
-    if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料、时长方式或目标视频模型已更新，请重新规划后复核', 409)
+    const sourceSignature = planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
+    if (sourceSignature !== input.signature) fail('资料、时长方式或目标视频模型已更新，请重新规划后复核', 409)
     // Reuse the original draft target. A fixed total duration is server-owned
     // and is never recovered from the candidate's own sum.
     const draftCredential = input.plan_credential_id ? findStoryboardCredential(id, input.plan_credential_id) : undefined
-    let targetDuration: number | undefined
+    let targetDuration: number | undefined, targetBound = false
     let reviewTarget: ReturnType<typeof planningTarget>
     if (draftCredential) {
       if ([...draftCredential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
@@ -756,17 +757,26 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       if (draftCredential.target.mode !== input.mode || draftCredential.target.duration_mode !== input.duration_mode) {
         fail('分镜方案方式或时长方式已变化，请重新规划后复核', 409)
       }
+      if (draftCredential.target.source_signature !== sourceSignature) {
+        fail('原规划凭据与当前来源或规划要求不一致，请重新规划后复核', 409)
+      }
       reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
         target_duration: draftCredential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
       if (draftCredential.target.target_duration !== null && reviewTarget.target_duration !== draftCredential.target.target_duration) {
         fail('原规划的总时长目标已变化，请重新规划后复核', 409)
       }
       targetDuration = draftCredential.target.target_duration ?? undefined
+      targetBound = true
     } else {
       assertStoryboardCandidateScope(id, sceneIds, input.scenes)
-      reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+      const recovered = resolveStoryboardPlanningTarget({ projectId: id, sceneIds, sourceSignature,
+        mode: input.mode, durationMode: input.duration_mode, targetVideoModel: target?.signature })
+      targetDuration = recovered?.target.target_duration ?? undefined
+      targetBound = !!recovered
+      reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+        target_duration: targetDuration, instructions: input.instructions }, target?.signature)
     }
-    validatePlan(input, state, draftCredential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
+    validatePlan(input, state, targetBound ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids), sourceTexts = sources.map(source => source.content)
     const repairHistory = unchangedCandidateHistory(id, input.scenes, input.signature, input.model_id)
@@ -831,8 +841,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料或模型已变化，请重新复查当前草稿', 409)
     // Prefer the target-bound credential; fall back to legacy review evidence
     // for candidates reviewed before credentials existed.
+    const sourceSignature = planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
     const credential = findStoryboardCredential(id, input.review_id)
-    let targetDuration: number | undefined, repairTarget: ReturnType<typeof planningTarget>
+    let targetDuration: number | undefined, targetBound = false, repairTarget: ReturnType<typeof planningTarget>
     let saved: { status: string; report: unknown; model_id: string }
     if (credential) {
       if ([...credential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
@@ -843,14 +854,20 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: repairTarget,
         accepted: [...storyboardCredentialStatuses] })
       targetDuration = credential.target.target_duration ?? undefined
+      targetBound = true
       saved = { status: credential.status, report: credential.report, model_id: credential.model_id }
     } else {
       assertStoryboardCandidateScope(id, sceneIds, input.scenes)
+      const recovered = resolveStoryboardPlanningTarget({ projectId: id, sceneIds, sourceSignature,
+        mode: input.mode, durationMode: input.duration_mode, targetVideoModel: target?.signature })
+      targetDuration = recovered?.target.target_duration ?? undefined
+      targetBound = !!recovered
       const legacy = readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature })
-      repairTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+      repairTarget = recovered?.target || planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+        target_duration: targetDuration, instructions: input.instructions }, target?.signature)
       saved = { status: legacy.status, report: legacy.report, model_id: legacy.model_id }
     }
-    validatePlan(input, state, credential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
+    validatePlan(input, state, targetBound ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
     if (saved.status !== 'needs_work') fail('当前草稿没有可用于修复的已核实问题，请先独立复查当前候选', 409)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids)
@@ -912,7 +929,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           return targeted ? composeDirectedShot(shot, scene_direction) : structuredClone(original)
         }),
       })) }).scenes
-      validatePlan({ scenes }, state, credential ? targetDuration : undefined,
+      validatePlan({ scenes }, state, targetBound ? targetDuration : undefined,
         input.mode, input.instructions, input.duration_mode)
       const checked = await withModelOperationStage('recheck', () => withDirectorReviewDeadline(controller.signal, signal =>
         generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
@@ -974,12 +991,13 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const state = snapshot(id, sceneIds, context)
       assertImportedSceneSources(id, state.scenes)
       const target = storyboardTargetModel(input.target_video_model_id)
-      if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料、方案模式、时长方式、目标视频模型或规划要求已更新，请重新规划后保存', 409)
+      const sourceSignature = planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
+      if (sourceSignature !== input.signature) fail('资料、方案模式、时长方式、目标视频模型或规划要求已更新，请重新规划后保存', 409)
       requireAvailableCanvas(state, input.mode)
       // Resolve the server-owned target first. An unmodified draft still needs
       // its original target; a changed candidate or target cannot reuse it.
       const credential = input.review_id ? findStoryboardCredential(id, input.review_id) : undefined
-      let targetDuration: number | undefined
+      let targetDuration: number | undefined, targetBound = false, recoveredCredentialIds: string[] = []
       let originalTarget: ReturnType<typeof planningTarget>
       if (credential) {
         if ([...credential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
@@ -991,16 +1009,23 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           accepted: input.save_only ? ['not_reviewed', 'passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive']
             : ['not_reviewed', 'passed', 'warnings'] })
         targetDuration = credential.target.target_duration ?? undefined
+        targetBound = true
         originalTarget = credential.target
       } else {
         // Explicit compatibility for candidates reviewed before target-bound
         // credentials existed. The client cannot mint this evidence itself.
         assertStoryboardCandidateScope(id, sceneIds, input.scenes)
+        const recovered = resolveStoryboardPlanningTarget({ projectId: id, sceneIds, sourceSignature,
+          mode: input.mode, durationMode: input.duration_mode, targetVideoModel: target?.signature })
+        targetDuration = recovered?.target.target_duration ?? undefined
+        targetBound = !!recovered
+        recoveredCredentialIds = recovered?.credentialIds || []
         readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
           accepted: input.save_only ? ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] : true })
-        originalTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+        originalTarget = recovered?.target || planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+          target_duration: targetDuration, instructions: input.instructions }, target?.signature)
       }
-      validatePlan(input, state, credential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
+      validatePlan(input, state, targetBound ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
       const existing = all<Shot>('SELECT * FROM shots WHERE project_id=? AND deleted_at IS NULL AND superseded_by IS NULL ORDER BY position, id', id), ordered = existing.map(shot => shot.id)
       let design: StoryboardDesign | undefined
       if (input.mode === 'redesign') {
@@ -1097,6 +1122,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         sceneDurations: Object.fromEntries(committed.scenes.map(scene => [scene.id, scene.duration])),
         originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
         saveOnly: input.save_only })
+      const savedCredentialIds = [...(credential ? [credential.credential_id] : []), ...recoveredCredentialIds]
+      if (savedCredentialIds.length) markStoryboardCredentialsSaved(id, savedCredentialIds, input.request_id)
       run('INSERT INTO shot_plan_requests VALUES (?, ?, ?, ?, ?)', input.request_id, id, payloadHash, JSON.stringify(saved), now())
       run('UPDATE projects SET updated_at=? WHERE id=?', now(), id)
       reportModelResult({ stage: 'canvas_adjustment', phase: 'structure', status: 'valid', task_id: 'storyboard_save',
@@ -1123,7 +1150,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // explicit legacy state, never a fresh pass.
       const shotIds = state.shots.map(shot => shot.id)
       const acceptance = findStoryboardPlanAcceptance({ projectId: id, sceneIds: input.scene_ids, shotIds, designId: input.design_id ?? null })
-      if (!acceptance && hasStoryboardCredentialForSceneScope(id, input.scene_ids)) {
+      if (!acceptance && hasSavedStoryboardCredentialForSceneScope(id, input.scene_ids)) {
         throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
           { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
       }
@@ -1144,10 +1171,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           fail('原分镜内容不完整，请重新规划并保存后再加入画布', 422)
         }
         const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
-        if (outdated && !state.replanReasons.get(outdated.id)!.startsWith('已有分镜内容不完整')) fail(state.replanReasons.get(outdated.id)!)
+        if (outdated && !state.replanReasons.get(outdated.id)!.startsWith('已有分镜内容不完整')) {
+          throw Object.assign(new Error(state.replanReasons.get(outdated.id)!), { statusCode: 422, code: 'storyboard_production_source_changed' })
+        }
       } else {
         const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
-        if (outdated) fail(state.replanReasons.get(outdated.id)!)
+        if (outdated) throw Object.assign(new Error(state.replanReasons.get(outdated.id)!), { statusCode: 422, code: 'storyboard_production_source_changed' })
         if (state.scenes.some(scene => !state.plannedScenes.has(scene.id))) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
         production = { status: 'legacy_unverified', reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
           mode: null, duration_mode: null, target_duration: null, scene_ids: input.scene_ids, shot_ids: shotIds, credential_id: null, review_status: null }

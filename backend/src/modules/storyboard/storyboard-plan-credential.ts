@@ -39,6 +39,8 @@ export type StoryboardCredentialRecord = {
   model_id: string
   /** SHA-256 of the planning/review text model and provider configuration. */
   model_signature: string
+  /** Commit request that saved this plan; empty for an unsaved draft. */
+  saved_request_id: string
   created_at: string
 }
 export type StoryboardPlanAcceptance = {
@@ -128,7 +130,7 @@ function initialize() {
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     candidate_signature TEXT NOT NULL, source_signature TEXT NOT NULL, target_signature TEXT NOT NULL,
     target TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, report TEXT NOT NULL, model_id TEXT NOT NULL,
-    model_signature TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+    model_signature TEXT NOT NULL DEFAULT '', saved_request_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS idx_storyboard_plan_credentials_candidate
     ON storyboard_plan_credentials(project_id, candidate_signature, target_signature);
   CREATE TABLE IF NOT EXISTS storyboard_plan_acceptances (
@@ -144,9 +146,12 @@ function initialize() {
   if (!columns.some(column => column.name === 'model_signature')) {
     db.exec("ALTER TABLE storyboard_plan_credentials ADD COLUMN model_signature TEXT NOT NULL DEFAULT ''")
   }
+  if (!columns.some(column => column.name === 'saved_request_id')) {
+    db.exec("ALTER TABLE storyboard_plan_credentials ADD COLUMN saved_request_id TEXT NOT NULL DEFAULT ''")
+  }
 }
 function parseCredential(row: { id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
-  target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; created_at: string }): StoryboardCredentialRecord | undefined {
+  target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; saved_request_id: string; created_at: string }): StoryboardCredentialRecord | undefined {
   if (!storyboardCredentialStatuses.includes(row.status as StoryboardCredentialStatus) || !['draft', 'independent'].includes(row.kind)) return undefined
   try {
     const target = JSON.parse(row.target) as StoryboardPlanTarget
@@ -154,7 +159,8 @@ function parseCredential(row: { id: string; project_id: string; candidate_signat
     return { credential_id: row.id, project_id: row.project_id, candidate_signature: row.candidate_signature,
       source_signature: row.source_signature, target_signature: row.target_signature, target,
       kind: row.kind as StoryboardCredentialKind, status: row.status as StoryboardCredentialStatus,
-      report: JSON.parse(row.report) as unknown, model_id: row.model_id, model_signature: row.model_signature, created_at: row.created_at }
+      report: JSON.parse(row.report) as unknown, model_id: row.model_id, model_signature: row.model_signature,
+      saved_request_id: row.saved_request_id, created_at: row.created_at }
   } catch { return undefined }
 }
 
@@ -182,13 +188,13 @@ export function retainStoryboardCredential(input: {
   return { credential_id: id, project_id: input.projectId, candidate_signature: contentSignature,
     source_signature: input.target.source_signature, target_signature: targetSignature, target: input.target,
     kind: input.kind, status: input.status, report: input.report, model_id: input.modelId,
-    model_signature: modelSignature, created_at: createdAt }
+    model_signature: modelSignature, saved_request_id: '', created_at: createdAt }
 }
 
 export function findStoryboardCredential(projectId: string, credentialId: string): StoryboardCredentialRecord | undefined {
   initialize()
   const row = one<{ id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
-    target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; created_at: string }>(
+    target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; saved_request_id: string; created_at: string }>(
     'SELECT * FROM storyboard_plan_credentials WHERE id=? AND project_id=?', credentialId, projectId)
   return row ? parseCredential(row) : undefined
 }
@@ -222,13 +228,54 @@ export function readStoryboardCredential(input: {
   return credential
 }
 
+/** Recover the original planning target for the same source and scene set
+ * when the client omitted the credential. Multiple distinct target intents are
+ * ambiguous and must be rejected rather than guessed. */
+export function resolveStoryboardPlanningTarget(input: {
+  projectId: string; sceneIds: string[]; sourceSignature: string
+  mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetVideoModel?: string
+}): { target: StoryboardPlanTarget; credentialIds: string[] } | undefined {
+  initialize()
+  const wantedScenes = sorted(input.sceneIds).join(',')
+  const rows = db.prepare('SELECT id, target FROM storyboard_plan_credentials WHERE project_id=?').all(input.projectId) as Array<{ id: string; target: string }>
+  const intents = new Map<string, { target: StoryboardPlanTarget; credentialIds: string[] }>()
+  for (const row of rows) {
+    let target: StoryboardPlanTarget
+    try { target = JSON.parse(row.target) as StoryboardPlanTarget } catch { continue }
+    if (!target || !Array.isArray(target.scene_ids) || sorted(target.scene_ids).join(',') !== wantedScenes) continue
+    if (target.source_signature !== input.sourceSignature || target.mode !== input.mode || target.duration_mode !== input.durationMode) continue
+    if ((target.target_video_model || '') !== (input.targetVideoModel || '')) continue
+    const key = storyboardValueSignature({ target_duration: target.target_duration, duration_mode: target.duration_mode,
+      mode: target.mode, target_video_model: target.target_video_model || '' })
+    const current = intents.get(key) || { target, credentialIds: [] }
+    current.credentialIds.push(row.id)
+    intents.set(key, current)
+  }
+  if (intents.size > 1) {
+    problem('同一场次存在多个不同的规划目标（例如不同指定总时长），请重新规划或使用原规划的凭据复核/保存。',
+      'storyboard_target_ambiguous')
+  }
+  return [...intents.values()][0]
+}
+
+/** Mark the credentials that actually produced a saved plan. Unsaved previews
+ * keep an empty request id so an unrelated preview never blocks real history. */
+export function markStoryboardCredentialsSaved(projectId: string, credentialIds: string[], requestId: string): void {
+  initialize()
+  for (const id of new Set(credentialIds)) {
+    run('UPDATE storyboard_plan_credentials SET saved_request_id=? WHERE id=? AND project_id=? AND saved_request_id=?',
+      requestId, id, projectId, '')
+  }
+}
+
 /** A credential for the same scene scope proves this project used the new
  * target-bound flow, so a missing acceptance is not historical data. */
-export function hasStoryboardCredentialForSceneScope(projectId: string, sceneIds: string[]): boolean {
+export function hasSavedStoryboardCredentialForSceneScope(projectId: string, sceneIds: string[]): boolean {
   initialize()
   const wanted = sorted(sceneIds).join(',')
-  const rows = db.prepare('SELECT target FROM storyboard_plan_credentials WHERE project_id=?').all(projectId) as Array<{ target: string }>
+  const rows = db.prepare('SELECT target, saved_request_id FROM storyboard_plan_credentials WHERE project_id=?').all(projectId) as Array<{ target: string; saved_request_id: string }>
   return rows.some(row => {
+    if (!row.saved_request_id) return false
     try {
       const target = JSON.parse(row.target) as { scene_ids?: unknown }
       return Array.isArray(target.scene_ids) && sorted(target.scene_ids as string[]).join(',') === wanted
@@ -380,5 +427,5 @@ export function assertStoryboardPlanAcceptance(input: {
   return { status: 'verified', reason: acceptance.save_only ? '按保存时的原始目标复验通过' : '按提交时的原始目标复验通过',
     mode: acceptance.mode, duration_mode: acceptance.duration_mode, target_duration: acceptance.target_duration,
     scene_ids: acceptance.scene_ids, shot_ids: acceptance.shot_ids, credential_id: acceptance.credential_id,
-    review_status: acceptance.credential_status ?? null }
+    review_status: acceptance.credential_status ?? 'not_reviewed' }
 }

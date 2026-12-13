@@ -41,6 +41,8 @@
 
 `needs_work` 永远不能通过 `save_only` 或以无结论状态旁路；手工修改后原凭据不再匹配。未保存的旧凭据在文本模型或供应商配置变化后失效，返回 `storyboard_model_changed`，草稿仍可编辑并重新复查；已保存分镜保留提交时的验收记录，后续模型配置变化不会把历史成果改判为未保存草稿。
 
+复核或提交未带 `plan_credential_id` 时，服务端按同选场、同来源签名、同方案/时长方式、同目标视频模型查找原规划凭据并复用其目标，不会改用候选或源场次总和，也不会因缺凭据降级后反向签发通过结果。同一场次存在多个不同目标（例如不同指定总时长）时返回 409 `storyboard_target_ambiguous`，要求使用原规划凭据或重新规划；错误发生在模型派发和评审证据签发之前。
+
 ## 时长与选场的边界
 
 - `preserve` 模式的原始目标就是源场次时长，不能用候选自己的镜头时长总和替代。固定 8 秒的场次，合法分配 4+4 可以保存并保持 8 秒；把场次改成 9 秒（5+4）会在复核和提交时被拒绝，既不能靠抬高处次时长绕过，也不能把 5+4 留在 8 秒场次里。
@@ -67,8 +69,10 @@ plan_acceptance?: {
 
 - `verified`：已按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration` 可直接用于画布侧判断。
 - `legacy_unverified`：历史分镜没有新凭据和验收记录，按当前有效镜头继续；画布不得把这种结果改称“已复核通过”。这是旧项目仍可打开的明确兼容状态。
-- 新流程保存过同选场凭据但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。
-- 失败时接口返回 409，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_*`；画布不应重试写图或交接。
+- 新流程保存过同选场、且该凭据实际保存过计划（`saved_request_id` 非空）但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。只有同场存在未保存预览凭据时不会封锁旧方案。
+- 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
+- 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
+- 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
 
