@@ -111,6 +111,8 @@ Langfuse v4 的观察记录不可变，因此请求只有在收到最终指标�
 
 导演持久 SSE 的查看端断开只记入历史：数据库字段为 `historical_facts`，读取视图暴露为 `history_facts`，不结束仍在执行的业务任务；任务终态由持久快照对账。无持久任务的断流、查看取消与真正未知分别保留 `stream_terminal_unobserved`、`cancelled` 和显式 unknown。已获取的回复分类校验版本写入 `validation_version`；无法取得供应商合同版本时保留 `contract_version_unknown`，不用猜测值填充。
 
+分镜两条独立复核接口的顶层 `status` 只在 `/script/storyboard/review` 与 `/storyboard/clip/review` 按其响应合同解释：`passed/warnings` 为候选可用，`needs_work` 为 partial，不把 HTTP 200 或模型成功当作业务成功。`reused:true` 的本地复用计入复用并关闭零派发缺证，不产生新增派发或模型成功。画布 `recovery/discard/cancel` 归入 `canvas_recovery` 阶段；既有记录不迁移。
+
 域推导的合同/校验版本、结果/复用计数和稳定缺证会写回 `operation_correlations`，重复读取、重启和导出使用同一事实；`terminal_source` 记录终态来源。原稿 `contract_version` 取实际请求的 `model_attempts.contract_version`，运行管线 `schema_version` 不再被当作请求合同版本。原稿/输入指纹优先复用现有内容哈希、任务请求哈希、检查点输入键与运行摘要，出站只发送 64 位 SHA-256 值；取不到时在视图保留 `source_fingerprint_unknown` / `input_fingerprint_unknown`。旧库启动时自动补 `terminal_source`（默认 `correlation`）、`source_fingerprint`、`input_fingerprint` 列，旧行在下次对账时补可获取事实；此前已写入 `historical_facts` 的错位初始事实不会自动迁移。
 
 原稿整合可按 `task_key` 核对批次。结构校验记录中的 `input_source_chars` 是该批原文字符数，`input_index_chars` 是位置索引字符数。定向读取标为 `request_category=targeted`，补读后记录 `evidence_expanded`。用户确认后重新处理的批次可通过 `recovery_type=unit_resume` 和 `attempt` 识别。根记录的 `failed` 表示该轮整合未完成，页面的已保存项数来自持久化的批次结果。

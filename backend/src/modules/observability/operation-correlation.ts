@@ -133,9 +133,14 @@ function sourceFacts(input: { analysisId?: string; projectId: string; operationI
   if (!run) return { modelTaskIds: [`source:${analysisId}`], unknown: ['source_run_not_persisted'] }
   const revision = hasTable('source_revisions') ? one<{ content_hash: string }>('SELECT content_hash FROM source_revisions WHERE id=? AND project_id=?', run.source_revision_id, input.projectId) : undefined
   const sourceFingerprint = safeFingerprint(revision?.content_hash)
-  const inputFingerprint = createHash('sha256').update(JSON.stringify([input.projectId, run.id, run.source_revision_id, run.config_hash, run.parser_version, run.prompt_version])).digest('hex')
   const trace = traceFrom(safeJson(run.trace_context))
-  const tasks = all<{ id: string; task_key: string; status: string; trace_context: string }>('SELECT id,task_key,status,trace_context FROM analysis_tasks WHERE run_id=?', analysisId)
+  const tasks = all<{ id: string; task_key: string; status: string; trace_context: string; input_hash: string }>('SELECT id,task_key,status,trace_context,input_hash FROM analysis_tasks WHERE run_id=?', analysisId)
+  // Reuse the ledger's actual task input hashes. The run id is deliberately
+  // excluded so the same manuscript/config in a new run groups together;
+  // run identity remains a separate operation/model reference.
+  const taskInputs = tasks.map(task => [task.task_key, task.input_hash] as const).sort((a, b) => a[0].localeCompare(b[0]))
+  const inputFingerprint = createHash('sha256').update(JSON.stringify([input.projectId, run.source_revision_id, run.config_hash,
+    run.parser_version, run.prompt_version, taskInputs])).digest('hex')
   const attempts = tasks.length ? all<{ id: string; status: string; trace_context: string; provider_request_id: string | null;
     source_request_key: string | null; response_key: string | null; delivery: string | null; task_key: string; contract_version: string }>(
     `SELECT m.id,m.status,m.trace_context,m.provider_request_id,m.source_request_key,m.response_key,m.delivery,m.contract_version,t.task_key
@@ -381,7 +386,7 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (resolved.build_version === 'unknown') unknown.push('build_version_unknown')
   if (legacy.count && !usesDomainAttempts) unknown.push('dispatch_evidence_missing')
   if (domainFacts?.unknownDispatchCount) unknown.push('dispatch_evidence_missing')
-  if (terminal === 'succeeded' && resolved.model_expected === 1 && correlated.dispatch === 0 && !domainFacts?.dispatchCount) unknown.push('zero_dispatch_success')
+  if (terminal === 'succeeded' && resolved.model_expected === 1 && resolved.reuse_count === 0 && correlated.dispatch === 0 && !domainFacts?.dispatchCount) unknown.push('zero_dispatch_success')
   if (terminal === 'interrupted' && resolved.runtime_id !== runtimeId) unknown.push('restart_unknown_outcome')
   if (terminal === 'partial') unknown.push('partial_result')
   const modelSuccess = domainFacts?.modelSuccessCount ?? correlated.success
@@ -481,6 +486,7 @@ function stageForRoute(domain: OperationDomain, route: string) {
   if (domain === 'director') return /tool-drafts\//.test(path) ? 'director_tool_draft' : /continue|cancel/.test(path) ? 'director_recovery' : 'director_creation'
   if (domain === 'storyboard') return /resume|cancel/.test(path) ? 'storyboard_recovery' : /clip/.test(path) ? 'clip_storyboard' : 'storyboard_planning'
   if (domain === 'other') return /ai-operations\/[^/]+\/stop$/.test(path) ? 'operation_stop' : 'other'
+  if (/\/script\/canvas\/(?:recovery|discard|cancel)$/.test(path)) return 'canvas_recovery'
   return /visual-profiles/.test(path) ? 'visual_organization' : /node-proposals/.test(path) ? 'canvas_adjustment' : 'canvas_preparation'
 }
 
@@ -704,6 +710,19 @@ function statusTerminal(status: string): { terminal: OperationTerminalState; ter
   if (status === 'unknown' || status === 'stopped') return { terminal: 'unknown', termination: 'unknown' }
   if (['queued', 'running', 'idle', 'pending', 'preparing', 'generating', 'reviewing', 'repairing', 'rechecking'].includes(status)) return { terminal: 'running', termination: 'unknown' }
   return undefined
+}
+
+/** Two independent review endpoints return their conclusion as a top-level
+ * `status`. The route is part of the contract; a generic top-level status on
+ * unrelated routes must never be interpreted as a business terminal. */
+function reviewConclusion(route: string, payload: Record<string, unknown> | undefined): { terminal: OperationTerminalState; termination: OperationTermination; unknownFacts?: string[] } | undefined {
+  const path = route.split('?')[0] || ''
+  if (!/\/script\/storyboard\/review$/.test(path) && !/\/storyboard\/clip\/review$/.test(path)) return
+  const status = String(payload?.status || '')
+  if (['passed', 'warnings'].includes(status)) return { terminal: 'succeeded', termination: 'completed', unknownFacts: ['candidate_ready'] }
+  if (['needs_work', 'inconclusive', 'review_inconclusive_needs_user', 'review_inconclusive_no_action'].includes(status)) {
+    return { terminal: 'partial', termination: 'partial', unknownFacts: ['candidate_needs_work'] }
+  }
 }
 
 function terminalFromPayload(statusCode: number, payload: Record<string, unknown> | undefined,
@@ -951,13 +970,15 @@ export function registerOperationCorrelation(app: FastifyInstance) {
             historicalFacts: ['request_rejected', requestRejectionCode(parsed), ...(writeReceipt ? ['write_not_committed'] : [])] })
           return
         }
-        const outcome = terminalFromPayload(reply.statusCode, parsed, request.raw.aborted, semantics)
+        const outcome = reviewConclusion(request.routeOptions.url || request.url, parsed)
+          || terminalFromPayload(reply.statusCode, parsed, request.raw.aborted, semantics)
           || (writeReceipt && reply.statusCode < 400 ? { terminal: 'succeeded' as const, termination: 'completed' as const } : undefined)
           || (semantics.proposal && reply.statusCode < 400 ? { terminal: 'succeeded' as const, termination: 'completed' as const,
             unknownFacts: ['candidate_proposal', 'proposal_not_written'] } : undefined)
         if (outcome) {
           const writeFailure = writeReceipt && reply.statusCode >= 500
           const candidateOnly = !writeReceipt && (/\/script\/storyboard\/(?:tasks|plan|review|repair)$/.test(request.routeOptions.url || request.url)
+            || /\/storyboard\/clip\/(?:plan|review)$/.test(request.routeOptions.url || request.url)
             || /\/visual-profiles\/analyze$/.test(request.routeOptions.url || request.url)
             || /\/canvases\/[^/]+\/node-proposals$/.test(request.routeOptions.url || request.url))
           const confirmation = writeReceipt ? (reply.statusCode < 400 ? 'confirmed' : 'failed')
@@ -968,8 +989,9 @@ export function registerOperationCorrelation(app: FastifyInstance) {
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.persistence_state
           const receiptResultCount = businessResultCount(parsed)
           const resultCountUnknown = receiptResultCount === undefined && expectsResultCount(request.routeOptions.url || request.url)
-          const reuseCount = payloadReuse(parsed)
-          const replayed = parsed.replayed === true || parsed.cache_hit === true || parsed.local_reuse === true
+          const localReuse = parsed.reused === true && /\/script\/source\/analysis\/request-recovery\/prepare$/.test(request.routeOptions.url || request.url)
+          const reuseCount = localReuse ? 1 : payloadReuse(parsed)
+          const replayed = parsed.replayed === true || localReuse || parsed.cache_hit === true || parsed.local_reuse === true
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
           if (receiptResultCount !== undefined) recordOperationFacts(target.id, { replaceUnknownFacts: ['result_count_unknown'] })
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
@@ -985,7 +1007,8 @@ export function registerOperationCorrelation(app: FastifyInstance) {
             ],
             ...(receiptResultCount !== undefined ? { resultCount: receiptResultCount } : {}),
             ...(payloadVersion(parsed.classification_version) ? { validationVersion: payloadVersion(parsed.classification_version) } : {}),
-            ...(reuseCount !== undefined ? { reuseCount } : {}) })
+            ...(reuseCount !== undefined ? { reuseCount } : {}),
+            ...(localReuse ? { modelExpected: false } : {}) })
         }
       }
     })

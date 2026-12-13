@@ -1326,3 +1326,117 @@ test('real synchronous HTTP 200 with a failed source analysis exports a failed r
     assert.equal(data.state, 'failed'); assert.equal(data.terminal_state, 'failed'); assert.equal(data.business_success, false)
   } finally { await app.close() }
 })
+
+test('both independent review routes map their top-level conclusion to the business root', async () => {
+  const cases = [
+    ['/api/projects/:id/script/storyboard/review', 'passed', 'succeeded', 'succeeded'],
+    ['/api/projects/:id/script/storyboard/review', 'warnings', 'succeeded', 'succeeded'],
+    ['/api/projects/:id/script/storyboard/review', 'needs_work', 'partial', 'failed'],
+    ['/api/projects/:id/storyboard/clip/review', 'passed', 'succeeded', 'succeeded'],
+    ['/api/projects/:id/storyboard/clip/review', 'warnings', 'succeeded', 'succeeded'],
+    ['/api/projects/:id/storyboard/clip/review', 'needs_work', 'partial', 'failed'],
+  ] as const
+  for (const [route, status, terminal, rootState] of cases) {
+    const c = capture(), app = Fastify(), p = project(`评审 ${status}`), operation = `review-${status}-${route.includes('clip') ? 'clip' : 'storyboard'}`
+    registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer)
+    app.post(route, async () => {
+      const context = currentModelRequestContext()!
+      context.onDispatch?.({ request_id: `${operation}-request`, transport_kind: 'text' })
+      context.onMetrics?.({ request_id: `${operation}-request`, delivery: 'completed', http_status: 200 })
+      return { review_id: `${operation}-review`, content_signature: 'a'.repeat(64), source_signature: 'b'.repeat(64),
+        status, reviewed_at: now(), repaired: false, issues: status === 'needs_work' ? [{ severity: 'error' }] : [] }
+    })
+    try {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}${route.replace('/api/projects/:id', '')}`, headers: { 'x-ai-operation-id': operation }, payload: {} })
+      assert.equal(response.statusCode, 200)
+      let view = reconcileOperationCorrelation(operation)!
+      assert.equal(view.terminal.state, terminal)
+      assert.equal(view.confirmation, 'not_requested'); assert.equal(view.persistence, 'not_requested')
+      assert.equal(view.model.result_count, 0); assert.ok(view.unknown_facts.includes('result_count_unknown'))
+      assert.equal(view.terminal.business_success, terminal === 'succeeded')
+      await c.tracer.flush()
+      const data = metadata(c.spans().find(span => !span.parentSpanId)!)
+      assert.equal(data.state, rootState); assert.equal(data.terminal_state, terminal)
+      assert.equal(data.business_success, terminal === 'succeeded')
+      db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', operation)
+      view = reconcileOperationCorrelation(operation)!
+      assert.equal(view.terminal.state, terminal)
+      assert.equal(view.terminal.state === 'partial' && view.terminal.business_success, false)
+    } finally { await app.close() }
+  }
+})
+
+test('source prepare reused responses record local reuse without inventing a dispatch or model success', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('原稿准备复用项目')
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/prepare', async () => ({ reused: true, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/reconcile', async () => ({ reused: false, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
+  try {
+    const reused = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/prepare`, headers: { 'x-ai-operation-id': 'source-prepare-reused' }, payload: {} })
+    assert.equal(reused.statusCode, 200)
+    const reusedView = reconcileOperationCorrelation('source-prepare-reused')!
+    assert.equal(reusedView.terminal.state, 'succeeded'); assert.equal(reusedView.model.reuse_count, 1)
+    assert.equal(reusedView.model.dispatch_count, 0); assert.equal(reusedView.model.model_success_count, 0)
+    assert.equal(reusedView.unknown_facts.includes('zero_dispatch_success'), false)
+    assert.ok(reusedView.history_facts.includes('result_reused'))
+    const fresh = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/reconcile`, headers: { 'x-ai-operation-id': 'source-prepare-fresh' }, payload: {} })
+    assert.equal(fresh.statusCode, 200)
+    const freshView = reconcileOperationCorrelation('source-prepare-fresh')!
+    assert.equal(freshView.model.reuse_count, 0); assert.equal(freshView.model.dispatch_count, 0)
+    assert.ok(freshView.unknown_facts.includes('zero_dispatch_success'))
+    recordOperationDispatch('source-prepare-fresh', { requestId: 'source-prepare-real-dispatch', transportKind: 'text' })
+    const dispatched = reconcileOperationCorrelation('source-prepare-fresh')!
+    assert.equal(dispatched.model.dispatch_count, 1); assert.equal(dispatched.unknown_facts.includes('zero_dispatch_success'), false)
+  } finally { await app.close() }
+})
+
+test('source input fingerprints group the same manuscript and configuration across runs but change with real input changes', () => {
+  const p = project('跨运行指纹项目'), stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('cross-run-revision', p, '{}', '正文', '1'.repeat(64), 'v1', '{}', '{}', stamp)
+  const createRun = (runId: string, taskId: string, configHash: string) => {
+    db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'cross-run-revision', '{}', configHash, 'v1', 'p', 's', 'v', stamp, stamp)
+    db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+      VALUES (?,?,?,'source',?,'task-input-hash','[]','{}',0,'ready','{}',?,?)`).run(taskId, runId, 'story:1', '{}', stamp, stamp)
+    const root = beginBusinessOperation({ id: `source-fingerprint-${runId}`, projectId: p, domain: 'source' })!
+    linkOperationAlias(root.id, `source:${runId}`)
+    return reconcileOperationCorrelation(root.id)!
+  }
+  const first = createRun('cross-run-one', 'cross-run-task-one', 'config-one')
+  const second = createRun('cross-run-two', 'cross-run-task-two', 'config-one')
+  assert.equal(first.source_fingerprint, '1'.repeat(64)); assert.equal(second.source_fingerprint, first.source_fingerprint)
+  assert.equal(first.input_fingerprint, second.input_fingerprint)
+  const changed = createRun('cross-run-three', 'cross-run-task-three', 'config-two')
+  assert.equal(changed.source_fingerprint, first.source_fingerprint)
+  assert.notEqual(changed.input_fingerprint, first.input_fingerprint)
+})
+
+test('canvas recovery, discard and cancel use the recovery stage without rewriting old rows', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('画布恢复阶段项目')
+  app.post('/api/projects/:id/script/canvas/recovery', async () => ({ preparation: { state: 'cancelled' } }))
+  app.post('/api/projects/:id/script/canvas/discard', async () => ({ discarded: true }))
+  app.post('/api/projects/:id/script/canvas/cancel', async () => ({ preparation: { state: 'cancelled' } }))
+  try {
+    for (const action of ['recovery', 'discard', 'cancel']) {
+      const operation = `canvas-stage-${action}`
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/${action}`, headers: { 'x-ai-operation-id': operation }, payload: {} })
+      assert.equal(response.statusCode, 200)
+      assert.equal(reconcileOperationCorrelation(operation)!.stage, 'canvas_recovery')
+    }
+  } finally { await app.close() }
+})
+
+test('an unrelated route top-level status is not treated as a review conclusion', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('无关状态项目')
+  app.post('/api/projects/:id/script/director/chat', async () => ({ status: 'needs_work', reply: '普通回复' }))
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/chat`, headers: { 'x-ai-operation-id': 'unrelated-top-level-status' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    const view = reconcileOperationCorrelation('unrelated-top-level-status')!
+    assert.equal(view.terminal.state, 'running')
+    assert.equal(view.terminal.state !== 'partial', true)
+  } finally { await app.close() }
+})

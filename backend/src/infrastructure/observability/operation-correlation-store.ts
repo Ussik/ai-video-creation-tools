@@ -48,7 +48,7 @@ type OutcomeInput = { terminalState?: OperationTerminalState; termination?: Oper
   historicalFacts?: readonly string[];
   /** Monotonic terminal evidence time. Earlier observations cannot replace a
    * newer known terminal; explicit recovery success may replace an older one. */
-  observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean; terminalSource?: OperationTerminalSource }
+  observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean; terminalSource?: OperationTerminalSource; modelExpected?: boolean }
 
 const runtimeId = randomUUID()
 const terminalListeners = new Map<string, Set<() => void>>()
@@ -356,9 +356,11 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   if (!replace) history.push('late_terminal_ignored')
   db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_source=?,terminal_at=?,confirmation_state=?,persistence_state=?,stage=coalesce(?,stage),
     result_count=coalesce(?,result_count),reuse_count=coalesce(?,reuse_count),business_task_id=coalesce(?,business_task_id),
+    model_expected=coalesce(?,model_expected),
     contract_version=coalesce(?,contract_version),validation_version=coalesce(?,validation_version),quota_source=coalesce(?,quota_source),
     unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, terminalSource, terminalAt, confirmation, persistence, safeOperationStage(input.stage) || null,
     safeOperationCount(input.resultCount) ?? null, safeOperationCount(input.reuseCount) ?? null, safeOperationId(input.businessTaskId) || null,
+    input.modelExpected === undefined ? null : input.modelExpected ? 1 : 0,
     safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
     operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : null,
     JSON.stringify(facts), JSON.stringify(history), now(), resolved.id)
