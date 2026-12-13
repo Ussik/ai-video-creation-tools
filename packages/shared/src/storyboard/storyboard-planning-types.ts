@@ -118,6 +118,8 @@ export interface StoryboardProductionJudgment {
     duration_mode: 'preserve' | 'reestimate' | null
     target_duration: number | null
     shot_ids: string[]
+    /** Manually added shots not covered by the original independent review. */
+    unreviewed_shot_ids?: string[]
   }>
 }
 

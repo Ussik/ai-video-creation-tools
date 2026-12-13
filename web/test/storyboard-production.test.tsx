@@ -789,3 +789,16 @@ test('a verified handoff reports target verification without claiming a finished
     assert.doesNotMatch(document.body.textContent!, /独立评审通过|导演复核通过/)
   } finally { await view.destroy() }
 })
+
+test('an incomplete manual addition blocks handoff with the baseline business code', async t => {
+  let completed = 0
+  const requests = mockRequests(t, { handoff: () => Response.json({ code: 'storyboard_production_incomplete',
+    detail: '已有分镜内容不完整，请重新规划后使用' }, { status: 422 }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.ok(requests.some(request => request.path.endsWith('/storyboard/canvas')))
+    assert.match(document.querySelector('[role="alert"]')!.textContent!, /已有分镜内容不完整/)
+    assert.equal(completed, 0)
+  } finally { await view.destroy() }
+})

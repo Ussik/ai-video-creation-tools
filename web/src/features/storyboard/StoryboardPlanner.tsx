@@ -641,7 +641,9 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
       const acceptanceNotice = acceptance?.status === 'legacy_unverified'
         ? `${acceptance.reason || '历史分镜没有原始目标验收记录'}；已按当前有效镜头加入，这不表示独立评审通过。`
         : acceptance?.status === 'verified'
-          ? acceptance.review_status === 'not_reviewed' ? '分镜已按原始目标复验；成稿独立评审未进行。' : '分镜已按原始目标复验。'
+          ? acceptance.review_status === 'not_reviewed' ? '分镜已按原始目标复验；成稿独立评审未进行。'
+            : acceptance.review_status === null ? '分镜已按原始目标复验；含未独立评审的补加内容或混合评审状态。'
+              : '分镜已按原始目标复验。'
           : ''
       requestScriptCanvas(detail.id, detail.ratio, canvas); onOpenCanvas()
       onNotice([missing ? '分镜与参考设定已加入画布，请先生成并确认必需信息图' : '分镜与参考设定已加入画布', acceptanceNotice].filter(Boolean).join('；'))

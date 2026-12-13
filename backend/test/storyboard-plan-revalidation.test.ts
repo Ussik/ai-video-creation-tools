@@ -536,10 +536,20 @@ test('a manual shot added after save keeps the original target and is not treate
   const added = await call('POST', `/api/projects/${f.project.id}/shots`, { title: '后加补镜', prompt: '人物回头', duration: 2,
     source_scene_id: f.scene.id })
   assert.ok(added.id)
+  // Baseline completeness still applies to every actual shot, including a
+  // manual addition outside the original acceptance.
+  const incomplete = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 422)
+  assert.equal(incomplete.code, 'storyboard_production_incomplete')
+  assert.equal(one<{ total: number }>('SELECT COUNT(*) AS total FROM canvas_nodes WHERE project_id=?', f.project.id)!.total, 0)
+  const completed = await app.inject({ method: 'PATCH', url: `/api/shots/${added.id}`, payload: {
+    image_prompt: '日漫，人物回头，近景', video_prompt: '人物回头，镜头保持' } })
+  assert.equal(completed.statusCode, 200, completed.body)
   await f.prepareReferences()
   const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
   assert.equal(handoff.plan_acceptance.status, 'verified')
   assert.deepEqual([...handoff.plan_acceptance.shot_ids].sort(), original.map(row => row.id).sort())
+  assert.equal(handoff.plan_acceptance.review_status, null, 'a manual addition is not covered by the old review')
+  assert.ok(handoff.plan_acceptance.scene_judgments?.[0].unreviewed_shot_ids?.includes(added.id))
   assert.equal(handoff.shots.length, 3)
   assert.ok(handoff.shots.some((shot: { id: string }) => shot.id === added.id), 'the new shot is kept as a legitimate manual addition')
   run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), original[0]!.id)
@@ -736,7 +746,7 @@ test('saved shot durations are part of the original target and a manual 5+4 edit
   assert.deepEqual(handoff.shots.map((item: { duration: number }) => item.duration), [4, 4])
 })
 
-test('a fixed total target validates saved shot durations but partial selection only checks its scene', async t => {
+test('a shared total target validates all saved shot durations even on partial selection', async t => {
   const f = await setup(); t.after(() => f.close())
   run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
   run('UPDATE script_scenes SET duration=20 WHERE id=?', f.other.id)
@@ -754,9 +764,21 @@ test('a fixed total target validates saved shot durations but partial selection 
   assert.equal(patched.statusCode, 200, patched.body)
   const editedScene = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 422)
   assert.equal(editedScene.code, 'storyboard_production_shot_duration_changed')
-  const untouchedScene = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' })
-  assert.equal(untouchedScene.plan_acceptance.status, 'verified')
-  assert.equal(untouchedScene.shots.length, 2)
+  // Shared 40 seconds: even selecting only B checks A's saved shot duration.
+  const otherScene = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' }, 422)
+  assert.equal(otherScene.code, 'storyboard_production_shot_duration_changed')
+  run('UPDATE shots SET duration=12 WHERE id=?', firstShot.id)
+  // The mirror case: change unselected B's 10+10 to 15+5 and select only A.
+  const bShots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND source_scene_id=? ORDER BY position', f.project.id, f.other.id)
+  run('UPDATE shots SET duration=15 WHERE id=?', bShots[0]!.id)
+  run('UPDATE shots SET duration=5 WHERE id=?', bShots[1]!.id)
+  const selectedA = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 422)
+  assert.equal(selectedA.code, 'storyboard_production_shot_duration_changed')
+  run('UPDATE shots SET duration=8 WHERE id=?', bShots[0]!.id)
+  run('UPDATE shots SET duration=7 WHERE id=?', bShots[1]!.id)
+  const restored = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' })
+  assert.equal(restored.plan_acceptance.status, 'verified')
+  assert.equal(restored.shots.length, 2)
 })
 
 test('an explicit reestimate with 5+4 becomes a new valid target after saving', async t => {
@@ -944,7 +966,7 @@ test('a shared total target still validates unselected scenes on partial transfe
   assert.equal(both.code, 'storyboard_production_target_changed')
 })
 
-test('overlapping saved acceptances are rejected as ambiguous instead of guessed', async t => {
+test('overlapping saved acceptances use the latest generation for each scene', async t => {
   const f = await setup(); t.after(() => f.close())
   run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
   run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
@@ -959,12 +981,18 @@ test('overlapping saved acceptances are rejected as ambiguous instead of guessed
   f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8,
     shots: [{ ...shot(4), shot_id: bShots[0]!.id }, { ...shot(4, 'B收束'), shot_id: bShots[1]!.id }] }] })
   const bOnly = await f.plan({ scene_ids: [f.other.id] })
-  await f.invoke('commit', { signature: bOnly.signature, request_id: crypto.randomUUID(), save_only: true,
+  const bRequest = crypto.randomUUID()
+  await f.invoke('commit', { signature: bOnly.signature, request_id: bRequest, save_only: true,
     review_id: bOnly.plan_credential_id, mode: bOnly.mode, instructions: bOnly.instructions, scenes: draftScenes(bOnly) })
   await f.prepareReferences([f.scene.id, f.other.id])
-  const ambiguous = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
-  assert.equal(ambiguous.code, 'storyboard_production_acceptance_ambiguous')
-  assert.match(ambiguous.message, /无法唯一确定原目标|分别转制作/)
+  const composed = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' })
+  assert.equal(composed.plan_acceptance.status, 'verified')
+  assert.equal(composed.plan_acceptance.review_status, 'not_reviewed')
+  assert.equal(composed.plan_acceptance.scene_judgments.length, 2)
+  const bAcceptance = all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=? AND payload LIKE ?',
+    f.project.id, `%${bRequest}%`)
+  assert.ok(bAcceptance.length)
+  assert.equal(composed.plan_acceptance.scene_judgments.find((item: { scene_id: string }) => item.scene_id === f.other.id)?.acceptance_id, bAcceptance[0]!.acceptance_id)
   assert.equal(sharedSaved.created_shots, 4)
 })
 
@@ -1074,4 +1102,98 @@ test('an unreviewed draft whose model configuration changed still reopens for ed
   assert.equal(preview.preview.directing_review.error.code, 'storyboard_credential_expired')
   assert.ok(preview.preview.plan_credential_id)
   assert.equal(f.calls.length, callsBefore)
+})
+
+test('a newer un-reviewed scene save cannot inherit an older passed acceptance', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] },
+  ] })
+  const shared = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  f.setReview({ issues: [] })
+  const sharedReview = await f.invoke('review', { signature: shared.signature, model_id: 'mock-text', mode: shared.mode,
+    instructions: shared.instructions, duration_mode: 'preserve', plan_credential_id: shared.plan_credential_id, scenes: draftScenes(shared) })
+  assert.equal(sharedReview.status, 'passed')
+  await f.invoke('commit', { signature: shared.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: sharedReview.review_id, mode: shared.mode, instructions: shared.instructions, scenes: draftScenes(shared) })
+  const aShots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND source_scene_id=? ORDER BY position', f.project.id, f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8,
+    shots: [{ ...shot(4), shot_id: aShots[0]!.id, prompt: 'A2 未评审手改内容' }, { ...shot(4, 'A收束'), shot_id: aShots[1]!.id }] }] })
+  const a2 = await f.plan({ scene_ids: [f.scene.id] })
+  const a2Request = crypto.randomUUID()
+  await f.invoke('commit', { signature: a2.signature, request_id: a2Request, save_only: true,
+    review_id: a2.plan_credential_id, mode: a2.mode, instructions: a2.instructions, scenes: draftScenes(a2) })
+  const a2Acceptance = all<{ acceptance_id: string; payload: string }>('SELECT acceptance_id,payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+    .find(row => JSON.parse(row.payload).saved_request_id === a2Request)
+  assert.ok(a2Acceptance)
+  run('DELETE FROM storyboard_plan_acceptances WHERE acceptance_id=?', a2Acceptance.acceptance_id)
+  for (const sceneIds of [[f.scene.id], [f.scene.id, f.other.id]]) {
+    const missing = await f.invoke('canvas', { scene_ids: sceneIds, mode: 'existing' }, 409)
+    assert.equal(missing.code, 'storyboard_production_acceptance_missing')
+  }
+
+  // Re-saving A2 creates a new generation and unblocks; A must show its own
+  // un-reviewed status rather than inheriting the older passed review.
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8,
+    shots: [{ ...shot(4), shot_id: aShots[0]!.id, prompt: 'A2 重新保存内容' }, { ...shot(4, 'A收束'), shot_id: aShots[1]!.id }] }] })
+  const a2Again = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: a2Again.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: a2Again.plan_credential_id, mode: a2Again.mode, instructions: a2Again.instructions, scenes: draftScenes(a2Again) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const onlyA = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(onlyA.plan_acceptance.status, 'verified')
+  assert.equal(onlyA.plan_acceptance.review_status, 'not_reviewed')
+  assert.equal(onlyA.plan_acceptance.scene_judgments.length, 1)
+  const onlyB = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' })
+  assert.equal(onlyB.plan_acceptance.status, 'verified')
+  assert.equal(onlyB.plan_acceptance.review_status, 'passed')
+  assert.equal(onlyB.plan_acceptance.scene_judgments.length, 1, 'only B is part of this handoff')
+  assert.deepEqual(onlyB.plan_acceptance.verified_scene_ids, [f.other.id])
+  assert.equal(onlyB.shots.length, 2)
+  assert.deepEqual([...onlyB.plan_acceptance.scene_ids].sort(), [f.scene.id, f.other.id].sort(),
+    'the full target still covers A even though only B is handed off')
+  const both = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' })
+  assert.equal(both.plan_acceptance.status, 'verified')
+  assert.equal(both.plan_acceptance.review_status, null, 'mixed passed/not_reviewed is not a single pass')
+  assert.equal(both.plan_acceptance.scene_judgments.find((item: { scene_id: string }) => item.scene_id === f.scene.id)?.review_status, 'not_reviewed')
+  assert.equal(both.plan_acceptance.scene_judgments.find((item: { scene_id: string }) => item.scene_id === f.other.id)?.review_status, 'passed')
+})
+
+test('a legacy evidence preview survives model changes with its old issues marked expired', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan()
+  const issue = { code: 'action_mismatch', scene_id: f.scene.id, shot_index: 0, related_scene_id: null, related_shot_index: null,
+    severity: 'error', message: '旧复核问题', evidence: '走到门口', repair: '调整动作' }
+  const evidence = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: draftScenes(planned),
+    source: planned.signature, modelId: 'mock-text', status: 'passed',
+    report: { report: { issues: [issue] }, repair_history: { attempted: [] } } })
+  const rows = all<{ payload: string }>("SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace='storyboard-planning-preview'", f.project.id)
+  assert.equal(rows.length, 1)
+  const stored = JSON.parse(rows[0]!.payload)
+  stored.directing_review = { status: 'passed', review_id: evidence.review_id, repaired: false, issues: [],
+    content_signature: planned.directing_review.content_signature }
+  run("UPDATE script_step_checkpoints SET payload=? WHERE project_id=? AND namespace='storyboard-planning-preview'", JSON.stringify(stored), f.project.id)
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+  const callsBefore = f.calls.length
+  run("UPDATE models SET settings=? WHERE id='mock-text'", JSON.stringify({ temperature: 0.5 }))
+  const preview = await f.invoke('preview', input)
+  assert.ok(preview.preview)
+  assert.equal(preview.preview.directing_review.status, 'edited')
+  assert.equal(preview.preview.directing_review.review_id, undefined)
+  assert.equal(preview.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal(preview.preview.directing_review.issues.length, 1)
+  assert.equal(preview.preview.directing_review.issues[0].message, '旧复核问题')
+  assert.equal(f.calls.length, callsBefore, 'legacy preview recovery dispatches no model request')
 })

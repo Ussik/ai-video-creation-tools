@@ -44,7 +44,7 @@ import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext 
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
-import { assertStoryboardCandidateScope, composeStoryboardProduction, findLatestStoryboardReviewCredential, findStoryboardCredential, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
+import { assertStoryboardCandidateScope, composeStoryboardProduction, findLatestStoryboardReviewCredential, findStoryboardCredential, findStoryboardLegacyEvidence, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
   readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
   storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
@@ -205,9 +205,11 @@ function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, 
     // existing invalidation behavior.
     const reviewId = data.directing_review.review_id
     const credential = reviewId ? findStoryboardCredential(id, reviewId) : undefined
-    if (!credential) continue
-    const modelChanged = credential.model_id !== input.model_id
-      || (credential.model_signature !== '' && credential.model_signature !== reviewModelSignature(credential.model_id))
+    const evidence = !credential && reviewId ? findStoryboardLegacyEvidence(id, reviewId) : undefined
+    if (!credential && !evidence) continue
+    const modelId = credential?.model_id ?? evidence!.model_id
+    const modelSignature = credential?.model_signature ?? evidence!.model_signature
+    const modelChanged = modelId !== input.model_id || (modelSignature !== '' && modelSignature !== reviewModelSignature(modelId))
     if (!modelChanged) continue
     if (input.skill_ids?.length && !input.skill_ids.every(skillId => data.used_skills.some(skill => skill.id === skillId))) continue
     if (input.target_duration !== undefined && data.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0) !== input.target_duration) continue
@@ -470,6 +472,10 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       }
     } else {
       let credential
+      const legacyEvidence = stored.data.directing_review.review_id
+        ? findStoryboardLegacyEvidence(id, stored.data.directing_review.review_id) : undefined
+      const legacyEvidenceStale = !!legacyEvidence && (legacyEvidence.model_id !== input.model_id
+        || (legacyEvidence.model_signature !== '' && legacyEvidence.model_signature !== reviewModelSignature(legacyEvidence.model_id)))
       try {
         credential = readStoryboardCredential({ projectId: id, credentialId: stored.data.directing_review.review_id,
           candidate: reviewedScenes, target: expectedTarget, accepted: [...storyboardCredentialStatuses] })
@@ -484,7 +490,13 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           planCredentialId = undefined
         }
       }
-      if (credential) {
+      if (legacyEvidenceStale) {
+        directingReview = { ...stored.data.directing_review, status: 'edited', review_id: undefined,
+          independent_review: 'invalidated', issues: reviewIssues(legacyEvidence!.report),
+          error: { code: 'storyboard_credential_expired',
+            message: '旧复核证据的文本模型或供应商配置已变更。 草稿仍可编辑；保存前请显式复查当前草稿。' } }
+        planCredentialId = undefined
+      } else if (credential) {
         directingReview = stored.data.directing_review
         planCredentialId = credential.credential_id
         targetDuration = credential.target.target_duration ?? input.target_duration
@@ -1214,7 +1226,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         sceneDurations: Object.fromEntries(committed.scenes.map(scene => [scene.id, scene.duration])),
         shotDurations: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.duration])),
         originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
-        saveOnly: input.save_only })
+        requestId: input.request_id, saveOnly: input.save_only })
       const savedCredentialIds = [...(credential ? [credential.credential_id] : []), ...recoveredCredentialIds]
       if (savedCredentialIds.length) markStoryboardCredentialsSaved(id, savedCredentialIds, input.request_id)
       run('INSERT INTO shot_plan_requests VALUES (?, ?, ?, ?, ?)', input.request_id, id, payloadHash, JSON.stringify(saved), now())
@@ -1230,7 +1242,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     if (input.mode !== 'existing') fail('加入画布前必须先规划并确认分镜，不再支持直接按场次创建镜头')
     return db.transaction(() => {
       const state = snapshot(id, input.scene_ids, context, input.design_id)
-      if (new Set(state.shots.map(shot => shot.design_id || null)).size > 1) fail('所选场次属于不同方案，请分批加入对应画布，或重新设计为同一新方案')
+      const activeDesignIds = new Set(state.shots.map(shot => shot.design_id || null))
+      if (activeDesignIds.size > 1) fail('所选场次属于不同方案，请分批加入对应画布，或重新设计为同一新方案')
+      // A saved redesign can be reopened without an explicit design_id; the
+      // active shots still belong to that design, so use it for acceptance
+      // lookup instead of treating the request as the update-mode history.
+      const designScope = input.design_id || state.shots[0]?.design_id || null
       if (input.design_id !== undefined && state.shots.some(shot => (shot.design_id || null) !== input.design_id)) {
         fail('所选方案不是这些场次的当前有效方案，请在原方案画布中继续制作')
       }
@@ -1244,7 +1261,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // downgrading the whole selection to legacy.
       const shotIds = state.shots.map(shot => shot.id)
       const production: StoryboardProductionJudgment = composeStoryboardProduction({
-        projectId: id, sceneIds: input.scene_ids, designId: input.design_id ?? null,
+        projectId: id, sceneIds: input.scene_ids, designId: designScope,
         shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, duration: shot.duration,
           prompt: shot.prompt, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt })),
         sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),

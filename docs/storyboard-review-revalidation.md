@@ -83,10 +83,11 @@ plan_acceptance?: {
 }
 ```
 
-- `verified`：所选范围全部按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration`、`review_status` 可直接用于画布侧判断。
+- `verified`：所选范围全部按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration`、`review_status` 可直接用于画布侧判断。`scene_ids`/`shot_ids` 是完整原目标，不一定等于本次交接镜头；`scene_judgments`、`verified_scene_ids` 只列本次实际选择的场次。
 - `legacy_unverified`：所选范围并非全部可复验。可能是纯历史分镜，也可能是新方案与历史场次混选；`verified_scene_ids` / `legacy_scene_ids` / `scene_judgments` 给出逐场结果。画布不得把这种结果改称“已复核通过”，也不得把混合状态显示成全体已验。
-- 同一请求跨两个分别保存的方案时，每个场次选择自己的当前已保存验收；全部命中则 `verified`，`credential_id`、`target_duration` 等多份目标不同时为 `null`，不会伪造成单份。两份验收覆盖的场次发生重叠、无法唯一归属时返回 409 `storyboard_production_acceptance_ambiguous`，提示按方案分别转制作或重新保存为同一方案。
-- 共享总时长目标的验收在部分选场时仍核对全部场次和总时长；独立逐场目标只核对所选场次，未选场次的时长变化不阻塞当前部分制作。丢旧镜保护对整份验收的场次生效，不能通过只选子集绕过。
+- 每个场次按最新已保存世代及其验收证据判定：较新的保存版本缺少 acceptance 时，旧 acceptance 不能抵新，返回 409 `storyboard_production_acceptance_missing`；未保存预览不构成世代。多个场次分别保存时逐场选用各自最新验收；多份目标不同时 `credential_id`、`target_duration`、`review_status` 为 null。同一时刻存在多个无法唯一归属的已保存版本时返回 409 `storyboard_production_acceptance_ambiguous`。
+- 共享总时长目标的验收在部分选场时仍核对全部场次、固定逐镜时长和合计；独立逐场目标只核对所选场次，未选场次的时长/镜头时长变化不阻塞当前部分制作。丢旧镜保护对整份验收的场次生效，不能通过只选子集绕过。
+- 转制作会检查本次实际返回的全部镜头（含手工补加）：prompt/图片/视频提示词为空时按基线返回 422 `storyboard_production_incomplete`。有效的完整补加镜头保留，但它不在原 acceptance 内，逐场 `review_status` 为 null 且 `unreviewed_shot_ids` 列出它，不能被旧独立评审冒充为已审。
 - 新流程保存过同选场、且该凭据实际保存过计划（`saved_request_id` 非空）但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。部分选场时只要所选场次属于该已保存方案的活跃镜头，也同样拒绝；只有同场存在未保存预览凭据或完全无关的旧方案时不会封锁。
 - 已保存方案的镜头时长是原目标的一部分：转制作会逐个核对已验收镜头的当前时长。手动把 4+4 改成 5+4 返回 422 `storyboard_production_shot_duration_changed`，不写入画布节点、不新增模型派发。恢复原时长，或按明确的新目标（如 `reestimate`）重新规划并保存后，可正常交接。
 - 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
@@ -99,7 +100,7 @@ plan_acceptance?: {
 ## 预览过期与重新打开
 
 - 显式复核得到 `needs_work` 后，重新打开同一候选/来源的预览会恢复最新独立结论和问题清单，草稿仍可编辑，保存继续被 `needs_work` 拒绝。
-- 文本模型或供应商配置变化后，预览不会返回 `preview:null` 并悄悄启动新的付费规划；服务端按规划身份找到草稿，返回 `directing_review.status='edited'`、`error.code='storyboard_credential_expired'`，清空 `review_id`，保留上次问题作为参考。作者只能继续编辑或显式复查；复查请求会携带原 `plan_credential_id` 复用目标。
+- 文本模型或供应商配置变化后，预览不会返回 `preview:null` 并悄悄启动新的付费规划；服务端按规划身份找到草稿，返回 `directing_review.status='edited'`、`error.code='storyboard_credential_expired'`，清空 `review_id`，保留上次问题作为参考。旧 `candidate_review_evidence` 预览在模型配置变化后同样保留可编辑内容，并按证据的旧问题标记过期。作者只能继续编辑或显式复查；复查请求会携带原 `plan_credential_id` 复用目标。
 - 旧结论不会套到新草稿：任何手改仍把状态标成未复核，必须重新复查；不会自动重规划或新增默认收费步骤。
 
 ## 现有数据能证明到的边界
