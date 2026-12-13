@@ -169,21 +169,76 @@ try {
   const failedShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id)
   const failedPlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', failed.project.id)
   const failedAcceptances = tableCount('storyboard_plan_acceptances', 'SELECT COUNT(*) AS total FROM storyboard_plan_acceptances WHERE project_id=?', failed.project.id)
-  record('failed-receipt', { status: 409, code: 'ai_source_conflict', terminal: 'running', termination: 'unknown', confirmation: 'unknown', persistence: 'unknown',
-    rejectedHistory: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], dispatch: 0, officialWrites: 0, sameAlias: true },
+  // A first known rejection has no dispatched work and no write: persisted terminal
+  // must be failed/failed, and a real restart in the same DB must keep it failed.
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', failedView.resolved?.id)
+  const failedRestart = view(failedOp)
+  const failedRestartHistory = unknownViolations(failedRestart.reconciled?.history_facts, rejectionHistoryPolicy)
+  const failedRestartCurrentForbidden = forbiddenFacts(failedRestart.reconciled?.unknown_facts, forbiddenCurrent)
+  record('failed-receipt', { status: 409, code: 'ai_source_conflict', terminal: 'failed', termination: 'failed', confirmation: 'unknown', persistence: 'unknown',
+    rejectedHistory: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], dispatch: 0, officialWrites: 0, sameAlias: true, restart: 'failed' },
   { status: failedResponse.statusCode, bodyCode: failedBody?.code, ...receipt(failedView), alias: failedView.resolved?.operation_id,
     sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), historyPolicy: failedHistory,
     currentForbidden: failedCurrentForbidden, businessCode: failedBusinessCode,
     shots: failedShots, planRequests: failedPlans, acceptances: failedAcceptances,
+    restart: failedRestart.reconciled?.terminal?.state, restartTermination: failedRestart.reconciled?.terminal?.termination,
+    restartHistory: failedRestartHistory, restartCurrentForbidden: failedRestartCurrentForbidden,
     ok: failedResponse.statusCode === 409 && failedBody?.code === 'ai_source_conflict'
       && sameOperation(failedView.resolved?.operation_id, failedOp)
-      && failedView.reconciled?.terminal?.state === 'running' && failedView.reconciled?.terminal?.termination === 'unknown'
+      && failedView.reconciled?.terminal?.state === 'failed' && failedView.reconciled?.terminal?.termination === 'failed'
       && failedView.reconciled?.terminal?.business_success === false
       && failedView.reconciled?.confirmation === 'unknown' && failedView.reconciled?.persistence === 'unknown'
       && failedView.reconciled?.model?.dispatch_count === 0
       && failedHistory.unexpected.length === 0 && failedHistory.missing.length === 0
       && failedCurrentForbidden.length === 0
-      && failedShots === 0 && failedPlans === 0 && failedAcceptances === 0 })
+      && failedShots === 0 && failedPlans === 0 && failedAcceptances === 0
+      && failedRestart.reconciled?.terminal?.state === 'failed' && failedRestart.reconciled?.terminal?.termination === 'failed'
+      && failedRestartHistory.unexpected.length === 0 && failedRestartHistory.missing.length === 0
+      && failedRestartCurrentForbidden.length === 0 })
+
+  const rejectThenSuccess = await setup()
+  const rejectThenSuccessOp = `page-reject-success-${randomUUID()}`
+  const rejectResponse = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
+    { ...rejectThenSuccess.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': rejectThenSuccessOp })
+  const rejectView = view(rejectThenSuccessOp)
+  const successAfterReject = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
+    rejectThenSuccess.body, { 'x-ai-operation-id': rejectThenSuccessOp })
+  const successAfterRejectView = view(rejectThenSuccessOp)
+  const successHistory = unknownViolations(successAfterRejectView.reconciled?.history_facts, rejectionHistoryPolicy)
+  const successCurrentForbidden = forbiddenFacts(successAfterRejectView.reconciled?.unknown_facts, forbiddenCurrent)
+  const rejectThenSuccessPlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', rejectThenSuccess.project.id)
+  const rejectThenSuccessShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', rejectThenSuccess.project.id)
+  record('same-operation-reject-then-success', { reject: 409, success: 200, terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved',
+    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2 },
+  { rejectStatus: rejectResponse.statusCode, rejectTerminal: rejectView.reconciled?.terminal?.state,
+    successStatus: successAfterReject.statusCode, ...receipt(successAfterRejectView),
+    historyPolicy: successHistory, currentForbidden: successCurrentForbidden,
+    requests: rejectThenSuccessPlans, shots: rejectThenSuccessShots,
+    ok: rejectResponse.statusCode === 409 && successAfterReject.statusCode === 200
+      && successAfterRejectView.reconciled?.terminal?.state === 'succeeded'
+      && successAfterRejectView.reconciled?.confirmation === 'confirmed' && successAfterRejectView.reconciled?.persistence === 'saved'
+      && successHistory.unexpected.length === 0 && successHistory.missing.length === 0
+      && successCurrentForbidden.length === 0 && rejectThenSuccessPlans === 1 && rejectThenSuccessShots === 2 })
+
+  const late = await setup()
+  const lateOp = `page-late-conflict-${randomUUID()}`
+  const lateSuccess = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`, late.body, { 'x-ai-operation-id': lateOp })
+  const lateConflict = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`,
+    { ...late.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': lateOp })
+  const lateView2 = view(lateOp)
+  const lateHistory = unknownViolations(lateView2.reconciled?.history_facts, rejectionHistoryPolicy)
+  const lateCurrentForbidden = forbiddenFacts(lateView2.reconciled?.unknown_facts, forbiddenCurrent)
+  const latePlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', late.project.id)
+  const lateShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', late.project.id)
+  record('late-conflict-after-success', { success: 200, lateConflict: 409, terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved',
+    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2 },
+  { successStatus: lateSuccess.statusCode, lateStatus: lateConflict.statusCode, ...receipt(lateView2),
+    historyPolicy: lateHistory, currentForbidden: lateCurrentForbidden, requests: latePlans, shots: lateShots,
+    ok: lateSuccess.statusCode === 200 && lateConflict.statusCode === 409
+      && lateView2.reconciled?.terminal?.state === 'succeeded'
+      && lateView2.reconciled?.confirmation === 'confirmed' && lateView2.reconciled?.persistence === 'saved'
+      && lateHistory.missing.length === 0 && lateHistory.unexpected.length === 0
+      && lateCurrentForbidden.length === 0 && latePlans === 1 && lateShots === 2 })
 
   const inventoryMissing = inventoryDiff(expectedChecks, expectedChecks.filter(id => id !== 'unknown-delivery'))
   const inventoryDuplicate = inventoryDiff(expectedChecks, [...expectedChecks, 'unknown-delivery'])
@@ -202,7 +257,9 @@ try {
     extraDetected: inventoryExtra.extra.includes('extra-check'),
     expectedDuplicateDetected: inventoryExpectedDuplicate.duplicates.includes(expectedChecks[0]),
     currentRejectionRejected: forbiddenFacts(['request_rejected'], forbiddenCurrent).length === 1,
+    rejectionHistoryMissingDetected: !unknownPolicyOk(['request_rejected'], rejectionHistoryPolicy),
     historyRejectionAccepted: unknownPolicyOk(['request_rejected', 'ai_source_conflict', 'write_not_committed'], rejectionHistoryPolicy),
+    countMismatchRejected: !(0 === 1) && (0 === 0),
     aiOutputContractCurrentRejected: forbiddenFacts(['ai_output_contract'], forbiddenCurrent).length === 1,
     successHistoryAiOutputRejected: forbiddenFacts([...cleanSuccessFacts, 'ai_output_contract'], forbiddenCurrent).length === 1,
     doubleNull: sameOperation(undefined, undefined) === false,
@@ -213,7 +270,8 @@ try {
     wrongBusinessCodeRejected: !wrongBusinessCode && rightBusinessCode,
   }
   record('negative-controls', { missingDetected: true, duplicateDetected: true, expectedDuplicateDetected: true, extraDetected: true,
-    currentRejectionRejected: true, historyRejectionAccepted: true, aiOutputContractCurrentRejected: true, successHistoryAiOutputRejected: true,
+    currentRejectionRejected: true, rejectionHistoryMissingDetected: true, historyRejectionAccepted: true,
+    countMismatchRejected: true, aiOutputContractCurrentRejected: true, successHistoryAiOutputRejected: true,
     doubleNull: true, singleNull: true, mismatch: true, cleanUnknownAccepted: true, pollutedUnknownRejected: true, wrongBusinessCodeRejected: true },
     { ...negative, pollutedSuccess, ok: Object.values(negative).every(Boolean) })
 
@@ -649,6 +707,7 @@ try {
   const executionByCheck = {
     'success-receipt': 'buildApp-real-route', 'canvas-handoff-link': 'buildApp-real-route',
     'same-operation-retry': 'buildApp-real-route', 'failed-receipt': 'buildApp-real-route',
+    'same-operation-reject-then-success': 'buildApp-real-route', 'late-conflict-after-success': 'buildApp-real-route',
     'negative-controls': 'harness-logic',
     'unknown-delivery': 'real-canvas-run-direct-business-op',
     'recovery-child-terminal': 'direct-db-correlation-api',

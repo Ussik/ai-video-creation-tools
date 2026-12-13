@@ -38,6 +38,8 @@
     "canvas-handoff-link",
     "same-operation-retry",
     "failed-receipt",
+    "same-operation-reject-then-success",
+    "late-conflict-after-success",
     "negative-controls",
     "unknown-delivery",
     "recovery-child-terminal",
