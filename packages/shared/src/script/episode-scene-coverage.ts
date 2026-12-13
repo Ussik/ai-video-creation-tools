@@ -1,3 +1,16 @@
+/** Server-authored diagnostics for scene entries that could not be parsed.
+ * Keep the bounds in one pure shared place so the generation, draft-preview
+ * and conversation-history validators reject the same malformed records. */
+export const episodeSceneIssueLimits = {
+  /** At most one issue per input slot; one episode has at most 100 scenes. */
+  items: 100,
+  problems: 20,
+  field_chars: 200,
+  message_chars: 2000,
+  /** A rejected scene is retained verbatim for the author to repair in place. */
+  raw_chars: 40000,
+} as const
+
 export type EpisodeSceneIssue = {
   index: number
   raw: unknown

@@ -107,6 +107,39 @@ test('episode integrity / show original positions, resolve in place, require exp
   }
 })
 
+test('episode integrity / null, empty, extra-field and zero-duration slots render and stay editable in place', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `林舟走进${heading}。`, dialogue: '', narration: '', duration: 10 })
+  const issues = [
+    { index: 0, raw: null, problems: [{ field: '', message: '场次必须为对象' }] },
+    { index: 1, raw: {}, problems: [{ field: 'heading', message: '标题不能为空' }] },
+    { index: 2, raw: { ...scene('额外字段'), unexpected: true }, problems: [{ field: '', message: '包含未知字段' }] },
+    { index: 3, raw: { ...scene('零时长'), duration: 0 }, problems: [{ field: 'duration', message: '时长须为正整数' }] },
+  ]
+  const state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '连续正文' }], scenes: [scene('门口'), scene('院子')], scene_issues: issues }
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(() => root.render(<MantineProvider env="test"><Review draft={state} busy={false} saved={false} saving={false}
+      onChange={() => {}} onSave={() => {}} onClose={() => {}} /></MantineProvider>))
+    await act(() => button('查看分场').click())
+    assert.deepEqual(Array.from(container.querySelectorAll('.sd-scene-number'), n => n.textContent), ['01', '02', '03', '04', '05', '06'])
+    assert.match(container.querySelector('.sd-scene:nth-child(1) pre')!.textContent!, /null/)
+    assert.match(container.querySelector('.sd-scene:nth-child(2) pre')!.textContent!, /\{\}/)
+    assert.match(container.querySelector('.sd-scene:nth-child(3) pre')!.textContent!, /unexpected/)
+    assert.equal(button('编辑').disabled, false)
+    await act(() => button('编辑').click())
+    for (const slot of [1, 2, 3, 4]) assert.ok(container.querySelector(`.sd-scene:nth-child(${slot}) input`), `slot ${slot} keeps an editable heading`)
+    assert.equal([...container.querySelectorAll<HTMLButtonElement>('button')].filter(node => node.textContent === '补全此场').length, 4)
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+  }
+})
+
 test('partial task restores progress and proposed decisions, resumes the same scope, then enables unified save', async t => {
   let pending: ScriptToolDraft | null = revisionDraft(), submitted: any, commits = 0
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {

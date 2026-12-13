@@ -367,7 +367,7 @@ test('adopting existing text preserves it verbatim and saves an editable episode
   assert.equal(result.draft.episode_number, 1)
   const before = await call<{ script: { scenes: unknown[] } }>('GET', `/api/projects/${project.id}`)
   assert.equal(before.script.scenes.length, 0)
-  const saved = await call<{ artifacts: Array<{ content: string; episode_number: number }>; scenes: Array<{ episode_number: number; id: string }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, result.draft)
+  const saved = await call<{ artifacts: Array<{ content: string; episode_number: number }>; scenes: Array<{ episode_number: number; id: string }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, { ...result.draft, scene_coverage_confirmed: true })
   assert.equal(saved.artifacts[0]!.content, source)
   assert.equal(saved.scenes[0]!.episode_number, 1)
   const handoff = await call<{ shots: unknown[] }>('POST', `/api/projects/${project.id}/script/convert-to-shots`, { scene_ids: saved.scenes.map(scene => scene.id) })
@@ -379,7 +379,7 @@ test('stream routing announces document mode before authoring and keeps structur
   for (const stage of ['outline', 'characters', 'locations', 'props']) {
     await call('PUT', `/api/projects/${project.id}/script/director/draft`, { stage, source_version: null, artifacts: [{ artifact_type: stage, title: stage, content: '已确认全剧资料' }] })
   }
-  await call('PUT', `/api/projects/${project.id}/script/director/draft`, { stage: 'episode', episode_number: 1, source_version: null, ...episode })
+  await call('PUT', `/api/projects/${project.id}/script/director/draft`, { stage: 'episode', episode_number: 1, source_version: null, ...episode, scene_coverage_confirmed: true })
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (_url, init) => {
     const completenessReply = draftCompletenessFixtureResponse(init); if (completenessReply) return completenessReply

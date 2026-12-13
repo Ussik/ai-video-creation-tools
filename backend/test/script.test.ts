@@ -12,7 +12,7 @@ import type { VideoAudioPlan } from '@video-studio/shared/media/video-prompt-aud
 
 const testData = await mkdtemp(join(tmpdir(), 'video-studio-script-'))
 process.env.VIDEO_STUDIO_DATA_DIR = testData
-const { db, now, one, run } = await import('../src/infrastructure/database/db.js')
+const { db, now, one, run, all } = await import('../src/infrastructure/database/db.js')
 
 // Start with the prior shots table to cover the additive migration.
 db.exec(`
@@ -47,6 +47,7 @@ run('INSERT INTO script_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
   'legacy-artifact', 'migration-project', 'episode_script', '旧正文', '保留旧正文及ID', 0, 'ready', timestamp, timestamp)
 
 const { buildApp } = await import('../src/app.js')
+const { episodeVersion } = await import('../src/modules/script/script-document-tools.js')
 const app = buildApp()
 
 after(async () => {
@@ -609,7 +610,7 @@ test('confirming stages preserves other documents, episodes, scene IDs and exist
   const characterDraft = { stage: 'characters', source_version: null, artifacts: [{ artifact_type: 'characters', title: '人物小传', content: '林照：夜班司机。' }] }
   await call('PUT', `/api/projects/${project.id}/script/director/draft`, characterDraft)
   await call('PUT', `/api/projects/${project.id}/script/director/draft`, { stage: 'props', source_version: null, artifacts: [{ artifact_type: 'props', title: '道具', content: '明日报纸' }] })
-  const episodeDraft = (episode_number: number, action: string) => ({ stage: 'episode', episode_number, source_version: null,
+  const episodeDraft = (episode_number: number, action: string) => ({ stage: 'episode', episode_number, source_version: null, scene_coverage_confirmed: true,
     artifacts: [{ artifact_type: 'episode_script', title: `第${episode_number}集剧本`, content: action }],
     scenes: [{ heading: '出租车', action, duration: 12 }],
   })
@@ -618,7 +619,12 @@ test('confirming stages preserves other documents, episodes, scene IDs and exist
   const docId = first.artifacts.find(item => item.episode_number === 1)!.id
   const shots = await call<{ shots: Shot[] }>('POST', `/api/projects/${project.id}/script/convert-to-shots`, { scene_ids: [sceneId] })
   await call('PUT', `/api/projects/${project.id}/script/director/draft`, episodeDraft(2, '第二集正文'))
-  const revised = await call<{ outline: string; characters: string; scenes: Array<Scene & { episode_number: number }>; artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, episodeDraft(1, '第一集修订'))
+  const current = (await call<{ script: Script & { artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string; updated_at: string; status: string }> } }>('GET', `/api/projects/${project.id}`)).script
+  const update = episodeDraft(1, '第一集修订')
+  // A draft created before episode versions existed cannot overwrite an occupied episode.
+  const unversioned = await app.inject({ method: 'PUT', url: `/api/projects/${project.id}/script/director/draft`, payload: update })
+  assert.equal(unversioned.statusCode, 409)
+  const revised = await call<{ outline: string; characters: string; scenes: Array<Scene & { episode_number: number }>; artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, { ...update, episode_version: episodeVersion(project.id, current as never, update) })
   assert.equal(revised.outline, '三次改变未来')
   assert.equal(revised.characters, '林照：夜班司机。')
   assert.equal(revised.scenes.length, 2)
@@ -636,6 +642,27 @@ test('confirming stages preserves other documents, episodes, scene IDs and exist
   const full = await call<{ artifacts: typeof revised.artifacts }>('PUT', `/api/projects/${project.id}/script/commit`, { outline: revised.outline, characters: revised.characters, scenes: revised.scenes, artifacts: revised.artifacts.map(({ artifact_type, episode_number, content }) => ({ artifact_type, episode_number, content, title: `${artifact_type}${episode_number}` })) })
   assert.equal(full.artifacts.length, revised.artifacts.length)
   assert.equal(full.artifacts.find(item => item.episode_number === 1)?.id, docId)
+
+  // A version-matched ordinary update keeps the old scene row and shot, and
+  // allocates a stable new ID for an added scene. Replaying the same version
+  // is stale and writes nothing.
+  const currentAfter = (await call<{ script: Script & { artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string; updated_at: string; status: string }> } }>('GET', `/api/projects/${project.id}`)).script
+  const addedDraft = { ...episodeDraft(1, '第一集续写'), scenes: [
+    { heading: '出租车', action: '第一集续写', duration: 12 },
+    { heading: '站台', action: '新增的站台场', duration: 8 },
+  ] }
+  const addedPayload = { ...addedDraft, episode_version: episodeVersion(project.id, currentAfter as never, addedDraft as never) }
+  const added = await call<{ scenes: Array<Scene & { episode_number: number }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, addedPayload)
+  const episodeScenes = added.scenes.filter(scene => scene.episode_number === 1)
+  assert.equal(episodeScenes.length, 2)
+  assert.equal(episodeScenes[0]?.id, sceneId)
+  assert.ok(episodeScenes[1]?.id && episodeScenes[1].id !== sceneId)
+  assert.equal(added.scenes.find(scene => scene.id === sceneId)?.action, '第一集续写')
+  const afterAdd = await call<{ script: typeof revised; shots: Shot[] }>('GET', `/api/projects/${project.id}`)
+  assert.equal(afterAdd.shots[0]?.source_scene_id, sceneId)
+  const stale = await app.inject({ method: 'PUT', url: `/api/projects/${project.id}/script/director/draft`, payload: addedPayload })
+  assert.equal(stale.statusCode, 409)
+  assert.deepEqual((await call<{ script: typeof revised }>('GET', `/api/projects/${project.id}`)).script, afterAdd.script)
 })
 
 test('script director conversations persist per project and replace their messages atomically', async () => {

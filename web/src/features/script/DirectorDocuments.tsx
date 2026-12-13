@@ -34,10 +34,12 @@ export function DirectorDocumentBody({ text, title }: { text: string; title?: st
 function SceneProblem({ issue, onResolve, disabled }: {
   issue: EpisodeSceneIssue; onResolve?: (scene: WorkflowScene) => void; disabled: boolean
 }) {
-  const raw = issue.raw as Partial<WorkflowScene> | null
-  const [heading, setHeading] = useState(typeof raw?.heading === 'string' ? raw.heading : '')
-  const [duration, setDuration] = useState<number | string>(typeof raw?.duration === 'number' ? raw.duration : '')
-  const canEdit = raw && onResolve && issue.problems.every(p => ['heading', 'duration'].includes(p.field))
+  const raw = (issue.raw && typeof issue.raw === 'object' && !Array.isArray(issue.raw) ? issue.raw : {}) as Partial<WorkflowScene>
+  const [heading, setHeading] = useState(typeof raw.heading === 'string' ? raw.heading : '')
+  const [duration, setDuration] = useState<number | string>(typeof raw.duration === 'number' ? raw.duration : '')
+  // A null/empty slot has no field path. Treat it like an empty scene the
+  // author can fill in place; extra fields are ignored by the model contract.
+  const canEdit = onResolve && issue.problems.every(p => ['heading', 'duration', ''].includes(p.field))
   const valid = heading.trim().length > 0 && heading.trim().length <= 120 && Number.isInteger(duration)
     && Number(duration) > 0 && Number(duration) <= maxScriptSceneDuration
   return <WorkspaceDisclosure className="sd-scene" initiallyOpen label={<>

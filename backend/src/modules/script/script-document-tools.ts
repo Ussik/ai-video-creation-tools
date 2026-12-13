@@ -310,7 +310,7 @@ export function discardToolDraft(projectId: string, id: string, expected: string
 function episodeSceneVersion(script: ScriptSnapshot, episode: number) { return version(script.scenes.filter(scene => scene.episode_number === episode)) }
 function editedWorkflow(workflow: WorkflowDraft, documents: ScriptToolDraft['documents'], scenes?: WorkflowDraft['scenes']) {
   const total = workflow.scenes.length + (workflow.scene_issues?.length || 0)
-  if (workflow.stage === 'episode' && scenes && scenes.length < total) problem('请提交全部分场，不能从草稿中直接删除场次')
+  if (workflow.stage === 'episode' && scenes && scenes.length < total) problem('请提交全部分场，包含本集全部已有场次；不能从草稿中直接删除场次')
   return workflowDraftSchema.parse({ ...workflow,
     artifacts: documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
     ...(scenes ? { scenes, scene_issues: undefined } : {}) })
@@ -325,6 +325,25 @@ export function episodeVersion(projectId: string, script: ScriptSnapshot, draft:
     draft.scenes.length + (draft.scene_issues?.length || 0)])
 }
 
+/** A version-matched ordinary update keeps the existing scene rows (and their
+ * shots/bindings) instead of replacing the episode. If the writer did not emit
+ * explicit source IDs, bind the ordered preview slots before validation; the
+ * preview was created against this exact scene count. Explicit IDs are still
+ * checked below, and the caller never deletes scenes implicitly. */
+export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: ScriptSnapshot) {
+  if (draft.stage !== 'episode' || draft.operation === 'regenerate') return
+  const sources = current.scenes.filter(scene => scene.episode_number === draft.episode_number).sort((a, b) => a.position - b.position)
+  if (!sources.length || draft.scene_issues?.length || draft.scenes.some(scene => scene.source_scene_id)) return
+  if (draft.scenes.length < sources.length) problem('本集已有场次不能通过普通草稿静默删除；请先明确删除要移除的场次')
+  draft.scenes = draft.scenes.map((scene, index) => index < sources.length ? { ...scene, source_scene_id: sources[index]!.id } : scene)
+}
+
+export function episodeDraftCoverage(draft: WorkflowDraft) {
+  if (draft.stage !== 'episode') return null
+  const body = draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || ''
+  return episodeSceneCoverage(body, draft.scenes, draft.scene_issues)
+}
+
 export function validateEpisodeCommit(projectId: string, current: ScriptSnapshot, draft: WorkflowDraft,
   expected: { episode_version?: string } | { scene_version: string | undefined }, confirmed?: boolean) {
   if (draft.stage !== 'episode') return
@@ -334,15 +353,23 @@ export function validateEpisodeCommit(projectId: string, current: ScriptSnapshot
     if (episodeSceneVersion(current, episode) !== expected.scene_version) problem('本集场次已被修改，请重新生成草稿', 409)
   } else {
     if (draft.operation === 'regenerate') problem('分集重新设计须从已预览的版本草稿确认保存')
-    if (current.artifacts?.some(doc => doc.artifact_type === 'episode_script' && doc.episode_number === episode) ||
-        current.scenes.some(scene => scene.episode_number === episode)) problem('本集已有正文或场次，请刷新后选择局部修改或重新设计', 409)
-    if (expected.episode_version && expected.episode_version !== episodeVersion(projectId, current, draft)) {
+    const occupied = current.artifacts?.some(doc => doc.artifact_type === 'episode_script' && doc.episode_number === episode) ||
+      current.scenes.some(scene => scene.episode_number === episode)
+    if (!expected.episode_version) {
+      // Legacy drafts without a version may only fill an empty target.
+      if (occupied) problem('本集已有正文或场次，请刷新后选择局部修改或重新设计', 409)
+    } else if (expected.episode_version !== episodeVersion(projectId, current, draft)) {
       problem('本集版本或分场数量已变化，请重新核对完整草稿', 409)
     }
   }
-  const body = draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || ''
-  const coverage = episodeSceneCoverage(body, draft.scenes, draft.scene_issues)
-  if (coverage.status === 'blocked' || (coverage.status === 'review' && !confirmed)) problem(coverage.message)
+  bindEpisodeSceneIdentities(draft, current)
+  const coverage = episodeDraftCoverage(draft)
+  if (coverage?.status === 'blocked') problem(coverage.message)
+  // Author confirmation is a business decision on the exact previewed version,
+  // never a model approval or a default. Missing/blocked/out-of-order evidence
+  // above cannot be waved through by this flag.
+  if (coverage?.status === 'review' && !confirmed) throw Object.assign(new Error(coverage.message), {
+    statusCode: 409, code: 'scene_coverage_confirmation_required' })
   validateWorkflowScenes(current, draft)
 }
 function sceneFields(scene: ScriptScene) { return workflowScene.parse(scene) }
@@ -351,11 +378,13 @@ function sceneFields(scene: ScriptScene) { return workflowScene.parse(scene) }
 export function validateWorkflowScenes(script: Pick<ScriptSnapshot, 'scenes'>, workflow: WorkflowDraft) {
   if (workflow.stage !== 'episode') return
   const sources = script.scenes.filter(scene => scene.episode_number === workflow.episode_number)
-  if (workflow.operation !== 'regenerate') {
+  if (workflow.operation !== 'regenerate' && !sources.length) {
     if (workflow.scenes.some(scene => scene.source_scene_id)) problem('首次生成分集不能引用已有场次ID')
-    if (sources.length) problem('本集已有场次，请选择局部修改或重新设计，保留分镜关联')
     return
   }
+  // A version-matched ordinary update carries bound source IDs too. Use the
+  // same identity contract as a redesign: explicit IDs, one use each, no
+  // invented IDs and no implicit removal of an existing scene.
   const retained = new Set<string>()
   for (const scene of workflow.scenes) if (scene.source_scene_id) {
     if (retained.has(scene.source_scene_id)) problem('重新设计草稿中的已有场次ID不能重复')
@@ -365,7 +394,7 @@ export function validateWorkflowScenes(script: Pick<ScriptSnapshot, 'scenes'>, w
   // An invalid slot may itself be a retained scene. Do not repair identities
   // against a partial list. Commit requires a complete list and rechecks it.
   if (workflow.scene_issues?.length) return
-  if (sources.some(scene => !retained.has(scene.id))) throw Object.assign(new Error('重新设计必须保留本集全部已有场次，并为每场填写source_scene_id；可改写、调整顺序或补充新场次，不能删除已有场次'),
+  if (sources.some(scene => !retained.has(scene.id))) throw Object.assign(new Error('重新设计或更新必须保留本集全部已有场次，并为每场填写source_scene_id；可改写、调整顺序或补充新场次，不能删除已有场次'),
     { statusCode: 422, code: 'episode_scene_identity_missing' })
 }
 
@@ -704,6 +733,7 @@ export function documentTools(context: ToolsContext) {
   let settingsChanged = false
   let revisionWorked = Boolean(context.revisionTaskId)
   const authorizedCreationScopes = new Set<string>()
+  let authorConfirmation: { draft_id: string; version: string; message: string } | undefined
   function saveDecision(data: z.infer<typeof schemas.record_story_decision>, sourceText: string) {
     if (context.action?.operation === 'review') problem('本轮只评审文档，不改动已确认设定')
     if (dialogueOnly) problem('对白专项保留已确认设定，不记录或修改新的故事决定')
@@ -901,6 +931,7 @@ export function documentTools(context: ToolsContext) {
     // coverage receipts. Only oversized state catalogs use this resource path.
     modelResult: (name: string, value: unknown) => name === 'get_creation_state' ? modelResources.externalize(value) : value,
     result: () => ({ tool_draft: resultDraft?.revision_task && resultDraft.status === 'pending' ? getToolDraft(projectId, resultDraft.id) : resultDraft, revision_worked: revisionWorked, review: resultReview, classification: interaction, reply: interactionText, project_changed: mutated,
+      ...(authorConfirmation ? { author_confirmation: authorConfirmation } : {}),
       ...(settingsChanged ? { generation_options: context.script().generation_options } : {}) }),
     async execute(name: string, args: unknown): Promise<unknown> {
       context.signal?.throwIfAborted()
@@ -1257,6 +1288,7 @@ export function documentTools(context: ToolsContext) {
             }
           }
           const snapshot = context.script()
+          bindEpisodeSceneIdentities(data, snapshot)
           validateWorkflowScenes(snapshot, data)
           if (regenerating && data.stage === 'episode' && snapshot.scenes.filter(scene => scene.episode_number === data.episode_number).some(scene => readScenes.get(scene.id) !== version(scene))) problem('重新设计本集前请分页读完全部分场当前原文，保留原场次ID和镜头关联')
           await context.validateCreation?.(data, regenerating ? [] : stageDocuments.filter((doc): doc is ToolDocument => !!doc))
@@ -1432,6 +1464,15 @@ export function documentTools(context: ToolsContext) {
           checkDialogueDraft(draft)
           draft.documents.forEach(doc => checkScope(doc.id))
           if (draft.kind === 'resource' && (context.action || context.workflow)) problem('本轮指定的文档范围与视觉或分镜草稿不一致')
+          // Ambiguous scene coverage is an author decision on this exact
+          // preview, not a model approval. Do not ask the model to approve or
+          // rewrite it; keep the draft version and let the creator confirm it.
+          const coverage = draft.workflow ? episodeDraftCoverage(draft.workflow) : null
+          if (coverage?.status === 'review') {
+            authorConfirmation = { draft_id: draft.id, version: draft.version, message: coverage.message }
+            return { saved: false, author_confirmation_required: true, draft_id: draft.id, version: draft.version,
+              message: `${coverage.message}。请在草稿预览中核对全部分场后点击确认保存；草稿与版本已保留。` }
+          }
           if (!await context.checkApproval(draft)) problem('创作者尚未明确批准保存当前草稿，请展示预览供确认')
           await reviewDialogueDraft(draft)
           context.signal?.throwIfAborted()
@@ -1710,12 +1751,15 @@ export async function runScriptTools(context: ToolsContext & {
     const order=new Map(response.calls.map((call,index)=>[call.id,index]))
     outputs.sort((left,right)=>(order.get(left.id)??0)-(order.get(right.id)??0))
     if (progressFailure || tools.result().classification) break
+    if (tools.result().author_confirmation) break
   }
   const result = { ...tools.result(), ...(recoveredReview ? { review: recoveredReview } : {}) }
   if (progressFailure && !result.tool_draft) result.tool_draft = getToolDraft(context.project.id)
   const incomplete = result.tool_draft?.status === 'pending' && result.tool_draft.revision_task?.status !== 'ready' && !!result.tool_draft.revision_task
   const interruption = progressFailure || transportFailure
+  const authorConfirmation = result.author_confirmation as { draft_id: string; version: string; message: string } | undefined
   const execution_outcome = incomplete ? { kind: 'partial' as const, summary: revisionSummary(result.tool_draft!) + (interruption ? `\n本轮中断原因：${interruption}` : ''), draft_id: result.tool_draft!.id, draft_version: result.tool_draft!.version }
+    : authorConfirmation ? { kind: 'draft' as const, summary: `${authorConfirmation.message} 请在草稿预览中核对全部分场后点击确认保存；草稿与版本已保留。`, draft_id: authorConfirmation.draft_id, draft_version: authorConfirmation.version }
     : progressFailure && !result.tool_draft ? { kind: 'failed' as const, summary: `本轮已停止：${progressFailure.replace(/并保留当前草稿。?$/, '。').replace(/已保留当前草稿。?$/, '。')}没有写入或保存任何文档；请换一种问法或指定要读取的范围后再试。` }
     : transportFailure || lastFailure ? { kind: result.tool_draft ? 'partial' as const : 'failed' as const, summary: `本轮未完整完成：${transportFailure || lastFailure!.message}。${result.tool_draft ? '已保留草稿，请检查后继续。' : '没有成功提交草稿。'}` }
     : undefined

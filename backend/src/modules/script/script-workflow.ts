@@ -7,6 +7,8 @@ import { scriptStageQualityGuidance } from '@video-studio/shared/script/script-q
 import { scriptSettingCompletenessGuidance } from '@video-studio/shared/script/script-setting-completeness'
 import { scriptTaskArtifactTypes, scriptTaskDeliverables, scriptTaskAcceptance } from '@video-studio/shared/script/script-task-contract'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
+import { episodeSceneIssueLimits, type EpisodeSceneIssue } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneIssuesSchema as sceneIssues } from './script-scene-issues.js'
 
 const workflowRequestFields = z.object({
   stage: z.enum(['outline', 'characters', 'locations', 'props', 'episode']),
@@ -74,14 +76,24 @@ export const workflowScene = z.object({
 })
 
 // Only the server adds these diagnostics. Keep them out of model request schemas.
-const sceneIssues = z.array(z.object({
-  index: z.number().int().nonnegative(), raw: z.unknown(), problems: z.array(z.object({
-    field: z.string(), message: z.string(),
-  })).min(1),
-})).min(1).max(100).optional()
-
 const episodeSceneItems = z.array(z.unknown()).max(100)
 const generatedScene = workflowScene.strict()
+
+/** Preserve the rejected slot for in-place repair, but bound what is stored in
+ * the public history. A third-party envelope can be far larger than a scene. */
+function boundedSceneRaw(raw: unknown) {
+  let serialized: string | undefined
+  try { serialized = JSON.stringify(raw) } catch { serialized = undefined }
+  const text = serialized ?? String(raw)
+  if (serialized !== undefined && text.length <= episodeSceneIssueLimits.raw_chars) return raw
+  let preview = text.slice(0, episodeSceneIssueLimits.raw_chars)
+  // Persist a JSON-safe excerpt; escaping must not push the record over the
+  // same bound that the conversation validator enforces.
+  while (JSON.stringify({ truncated: true, preview }).length > episodeSceneIssueLimits.raw_chars) {
+    preview = preview.slice(0, Math.floor(preview.length * 0.8))
+  }
+  return { truncated: true, preview }
+}
 
 export function parseEpisodeScenes(items: unknown[]) {
   const scenes: z.infer<typeof workflowScene>[] = []
@@ -89,10 +101,11 @@ export function parseEpisodeScenes(items: unknown[]) {
   episodeSceneItems.parse(items).forEach((raw, index) => {
     const parsed = generatedScene.safeParse(raw)
     if (parsed.success) scenes.push(parsed.data)
-    else issues.push({ index, raw, problems: parsed.error.issues.map(issue => {
-      const field = issue.path.join('.')
-      const message = field === 'heading' ? '标题须为 1 至 120 个字符'
-        : field === 'duration' ? `时长须为 1 至 ${maxScriptSceneDuration} 的整数秒` : issue.message
+    else issues.push({ index, raw: boundedSceneRaw(raw), problems: parsed.error.issues.slice(0, episodeSceneIssueLimits.problems).map(issue => {
+      const field = issue.path.join('.').slice(0, episodeSceneIssueLimits.field_chars)
+      const message = (field === 'heading' ? '标题须为 1 至 120 个字符'
+        : field === 'duration' ? `时长须为 1 至 ${maxScriptSceneDuration} 的整数秒` : issue.message)
+        .slice(0, episodeSceneIssueLimits.message_chars)
       return { field, message }
     }) })
   })

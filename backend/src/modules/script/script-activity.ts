@@ -6,6 +6,7 @@ import { newId } from '../../infrastructure/database/db.js'
 import { skillStageLabels, type SkillStage, type skillContext } from '../skills/skills.js'
 import type { ScriptActivity } from '@video-studio/shared/script/script-activity-types'
 import { workflowEnvelope, workflowRequest } from './script-workflow.js'
+import { episodeSceneIssuesSchema } from './script-scene-issues.js'
 import { normalizeScriptActivityAttempt } from './script-activity-attempt.js'
 import { aiFailureKinds } from '../generation/ai-execution-state.js'
 export type { ScriptActivity } from '@video-studio/shared/script/script-activity-types'
@@ -95,7 +96,8 @@ export const scriptActivitySchema = z.object({
   }).strict().optional(),
   targets: z.array(z.object({ kind: z.enum(['document', 'scene', 'shot', 'visual_profile']), id: z.string().min(1).max(160), title: z.string().max(200) }).strict()).max(100).optional(),
   artifact_preview: workflowEnvelope.extend({ stage: z.enum(['outline', 'characters', 'locations', 'props', 'episode']),
-    scope: z.enum(['project', 'episode']).optional(), episode_number: z.number().int().min(0).max(200) }).strict().optional(),
+    scope: z.enum(['project', 'episode']).optional(), episode_number: z.number().int().min(0).max(200),
+    scene_issues: episodeSceneIssuesSchema }).strict().optional(),
 }).strict()
 export const scriptExecutionSchema = z.object({
   title: z.string().min(1).max(200), request: z.string().max(8000), started_at: z.number().int().min(0), targets: z.array(z.string().max(200)).max(50).optional(),

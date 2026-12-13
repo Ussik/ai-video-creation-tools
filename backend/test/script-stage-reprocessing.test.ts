@@ -103,7 +103,7 @@ test('episode redesign reads all sources, previews safely and preserves document
   await instance.execute('manage_document_draft', { operation: 'read' })
   await assert.rejects(instance.execute('manage_document_draft', { operation: 'update', version: draft.version, scenes: draft.workflow!.scenes.slice(1, -1) }), /全部已有场次/)
   const edited = editToolDraft(project.id, draft.id, { version: draft.version, documents: [{ id: source.id, content: '作者确认前调整的完整正文' }], scenes: draft.workflow!.scenes.map(scene => ({ ...scene, dialogue: scene.dialogue + '手动编辑' })) })
-  commitToolDraft(project.id, edited.id, edited.version, script)
+  commitToolDraft(project.id, edited.id, edited.version, script, undefined, true)
   const saved = script(), savedScenes = saved.scenes.filter(scene => scene.episode_number === 1)
   assert.equal(savedScenes.length, 5, 'existing scenes are updated, not duplicated')
   assert.deepEqual(savedScenes.slice(1).map(scene => scene.id), sources.toReversed().map(scene => scene.id), 'explicit source IDs follow scene reorder')
@@ -151,7 +151,7 @@ test('historical scene-only and prose-only episodes support full redesign withou
   await instance.execute('manage_document_draft', { operation: 'read' })
   await instance.execute('manage_document_draft', { operation: 'update', version: draft.version, changes: [{ document_id: draft.documents[0].id, base_version: draft.version, replacements: [{ find: request.artifacts[0].content, replace: '历史分集的新正文，确认前继续完善', reason: '补充新正文' }] }] })
   const updated = getToolDraft(project.id)!
-  commitToolDraft(project.id, updated.id, updated.version, script)
+  commitToolDraft(project.id, updated.id, updated.version, script, undefined, true)
   assert.deepEqual(script().scenes.filter(scene => scene.episode_number === 1).map(scene => scene.id), sources.map(scene => scene.id))
   assert.equal(script().artifacts!.filter(doc => doc.artifact_type === 'episode_script' && doc.episode_number === 1).length, 1)
   assert.equal(script().artifacts!.find(doc => doc.artifact_type === 'episode_script' && doc.episode_number === 1)!.content, '历史分集的新正文，确认前继续完善')
@@ -160,7 +160,7 @@ test('historical scene-only and prose-only episodes support full redesign withou
   const { source_scene_id: _source, ...newScene } = request.scenes[0]
   await proseTools.execute('create_document_draft', { ...request, scenes: [newScene] })
   const proseDraft = getToolDraft(prose.project.id)!
-  commitToolDraft(prose.project.id, proseDraft.id, proseDraft.version, prose.script)
+  commitToolDraft(prose.project.id, proseDraft.id, proseDraft.version, prose.script, undefined, true)
   assert.equal(prose.script().artifacts!.find(doc => doc.id === proseSource.id)!.content, request.artifacts[0].content)
   assert.equal(prose.script().scenes.length, 1)
 })
@@ -221,7 +221,7 @@ test('typed and intent-selected episodes use structured redesign with full sourc
     assert.equal(one('SELECT * FROM script_generation_checkpoints WHERE project_id=?', project.id), undefined)
     assert.deepEqual(script(), before)
     assert.deepEqual(references(), originalReferences)
-    const saved = await call('POST', `/api/projects/${project.id}/script/director/tool-drafts/${done.tool_draft.id}/commit`, { version: done.tool_draft.version, approved: true })
+    const saved = await call('POST', `/api/projects/${project.id}/script/director/tool-drafts/${done.tool_draft.id}/commit`, { version: done.tool_draft.version, approved: true, scene_coverage_confirmed: true })
     assert.equal(saved.status, 'saved')
     assert.deepEqual(script().scenes.filter(scene => scene.episode_number === 1).map(scene => scene.id), sources.map(scene => scene.id))
     assert.deepEqual(references(), originalReferences)
@@ -624,7 +624,7 @@ test('all four project stages can be redesigned as complete reviewable drafts, p
     assert.ok(draft.impacts!.some(impact => impact.title === '第一集'))
     const restored = getToolDraft(project.id, draft.id)!
     const edited = editToolDraft(project.id, restored.id, { version: restored.version, documents: [{ id: restored.documents[0].id, content: '作者确认前手动调整的新设计' }] })
-    commitToolDraft(project.id, edited.id, edited.version, script)
+    commitToolDraft(project.id, edited.id, edited.version, script, undefined, true)
     for (const original of before.artifacts!) {
       const saved = script().artifacts!.find(doc => doc.id === original.id)!
       if (originals.some(doc => doc.id === original.id)) assert.notEqual(saved.content, original.content)
@@ -767,4 +767,22 @@ test('stage operation survives persisted execution records and cannot weaken who
   const read = await instance.execute('read_documents', { document_ids: [source.id] }) as any
   await assert.rejects(instance.execute('propose_document_patch', { summary: '只改主文档', changes: [{ document_id: source.id, base_version: read.documents[0].version, replacements: [{ find: source.content, replace: '只有一份新文档', reason: '重做' }] }] }), /完整阶段草稿/)
   assert.equal(getToolDraft(project.id), null)
+})
+
+test('ambiguous scene review is returned to the author without writing or asking the model again', async () => {
+  const { project, script, tools, source, request, sources } = await episodeFixture()
+  const before = script(), instance = tools('episode', 'regenerate')
+  await readAll(instance, [source])
+  await instance.execute('read_episode_scenes', { episode_number: 1, offset: 3 })
+  await instance.execute('create_document_draft', request)
+  const draft = getToolDraft(project.id)!
+  // A fresh turn represents the author reopening the saved preview.
+  const reopened = tools('episode', 'regenerate')
+  const result = await reopened.execute('commit_document_draft', { draft_id: draft.id, version: draft.version })
+  assert.equal((result as { author_confirmation_required?: boolean }).author_confirmation_required, true)
+  assert.equal(getToolDraft(project.id)!.status, 'pending')
+  assert.deepEqual(script(), before, 'nothing is written before the author confirms the preview')
+  // The explicit frontend confirmation commits the same saved version.
+  commitToolDraft(project.id, draft.id, draft.version, script, undefined, true)
+  assert.deepEqual(script().scenes.filter(scene => scene.episode_number === 1).map(scene => scene.id), sources.map(scene => scene.id))
 })

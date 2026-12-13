@@ -7,6 +7,7 @@ import { createGenerationSteps } from '../src/modules/script/script-generation-s
 import { generateStageDraftWithContinuation } from '../src/modules/script/script-stage-continuation.js'
 import { hasRetainedGenerationWork, workflowDocumentContext } from '../src/modules/script/script-workflow-context.js'
 import { parseWorkflowDraft, workflowEnvelope, workflowInstructions, workflowRequest, workflowStageDraftInput, workflowStageEnvelope } from '../src/modules/script/script-workflow.js'
+import { episodeSceneIssuesSchema } from '../src/modules/script/script-scene-issues.js'
 
 test('episode integrity / retain invalid first and last slots through candidate serialization', () => {
   const request = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
@@ -17,6 +18,15 @@ test('episode integrity / retain invalid first and last slots through candidate 
   assert.deepEqual(draft?.scene_issues?.map(issue => [issue.index, issue.raw]), [[0, scenes[0]], [2, scenes[2]]])
   const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request)
   assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
+})
+
+test('episode integrity / oversized rejected scenes stay within the shared diagnostic bound', () => {
+  const episode = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '第1场 门口' }]
+  const scenes = [{ heading: '门口', duration: 10, action: '很长'.repeat(30000) }]
+  const draft = parseWorkflowDraft(JSON.stringify({ artifacts, scenes }), episode)
+  assert.equal((draft?.scene_issues?.[0]?.raw as { truncated?: boolean })?.truncated, true)
+  assert.doesNotThrow(() => episodeSceneIssuesSchema.parse(draft?.scene_issues))
 })
 
 const request = workflowRequest.parse({ stage: 'props', artifact_types: [...scriptStageArtifacts.props] })

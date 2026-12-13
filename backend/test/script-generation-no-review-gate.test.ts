@@ -73,7 +73,8 @@ test('uploaded source supports all saved stages through episode one without auto
     assert.equal(draft.status, 'pending')
     const before = await api('GET', `/api/projects/${project.id}`)
     assert.equal((before.script.artifacts || []).filter((item: any) => scriptStageArtifacts[stage].includes(item.artifact_type as never)).length, 0)
-    await api('POST', `/api/projects/${project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: draft.version, approved: true })
+    await api('POST', `/api/projects/${project.id}/script/director/tool-drafts/${draft.id}/commit`,
+      { version: draft.version, approved: true, ...(stage === 'episode' ? { scene_coverage_confirmed: true } : {}) })
   }
   const final = await api('GET', `/api/projects/${project.id}`)
   assert.deepEqual(pendingScriptDraft(project.id), historical, 'historical audit candidates are preserved without blocking any production stage')

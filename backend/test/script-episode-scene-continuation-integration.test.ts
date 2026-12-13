@@ -206,7 +206,7 @@ test('episode integrity / even an explicit review cannot waive a missing or swap
   await adopt(f, { draft: legacyDraft([...threeScenes].reverse()) }, 422, true)
   await adopt(f, { draft: legacyDraft(threeScenes, episodeBody.replace('门口\n', '门口 场次ID=foreign\n')) }, 422, true)
   const draft = legacyDraft(threeScenes, '手改的连续正文，没有分场标记。')
-  await adopt(f, { draft }, 422)
+  assert.equal((await adopt(f, { draft }, 409)).code, 'scene_coverage_confirmation_required')
   await adopt(f, { draft }, 200, true)
 })
 
@@ -293,4 +293,84 @@ test('an episode envelope without scenes names the gap and does not start a scen
     for (const row of checkpoints) assert.equal(JSON.parse(row.payload).steps['work:episode:episode/draft:stream:state'], undefined)
     assert.deepEqual(f.formal(), before)
   })
+})
+
+test('episode integrity / scene diagnostics survive conversation history and the next task request', async t => {
+  const f = await fixture()
+  const scenes = threeScenes.map((s, i) => ({ ...s, ...(i === 1 ? { heading: '  ' } : { source_scene_id: null }) }))
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.match(String(url), /episode-scenes-fixture\.invalid/)
+    calls++
+    const body = JSON.parse(String(init?.body)), prompt = String(body.input || '')
+    if (prompt.includes('本次独立调用只理解创作者意图')) return Response.json({ output_text: JSON.stringify({ action: 'discuss' }) })
+    return Response.json({ output_text: JSON.stringify({ artifacts, scenes }) })
+  })
+  const result = await preview(f, true)
+  const previewEntry = result.activity.find((entry: any) => entry.artifact_preview?.scene_issues)
+  assert.ok(previewEntry, 'the failed scene is kept in the public task activity')
+  const issues = previewEntry.artifact_preview.scene_issues
+  assert.equal(issues.length, 1)
+  assert.deepEqual(issues[0].raw, scenes[1])
+
+  const conversation = { id: `diagnostics-${f.project.id}`, label: '坏场历史', messages: [
+    { id: 'user-1', role: 'user', text: '生成第1集完整正文和分场，先给我预览。' },
+    { id: 'assistant-1', role: 'assistant', text: '分场有误，已保留原项，请先补全分场', activity: result.activity },
+  ] }
+  await api('PUT', `/api/projects/${f.project.id}/script/conversations`, conversation)
+  const restored = await api('GET', `/api/projects/${f.project.id}/script/conversations`)
+  const restoredActivity = restored.conversations.find((item: any) => item.id === conversation.id).messages
+    .find((message: any) => message.id === 'assistant-1').activity
+  assert.deepEqual(restoredActivity.find((entry: any) => entry.artifact_preview)?.artifact_preview.scene_issues, issues)
+
+  const before = calls
+  const taskResponse = await app.inject({ method: 'POST', url: `${f.director}/chat/stream`, payload: {
+    model_id: f.model.id, mode: 'script', use_tools: false,
+    task: { id: `task-${f.project.id}`, conversation: { id: conversation.id, label: conversation.label, messages: [
+      { id: 'assistant-1', role: 'assistant', text: '分场有误，已保留原项，请先补全分场', activity: result.activity },
+      { id: 'user-2', role: 'user', text: '继续，先讨论。' },
+    ] }, execution: { title: '续聊', request: '继续', started_at: Date.now() } },
+    messages: [{ role: 'user', text: '继续，先讨论。' }],
+  } })
+  assert.equal(taskResponse.statusCode, 200, taskResponse.body)
+  assert.ok(calls > before, 'the stored diagnostics are accepted before the next model request')
+
+  const invalid = [
+    { name: 'extra field', make: (items: any[]) => [{ ...items[0], extra: true }] },
+    { name: 'empty problems', make: (items: any[]) => [{ ...items[0], problems: [] }] },
+    { name: 'oversized raw', make: (items: any[]) => [{ ...items[0], raw: 'x'.repeat(40001) }] },
+    { name: 'empty list', make: () => [] },
+  ]
+  for (const [index, { make }] of invalid.entries()) {
+    const bad = make(structuredClone(issues))
+    const response = await app.inject({ method: 'PUT', url: `/api/projects/${f.project.id}/script/conversations`, payload: {
+      id: `invalid-${index}-${f.project.id}`, messages: [{ id: 'assistant-1', role: 'assistant', text: '已保存', activity: [{
+        ...previewEntry, artifact_preview: { ...previewEntry.artifact_preview, scene_issues: bad },
+      }] }],
+    } })
+    assert.equal(response.statusCode, 422, response.body)
+    assert.equal(JSON.parse(response.body).code, 'script_activity_history_invalid')
+  }
+})
+
+test('episode integrity / tool commit waits for the author version confirmation and never writes twice', async t => {
+  const f = await fixture()
+  mockScenes(t, threeScenes.map(scene => ({ ...scene, source_scene_id: null })), '手写连续正文，没有分场标记。')
+  const result = await preview(f, true)
+  const tool = result.tool_draft
+  const before = f.formal()
+  const unconfirmed = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: tool.version, approved: true } })
+  assert.equal(unconfirmed.statusCode, 409, unconfirmed.body)
+  assert.equal(JSON.parse(unconfirmed.body).code, 'scene_coverage_confirmation_required')
+  assert.deepEqual(f.formal(), before, 'an ambiguous mapping writes nothing')
+  const stillPending = await api('GET', `${f.director}/tool-drafts/${tool.id}`)
+  assert.equal(stillPending.status, 'pending')
+  assert.equal(stillPending.version, tool.version)
+
+  await adopt(f, result, 200, true)
+  const after = f.formal()
+  assert.equal(after.scenes.length, 3)
+  const repeated = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: tool.version, approved: true, scene_coverage_confirmed: true } })
+  assert.equal(repeated.statusCode, 409, repeated.body)
+  assert.deepEqual(f.formal(), after, 'repeating the confirmation does not write again')
 })
