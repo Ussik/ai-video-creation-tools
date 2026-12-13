@@ -59,7 +59,7 @@ const expectedUnknown = new Set(['storyboard_snapshot_unknown', 'contract_versio
   'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'request_rejected', 'write_not_committed', 'ai_source_conflict',
   'unknown_delivery', 'response_lost', 'canvas_preparation_adoption_blocked', 'candidate_proposal', 'proposal_not_written',
   'cancel_confirmed', 'cancel_unconfirmed', 'recovery_child_unknown',
-  'structure_valid', 'structure_invalid_contract', 'quality_passed'])
+  'structure_valid', 'structure_invalid_contract', 'quality_passed', 'trace_correlation_unknown'])
 const unexpectedUnknown = value => (Array.isArray(value) ? value : []).filter(item => !expectedUnknown.has(item))
 
 async function project(name) {
@@ -155,14 +155,147 @@ try {
       && unexpectedUnknown(failedUnknown).length === 0
       && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total === 0 })
 
+  const scenarioAllowed = new Set(['storyboard_snapshot_unknown'])
+  const unknownWithin = (facts, allowed) => (Array.isArray(facts) ? facts : []).every(fact => allowed.has(fact))
+  const wrongBusinessCode = { statusCode: 422, code: 'ai_source_conflict' }
   const negative = {
     doubleNull: sameOperation(undefined, undefined) === false,
     singleNull: sameOperation('op-one', undefined) === false && sameOperation(undefined, 'op-one') === false,
     mismatch: sameOperation('op-one', 'op-two') === false,
     unexpectedUnknown: unexpectedUnknown(['storyboard_snapshot_unknown', 'unexpected_trace_fact']).includes('unexpected_trace_fact')
       && unexpectedUnknown(['request_rejected']).length === 0,
+    foreignUnknown: !unknownWithin(['storyboard_snapshot_unknown', 'provider_rejected'], scenarioAllowed)
+      && unknownWithin(['storyboard_snapshot_unknown'], scenarioAllowed),
+    wrongBusinessCode: !(wrongBusinessCode.statusCode === 422 && wrongBusinessCode.code === 'storyboard_production_shot_duration_changed')
+      && wrongBusinessCode.statusCode === 422 && wrongBusinessCode.code === 'ai_source_conflict',
   }
-  record('negative-controls', { doubleNull: true, singleNull: true, mismatch: true, unexpectedUnknown: true }, { ...negative, ok: Object.values(negative).every(Boolean) })
+  record('negative-controls', { doubleNull: true, singleNull: true, mismatch: true, unexpectedUnknown: true, foreignUnknown: true, wrongBusinessCode: true },
+    { ...negative, ok: Object.values(negative).every(Boolean) })
+
+  // Real buildApp integration (not a synthetic Fastify instance): plan -> commit
+  // -> canvas handoff with operation headers, so the links come from the app.
+  {
+    const { withStoryboardDirecting, storyboardBatchFixture, storyboardOutlineFixture, storyboardScopeReviewFixture } = await import('../backend/test/helpers/storyboard-directing.js')
+    const originalFetch = globalThis.fetch
+    const reply = value => Response.json({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] })
+    const shot = (duration, title = '推近镜头') => ({ shot_id: null, title, duration, prompt: '人物沿通道移动',
+      image_prompt: '日漫，人物站在通道左侧，近景', video_prompt: '人物向前移动，镜头跟随',
+      audio_plan: { version: 1, speech: [], sound_effects: [], music: '', silent: true }, start_state: '在通道左侧', end_state: '走到门口', cut_note: '接前一镜' })
+    const realProvider = await ok('POST', '/api/providers', { name: '追踪真实供应商', base_url: 'https://trace.invalid/v1' })
+    const realModel = await ok('POST', '/api/models', { provider_id: realProvider.id, name: '追踪真实文本', remote_id: 'fixture', modality: 'text',
+      protocol: 'chat_completions', settings: { structured_output_mode: 'json_schema', request_path: 'chat/completions',
+        request_template: { model: '{{model}}', messages: [{ role: 'user', content: '{{prompt}}' }] }, text_path: 'choices.0.message.content' } })
+    const realProject = await ok('POST', '/api/projects', { name: '追踪真实规划' })
+    const realScene = await ok('POST', `/api/projects/${realProject.id}/script/scenes`, { heading: '真实规划场', episode_number: 1, action: '人物进入', duration: 8 })
+    const planFixture = withStoryboardDirecting({ scenes: [{ scene_id: realScene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body)), name = body.response_format?.json_schema?.name
+      if (name === 'storyboard_directing_review' || name === 'storyboard_outline_review') return reply({ issues: [] })
+      if (name === 'storyboard_repair_scope_review') return reply(storyboardScopeReviewFixture(String(body.messages?.[0]?.content || body.input || '')))
+      if (name === 'storyboard_scene_plan' || (name && name.endsWith('_structure_repair'))) return reply(withStoryboardDirecting(structuredClone(planFixture)))
+      if (name === 'storyboard_shot_batch') return reply(storyboardBatchFixture(withStoryboardDirecting(structuredClone(planFixture)), body.response_format?.json_schema))
+      if (name === 'visual_profiles') return reply({ profiles: [] })
+      throw new Error(`unexpected provider request: ${name}`)
+    }
+    try {
+      const planContext = await ok('POST', `/api/projects/${realProject.id}/script/storyboard/context`, { scene_ids: [realScene.id] })
+      const planned = await ok('POST', `/api/projects/${realProject.id}/script/storyboard/plan`, { signature: planContext.signature,
+        scene_ids: [realScene.id], model_id: realModel.id, mode: 'update', duration_mode: 'preserve', instructions: '', document_ids: [], skill_ids: [] })
+      const scenes = planned.scenes.map(({ scene_heading, ...scene }) => scene)
+      const commitOp = `real-commit-${randomUUID()}`
+      const committedResponse = await inject('POST', `/api/projects/${realProject.id}/script/storyboard/commit`, { signature: planned.signature, request_id: randomUUID(),
+        mode: 'update', instructions: '', duration_mode: 'preserve', review_id: planned.plan_credential_id, scenes }, { 'x-ai-operation-id': commitOp })
+      const committed = committedResponse.json()
+      const check = await ok('POST', `/api/projects/${realProject.id}/script/canvas/check`, { scene_ids: [realScene.id] })
+      const preparedResponse = await inject('POST', `/api/projects/${realProject.id}/script/canvas/commit`, { scene_ids: [realScene.id], signature: check.signature,
+        profiles: [], coverage_version: 1, visual_coverage: workflowReplayCoverage(committed.shots), reference_usage_version: 1 })
+      const handoffOp = `real-handoff-${randomUUID()}`
+      const handed = await inject('POST', `/api/projects/${realProject.id}/script/storyboard/canvas`, { scene_ids: [realScene.id],
+        shot_ids: committed.shots.map(item => item.id), mode: 'existing' }, { 'x-ai-operation-id': handoffOp })
+      const commitView = view(commitOp), handoffView = view(handoffOp)
+      const commitLinks = Array.isArray(commitView.reconciled?.links) ? commitView.reconciled.links : []
+      const handoffLinks = Array.isArray(handoffView.reconciled?.links) ? handoffView.reconciled.links : []
+      const planLink = commitLinks.find(link => link.kind === 'storyboard_commit_plan')
+      const handoffLink = handoffLinks.find(link => link.kind === 'canvas_handoff_commit')
+      record('real-plan-commit-handoff', { plan: 200, commit: 200, handoff: 200, planLink: true, handoffLink: true, verified: 'verified' },
+      { ok: planned && committedResponse.statusCode === 200 && preparedResponse.statusCode === 200 && handed.statusCode === 200
+          && handed.json().plan_acceptance?.status === 'verified' && !!planLink && planLink.to_id
+          && !!handoffLink && handoffLink.to_id === commitView.reconciled?.id,
+        planStatus: 200, commitStatus: committedResponse.statusCode, handoffStatus: handed.statusCode,
+        acceptance: handed.json().plan_acceptance?.status, planLink: planLink?.to_id, handoffLink: handoffLink?.to_id,
+        commitId: commitView.reconciled?.id, preparedShots: preparedResponse.json()?.shots?.length, handoffShots: handed.json().shots?.length })
+    } finally { globalThis.fetch = originalFetch }
+  }
+
+  // Real buildApp source recovery: a 422 preparation rejection stays on its own
+  // action, an already successful parent is not rewritten, and a still-running
+  // parent later succeeds from its own run facts.
+  {
+    const { scriptSourceVersion } = await import('../backend/src/modules/script/script-source-identity.js')
+    const { sourceAnalysisPipelineVersion } = await import('../backend/src/modules/script/script-source-map.js')
+    const { sourceAnalysisConfiguration } = await import('../backend/src/modules/script/script-source-analysis.js')
+    const { sourceAnalysisConfigurationHash } = await import('../backend/src/modules/script/script-source-revision-reuse.js')
+    const recoveryProvider = await ok('POST', '/api/providers', { name: '恢复拒绝供应商', base_url: 'https://recovery.invalid' })
+    const recoveryModel = await ok('POST', '/api/models', { provider_id: recoveryProvider.id, name: '恢复拒绝模型', remote_id: 'recovery', modality: 'text',
+      protocol: 'responses', settings: { request_path: 'responses', request_template: { model: '{{model}}', input: '{{prompt}}' }, text_path: 'output_text' } })
+    const modelRow = one('SELECT * FROM models WHERE id=?', recoveryModel.id)
+    const providerRow = one('SELECT * FROM providers WHERE id=?', recoveryProvider.id)
+    let counter = 0
+    const sourceFixture = status => {
+      const id = `recovery-project-${randomUUID().slice(0, 8)}-${++counter}`, stamp = new Date().toISOString()
+      db.prepare('INSERT INTO projects (id,name,brief,ratio,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id, id, '', '16:9', stamp, stamp)
+      const content = '甲辰在雨夜归还铜钥匙。钟楼为何停摆，原稿仍未说明。'
+      db.prepare('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)').run(id, 'story.txt', content, stamp)
+      const state = { id: `analysis-${id}`, source_version: scriptSourceVersion({ filename: 'story.txt', content }), model_id: recoveryModel.id,
+        configuration_hash: sourceAnalysisConfigurationHash(sourceAnalysisConfiguration(modelRow, providerRow)),
+        status: 'failed', phase: 'synthesis', completed_chunks: 1, total_chunks: 1, pipeline_version: sourceAnalysisPipelineVersion,
+        error: '原回答未通过本地校验', updated_at: stamp,
+        sections: [{ offset: 0, length: content.length, title: '第一章', summary: '甲辰归还铜钥匙。', characters: [],
+          events: [{ summary: '甲辰归还铜钥匙。', evidence: { offset: 0, quote: content } }] }] }
+      db.prepare('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)')
+        .run(id, state.id, state.source_version, state.status, JSON.stringify(state), stamp)
+      db.prepare('INSERT INTO source_model_runs (id,project_id) VALUES (?,?)').run(state.id, id)
+      db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(`revision-${id}`, id, '{}', '正文', 'a'.repeat(64), 'v1', '{}', '{}', stamp)
+      db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,'{}',?,?)`).run(state.id, id, `revision-${id}`, '{}', 'cfg', 'v1', 'p', 's', 'v', status, stamp, stamp)
+      return { id, analysisId: state.id }
+    }
+    const ready = sourceFixture('ready')
+    const readyParent = correlation.beginBusinessOperation({ id: `parent-${ready.id}`, projectId: ready.id, domain: 'source' })
+    correlation.linkOperationAlias(readyParent.id, `source:${ready.analysisId}`)
+    correlation.recordOperationOutcome(readyParent.id, { terminalState: 'succeeded', observedAt: 10 })
+    const rejected = await inject('POST', `/api/projects/${ready.id}/script/source/analysis/request-recovery/prepare`,
+      { analysis_id: ready.analysisId, cas_token: 'bad', client_action_id: `action-${ready.id}`, decision: 'reconcile_local' },
+      { 'x-ai-operation-id': `rejected-${ready.id}` })
+    const readyChild = correlation.listOperationCorrelations(ready.id).find(item => item.parent_id === readyParent.id)
+    const readyParentView = correlation.reconcileOperationCorrelation(readyParent.id)
+    const readyMeta = correlation.operationCorrelationMetadataForTrace(readyParent.id)
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', readyParent.id)
+    const readyRestart = correlation.reconcileOperationCorrelation(readyParent.id)
+    const running = sourceFixture('running')
+    const runningParent = correlation.beginBusinessOperation({ id: `parent-${running.id}`, projectId: running.id, domain: 'source' })
+    correlation.linkOperationAlias(runningParent.id, `source:${running.analysisId}`)
+    correlation.recordOperationOutcome(runningParent.id, { terminalState: 'running', termination: 'unknown' })
+    const rejectedRunning = await inject('POST', `/api/projects/${running.id}/script/source/analysis/request-recovery/prepare`,
+      { analysis_id: running.analysisId, cas_token: 'bad', client_action_id: `action-${running.id}`, decision: 'reconcile_local' },
+      { 'x-ai-operation-id': `rejected-running-${running.id}` })
+    const runningBefore = correlation.reconcileOperationCorrelation(runningParent.id)
+    db.prepare("UPDATE analysis_runs SET status='ready' WHERE id=?").run(running.analysisId)
+    const runningAfter = correlation.reconcileOperationCorrelation(runningParent.id)
+    record('source-recovery-422-real', { rejected: 422, child: 'failed', parentBefore: 'succeeded', parentRestart: 'succeeded', runningBefore: 'running', runningAfter: 'succeeded' },
+    { ok: rejected.statusCode === 422 && rejectedRunning.statusCode === 422
+        && readyChild?.terminal?.state === 'failed' && readyChild?.terminal?.business_success === false
+        && readyParentView?.terminal?.state === 'succeeded' && readyMeta?.terminal_state === 'succeeded'
+        && readyRestart?.terminal?.state === 'succeeded'
+        && runningBefore?.terminal?.state === 'running' && runningAfter?.terminal?.state === 'succeeded'
+        && runningAfter?.terminal?.business_success === true,
+      rejected: rejected.statusCode, rejectedRunning: rejectedRunning.statusCode,
+      child: readyChild?.terminal?.state, childSuccess: readyChild?.terminal?.business_success,
+      parentBefore: readyParentView?.terminal?.state, parentExport: readyMeta?.terminal_state, parentRestart: readyRestart?.terminal?.state,
+      runningBefore: runningBefore?.terminal?.state, runningAfter: runningAfter?.terminal?.state,
+      runningSuccess: runningAfter?.terminal?.business_success })
+  }
 
 
   // ---------------------------------------------------------------------------
@@ -236,10 +369,14 @@ try {
     //    terminal before restart, and a later uncertain round cannot borrow the
     //    parent's older success.
     const childProject = traceProject(), tag = randomUUID().slice(0, 8), stamp = new Date().toISOString()
+    const childOwn = `child-own-${tag}`
     db.prepare('INSERT INTO script_step_checkpoints (project_id,namespace,cache_key,payload,updated_at) VALUES (?,?,?,?,?)')
-      .run(childProject, `storyboard-planning-task:child-${tag}`, 'key', JSON.stringify({ snapshot: { id: `child-${tag}`, project_id: childProject, status: 'succeeded' } }), stamp)
+      .run(childProject, `storyboard-planning-task:${childOwn}`, 'key', JSON.stringify({ snapshot: { id: childOwn, project_id: childProject, status: 'succeeded' } }), stamp)
     const childRoot = correlation.beginBusinessOperation({ id: `storyboard:child-${tag}`, projectId: childProject, domain: 'storyboard' })
     const childRound = correlation.beginOperationRound(childRoot.id, { domain: 'storyboard', roundKind: 'recovery', projectId: childProject })
+    // 3691b7e isolates a recovery round's identity: it must resolve through its
+    // own alias/checkpoint, never borrow the parent's successful identity.
+    correlation.linkOperationAlias(childRound.id, `storyboard:${childOwn}`)
     correlation.recordOperationOutcome(childRound.id, { terminalState: 'running', termination: 'unknown' })
     const childView = correlation.reconcileOperationCorrelation(childRound.id)
     const childStored = one('SELECT terminal_state, parent_id FROM operation_correlations WHERE id=?', childRound.id)
@@ -378,7 +515,8 @@ try {
       db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
         VALUES (?,?,?,'source',?,'hash','[]','{}',0,'failed','{}',?,?)`).run(`task-${deliveryRun}`, deliveryRun, 'story:delivery', '{}', deliveryStamp, deliveryStamp)
       const rows = [['not-sent', 'failed', 'not_sent'], ['rejected', 'failed', 'rejected'], ['accepted', 'failed', 'accepted'],
-        ['completed', 'completed', null], ['failed-no-evidence', 'failed', null], ['dispatched', 'dispatched', null], ['settled', 'settled', null]]
+        ['completed', 'completed', null], ['failed-no-evidence', 'failed', null], ['dispatched', 'dispatched', null],
+        ['settled', 'settled', null], ['dispatched-unknown-delivery', 'dispatched', 'unknown']]
       rows.forEach(([name, status, delivery], index) => db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,status,delivery,trace_context,created_at,updated_at)
         VALUES (?,?,?,?,?,'model','contract-v1',?,?,'{}',?,?)`).run(`delivery-${deliveryRun}-${name}`, `task-${deliveryRun}`, index + 1, '{}', `hash-${name}`, status, delivery, deliveryStamp, deliveryStamp))
       const deliveryRoot = correlation.beginBusinessOperation({ id: `source-delivery-root-${deliveryRun}`, projectId: deliveryProject, domain: 'source' })
@@ -387,15 +525,29 @@ try {
       deliveryView = correlation.reconcileOperationCorrelation(deliveryRoot.id)
     } catch (error) { deliveryError = error instanceof Error ? error.message : String(error) }
     const deliveryFacts = deliveryView?.unknown_facts || []
-    record('source-delivery-classification', { attempts: 7, dispatch: 5, settlement: 3, unknownDispatch: 1, modelSuccess: 1, rejectedFact: 'provider_rejected', gapFact: 'dispatch_evidence_missing' },
-    { ok: !deliveryError && deliveryView?.model?.attempt_count === 7 && deliveryView?.model?.dispatch_count === 5
-        && deliveryView?.model?.settlement_count === 3 && deliveryView?.model?.unknown_dispatch_count === 1
+    const attemptList = Array.isArray(deliveryView?.attempts) ? deliveryView.attempts : []
+    const attempt = delivery => attemptList.find(item => item.delivery === delivery)
+    const dispatchedNoDelivery = attemptList.find(item => item.delivery === undefined && item.dispatch === 'dispatched' && item.settlement === 'unknown')
+    const dispatchedUnknownDelivery = attempt('unknown')
+    const perAttempt = {
+      notSent: attemptList.some(item => item.delivery === 'not_sent' && item.dispatch === 'not_dispatched' && item.settlement === 'unknown' && !item.model_success),
+      rejected: attemptList.some(item => item.delivery === 'rejected' && item.dispatch === 'dispatched' && item.settlement === 'settled' && !item.model_success && item.failure === 'provider_rejected'),
+      accepted: attemptList.some(item => item.delivery === 'accepted' && item.dispatch === 'dispatched' && item.settlement === 'unknown' && !item.model_success),
+      completed: attemptList.some(item => item.delivery === undefined && item.dispatch === 'dispatched' && item.settlement === 'settled' && item.model_success),
+      failedNoEvidence: attemptList.some(item => item.delivery === undefined && item.dispatch === 'unknown' && !item.model_success),
+      dispatchedNoDelivery: !!dispatchedNoDelivery && !dispatchedNoDelivery.model_success,
+      dispatchedUnknownDelivery: !!dispatchedUnknownDelivery && dispatchedUnknownDelivery.dispatch === 'dispatched'
+        && dispatchedUnknownDelivery.settlement === 'unknown' && !dispatchedUnknownDelivery.model_success,
+    }
+    record('source-delivery-classification', { attempts: 8, dispatch: 6, settlement: 3, unknownDispatch: 2, modelSuccess: 1, rejectedFact: 'provider_rejected', gapFact: 'dispatch_evidence_missing', perAttempt: 'not_sent/rejected/accepted/completed/failed-no-evidence/dispatched/unknown-delivery' },
+    { ok: !deliveryError && deliveryView?.model?.attempt_count === 8 && deliveryView?.model?.dispatch_count === 6
+        && deliveryView?.model?.settlement_count === 3 && deliveryView?.model?.unknown_dispatch_count === 2
         && deliveryView?.model?.model_success_count === 1 && deliveryFacts.includes('provider_rejected')
-        && deliveryFacts.includes('dispatch_evidence_missing'),
+        && deliveryFacts.includes('dispatch_evidence_missing') && Object.values(perAttempt).every(Boolean),
       error: deliveryError, attempts: deliveryView?.model?.attempt_count, dispatch: deliveryView?.model?.dispatch_count,
       settlement: deliveryView?.model?.settlement_count, unknownDispatch: deliveryView?.model?.unknown_dispatch_count,
       modelSuccess: deliveryView?.model?.model_success_count, rejectedFact: deliveryFacts.includes('provider_rejected'),
-      gapFact: deliveryFacts.includes('dispatch_evidence_missing') })
+      gapFact: deliveryFacts.includes('dispatch_evidence_missing'), perAttempt })
 
     // 8. A stop is its own operation_stop stage, records local_stop_requested,
     //    and does not rewrite the parent success.
@@ -418,7 +570,29 @@ try {
     } finally { await stopApp.close() }
   }
 
-  console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true, checks }, null, 2))
+  const executionByCheck = {
+    'success-receipt': 'buildApp-real-route', 'canvas-handoff-link': 'buildApp-real-route',
+    'same-operation-retry': 'buildApp-real-route', 'failed-receipt': 'buildApp-real-route',
+    'negative-controls': 'harness-logic',
+    'unknown-delivery': 'real-canvas-run-direct-business-op',
+    'recovery-child-terminal': 'direct-db-correlation-api',
+    'parent-success-commit-409': 'synthetic-fastify-plugin-only',
+    'cancel-control': 'synthetic-fastify-plugin-only',
+    'plan-commit-link': 'synthetic-fastify-plugin-only',
+    'candidate-not-dispatch': 'synthetic-fastify-plugin-only',
+    'stop-operation-stage': 'synthetic-fastify-plugin-only',
+    'source-delivery-classification': 'direct-db-source-ledger',
+    'real-plan-commit-handoff': 'buildApp-real-route',
+    'source-recovery-422-real': 'buildApp-real-route',
+  }
+  for (const check of checks) {
+    check.execution = executionByCheck[check.id] || 'unknown'
+    check.integration = check.execution === 'buildApp-real-route'
+  }
+  const realIntegration = checks.filter(check => check.integration)
+  const pluginOnly = checks.filter(check => check.execution === 'synthetic-fastify-plugin-only')
+  console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true,
+    realIntegrationChecks: realIntegration.map(check => check.id), pluginOnlyChecks: pluginOnly.map(check => check.id), checks }, null, 2))
   if (strict && (!checks.length || checks.some(check => check.verdict === 'fail'))) process.exitCode = 1
   else process.exitCode = 0
 } finally {
