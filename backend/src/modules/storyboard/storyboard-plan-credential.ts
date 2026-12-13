@@ -324,15 +324,19 @@ export function findStoryboardPlanAcceptance(input: {
   const rows = (input.designId === null
     ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(input.projectId)
     : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
+  const candidates: StoryboardPlanAcceptance[] = []
   for (const row of rows) {
     let parsed: unknown
     try { parsed = JSON.parse(row.payload) } catch { continue }
     const acceptance = parseAcceptance(parsed)
     if (!acceptance || acceptance.project_id !== input.projectId
       || (input.designId !== null && (acceptance.design_id || null) !== input.designId)) continue
-    if ([...sceneIds].every(id => acceptance.scene_ids.includes(id)) && [...shotIds].every(id => acceptance.shot_ids.includes(id))) return acceptance
+    if (![...sceneIds].every(id => acceptance.scene_ids.includes(id))) continue
+    candidates.push(acceptance)
   }
-  return undefined
+  // Extra manual shots are legitimate; prefer the newest acceptance whose
+  // original shots all still exist, otherwise let the newest fail loudly.
+  return candidates.find(acceptance => acceptance.shot_ids.every(id => shotIds.has(id))) || candidates[0]
 }
 
 /** Revalidate a saved plan against its original target before production. The
@@ -345,8 +349,8 @@ export function assertStoryboardPlanAcceptance(input: {
   const { acceptance } = input
   const missingScene = input.sceneIds.find(id => !acceptance.scene_ids.includes(id))
   if (missingScene) problem('所选场次不属于已保存的分镜目标，请返回分镜管理重新选择。', 'storyboard_production_scope_changed')
-  const missingShot = input.shotIds.find(id => !acceptance.shot_ids.includes(id))
-  if (missingShot) problem('所选镜头不属于已保存的分镜目标，请返回分镜管理重新选择。', 'storyboard_production_scope_changed')
+  // Current shots may include legitimate manual additions. The accepted old
+  // shots must still exist, but an extra new shot is not a scope violation.
   const presentShots = new Set(input.shotIds)
   // Every accepted shot in the requested scenes must still exist. Manual
   // additions are allowed; a lost old shot is not.
@@ -362,7 +366,8 @@ export function assertStoryboardPlanAcceptance(input: {
     const source = input.sourceDurations[sceneId]
     // Only a target-bound credential can prove the original source duration.
     // Explicit legacy acceptance keeps its existing behavior.
-    if (acceptance.credential_id && acceptance.duration_mode === 'preserve' && source !== undefined && expected !== source) {
+    if (acceptance.credential_id && acceptance.duration_mode === 'preserve' && acceptance.target_duration === null
+      && source !== undefined && expected !== source) {
       problem('已保存分镜不再保留源场次时长，请重新保存分镜后再加入画布。', 'storyboard_production_target_changed')
     }
   }

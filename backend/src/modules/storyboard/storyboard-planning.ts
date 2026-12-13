@@ -1118,9 +1118,6 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         fail('所选镜头不属于这些场次的当前有效方案，请重新选择后加入画布')
       }
       requireAvailableCanvas(state, 'update')
-      const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
-      if (outdated) fail(state.replanReasons.get(outdated.id)!)
-      if (state.scenes.some(scene => !state.plannedScenes.has(scene.id))) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
       // Revalidate the saved plan against the target captured at commit before
       // reference preparation changes anything. A missing acceptance is an
       // explicit legacy state, never a fresh pass.
@@ -1130,12 +1127,31 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
           { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
       }
-      const production: StoryboardProductionJudgment = acceptance
-        ? assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids, shotIds,
+      let production: StoryboardProductionJudgment
+      if (acceptance) {
+        // Missing original shots are a target failure (409). After that, the
+        // remaining original shots still need complete content; a new manual
+        // shot with empty prompts must not make the whole plan incomplete.
+        production = assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids, shotIds,
           sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
           sourceDurations: acceptance.original_target.scene_durations })
-        : { status: 'legacy_unverified', reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
+        const mapped = Object.keys(acceptance.shot_scenes).length > 0
+        const acceptedIds = new Set(acceptance.shot_ids.filter(shotId => !mapped || input.scene_ids.includes(acceptance.shot_scenes[shotId] || '')))
+        const rows = all<{ id: string; prompt: string; image_prompt: string; video_prompt: string }>(
+          'SELECT id,prompt,image_prompt,video_prompt FROM shots WHERE project_id=? AND deleted_at IS NULL', id)
+        const accepted = rows.filter(shot => acceptedIds.has(shot.id))
+        if (accepted.some(shot => !shot.prompt.trim() || !shot.image_prompt.trim() || !shot.video_prompt.trim())) {
+          fail('原分镜内容不完整，请重新规划并保存后再加入画布', 422)
+        }
+        const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
+        if (outdated && !state.replanReasons.get(outdated.id)!.startsWith('已有分镜内容不完整')) fail(state.replanReasons.get(outdated.id)!)
+      } else {
+        const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
+        if (outdated) fail(state.replanReasons.get(outdated.id)!)
+        if (state.scenes.some(scene => !state.plannedScenes.has(scene.id))) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
+        production = { status: 'legacy_unverified', reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
           mode: null, duration_mode: null, target_duration: null, scene_ids: input.scene_ids, shot_ids: shotIds, credential_id: null, review_status: null }
+      }
       if (checkScriptCanvasPreparation(id, input.scene_ids, context, input.design_id).needs_analysis.length) {
         fail('所选场次的分镜参考设定尚未整理，请先整理人物、场景与道具引用后加入画布')
       }

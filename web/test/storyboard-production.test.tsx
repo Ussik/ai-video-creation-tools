@@ -759,3 +759,33 @@ test('production surfaces a lost-shot target revalidation failure and does not c
     assert.equal(button('加入画布').disabled, false, 'the creator can recover the shot and retry')
   } finally { await view.destroy() }
 })
+
+test('legacy handoff pauses with the unverified-target reason and does not claim an independent review', async t => {
+  let completed = 0
+  const judgment = { status: 'legacy_unverified' as const, reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
+    mode: null, duration_mode: null, target_duration: null, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: null, review_status: null }
+  mockRequests(t, { handoff: () => Response.json({ ...result, plan_acceptance: judgment }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0, 'legacy history is not silently presented as a normal handoff')
+    assert.match(document.querySelector('[role="status"]')!.textContent!, /历史分镜没有原始目标验收记录/)
+    assert.doesNotMatch(document.body.textContent!, /已通过独立评审|独立评审已通过|导演复核通过/)
+    assert.equal(button('仍然加入画布').disabled, false)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+  } finally { await view.destroy() }
+})
+
+test('a verified handoff reports target verification without claiming a finished-draft review pass', async t => {
+  let completed = 0
+  const judgment = { status: 'verified' as const, reason: '按提交时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: null, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: 'not_reviewed' as const }
+  mockRequests(t, { handoff: () => Response.json({ ...result, plan_acceptance: judgment }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+    assert.doesNotMatch(document.body.textContent!, /独立评审通过|导演复核通过/)
+  } finally { await view.destroy() }
+})

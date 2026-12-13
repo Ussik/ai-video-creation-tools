@@ -469,3 +469,103 @@ test('changing the target video model constraint invalidates the original planni
   assert.match(blocked.message, /目标视频模型|已更新/)
   assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
 })
+
+test('a specified total duration survives direct commit and save-only existing production', async t => {
+  const direct = await setup(); t.after(() => direct.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', direct.scene.id)
+  direct.setPlan({ scenes: [{ scene_id: direct.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const directPlan = await direct.plan({ target_duration: 40 })
+  const directCommit = await direct.invoke('commit', { signature: directPlan.signature, request_id: crypto.randomUUID(), save_only: false,
+    review_id: directPlan.plan_credential_id, mode: directPlan.mode, instructions: directPlan.instructions, scenes: draftScenes(directPlan) })
+  assert.equal(directCommit.created_shots, 2)
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', direct.scene.id)!.duration, 40)
+  await direct.prepareReferences()
+  const directCanvas = await direct.invoke('canvas', { scene_ids: [direct.scene.id], mode: 'existing' })
+  assert.equal(directCanvas.plan_acceptance.status, 'verified')
+  assert.equal(directCanvas.plan_acceptance.target_duration, 40)
+  assert.equal(directCanvas.shots.length, 2)
+
+  const saveOnly = await setup(); t.after(() => saveOnly.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', saveOnly.scene.id)
+  saveOnly.setPlan({ scenes: [
+    { scene_id: saveOnly.scene.id, scene_duration: 25, shots: [shot(12), shot(13, '收束')] },
+    { scene_id: saveOnly.other.id, scene_duration: 15, shots: [shot(8), shot(7, '回头')] },
+  ] })
+  const savePlan = await saveOnly.plan({ scene_ids: [saveOnly.scene.id, saveOnly.other.id], target_duration: 40 })
+  // A candidate whose sum differs from the specified total must be rejected
+  // before anything is written, even when its own candidate signature is valid.
+  const wrong = structuredClone(draftScenes(savePlan))
+  wrong[0]!.scene_duration = 30
+  wrong[0]!.shots[0]!.duration = 15
+  wrong[0]!.shots[1]!.duration = 15
+  const credential = findStoryboardCredential(saveOnly.project.id, savePlan.plan_credential_id)!
+  const mismatched = retainStoryboardCredential({ projectId: saveOnly.project.id, candidate: wrong, target: credential.target,
+    kind: 'draft', status: 'not_reviewed', report: { issues: [] }, modelId: 'mock-text' })
+  const rejected = await saveOnly.invoke('commit', { signature: savePlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: mismatched.credential_id, mode: savePlan.mode, instructions: savePlan.instructions, scenes: wrong }, 422)
+  assert.match(rejected.message, /总时长必须为 40 秒/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', saveOnly.project.id).length, 0)
+  await saveOnly.invoke('commit', { signature: savePlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: savePlan.plan_credential_id, mode: savePlan.mode, instructions: savePlan.instructions, scenes: draftScenes(savePlan) })
+  await saveOnly.prepareReferences([saveOnly.scene.id, saveOnly.other.id])
+  const saveCanvas = await saveOnly.invoke('canvas', { scene_ids: [saveOnly.scene.id, saveOnly.other.id], mode: 'existing' })
+  assert.equal(saveCanvas.plan_acceptance.status, 'verified')
+  assert.equal(saveCanvas.plan_acceptance.target_duration, 40)
+  assert.equal(saveCanvas.plan_acceptance.scene_ids.length, 2)
+  assert.equal(saveCanvas.shots.length, 4)
+  assert.deepEqual(all<{ duration: number }>('SELECT duration FROM script_scenes WHERE project_id=? ORDER BY position', saveOnly.project.id)
+    .map(row => row.duration), [25, 15])
+})
+
+test('a manual shot added after save keeps the original target and is not treated as history', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan()
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  const original = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+  assert.equal(original.length, 2)
+  const added = await call('POST', `/api/projects/${f.project.id}/shots`, { title: '后加补镜', prompt: '人物回头', duration: 2,
+    source_scene_id: f.scene.id })
+  assert.ok(added.id)
+  await f.prepareReferences()
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(handoff.plan_acceptance.status, 'verified')
+  assert.deepEqual([...handoff.plan_acceptance.shot_ids].sort(), original.map(row => row.id).sort())
+  assert.equal(handoff.shots.length, 3)
+  assert.ok(handoff.shots.some((shot: { id: string }) => shot.id === added.id), 'the new shot is kept as a legitimate manual addition')
+  run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), original[0]!.id)
+  const blocked = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
+  assert.match(blocked.message, /原有镜头已丢失|回收站/)
+  run('UPDATE shots SET deleted_at=NULL WHERE id=?', original[0]!.id)
+  const restored = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(restored.plan_acceptance.status, 'verified')
+})
+
+test('review without a draft credential never uses the candidate sum as the original target', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const planned = await f.plan({ target_duration: 40 })
+  const before = all<{ id: string }>('SELECT id FROM storyboard_plan_credentials WHERE project_id=?', f.project.id).length
+  const preserveReview = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', scenes: draftScenes(planned) }, 422)
+  assert.match(preserveReview.message, /保留原时长|目标|时长/)
+  assert.equal(all<{ id: string }>('SELECT id FROM storyboard_plan_credentials WHERE project_id=?', f.project.id).length, before,
+    'a rejected review issues no pass credential')
+
+  const reestimated = await setup(); t.after(() => reestimated.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', reestimated.scene.id)
+  reestimated.setPlan({ scenes: [{ scene_id: reestimated.scene.id, scene_duration: 40, shots: [shot(20), shot(20, '收束')] }] })
+  const reestimatePlan = await reestimated.plan({ duration_mode: 'reestimate' })
+  const review = await reestimated.invoke('review', { signature: reestimatePlan.signature, model_id: 'mock-text',
+    mode: reestimatePlan.mode, instructions: reestimatePlan.instructions, duration_mode: 'reestimate', scenes: draftScenes(reestimatePlan) })
+  assert.equal(review.status, 'passed')
+  const saved = await reestimated.invoke('commit', { signature: reestimatePlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: review.review_id, mode: reestimatePlan.mode, instructions: reestimatePlan.instructions, duration_mode: 'reestimate',
+    scenes: draftScenes(reestimatePlan) })
+  assert.equal(saved.created_shots, 2)
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', reestimated.scene.id)!.duration, 40,
+    'the explicit re-estimate remains the only path that changes source duration without a credential')
+})

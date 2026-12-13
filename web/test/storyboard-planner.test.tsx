@@ -2008,3 +2008,23 @@ test('an inconclusive finished-draft review is shown as no conclusion, not as un
     assert.equal(button('保存分镜方案').disabled, false)
   } finally { await view.destroy() }
 })
+
+test('saved storyboard handoff tells the author when the original target was not verified', async t => {
+  const notices: string[] = []
+  const judgment = { status: 'legacy_unverified' as const, reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
+    mode: null, duration_mode: null, target_duration: null, scene_ids: ['saved-scene'], shot_ids: ['saved-shot'], credential_id: null, review_status: null }
+  mockPlanningFetch(t, async (url, init) => {
+    const path = String(url), body = JSON.parse(String(init?.body))
+    if (path.endsWith('/check')) return Response.json({ signature, scene_ids: [], needs_analysis: [] })
+    if (path.endsWith('/context')) return Response.json({ ...context, scenes: [{ ...savedScene, shot_count: 1, material_count: 1, planned: true, needs_replan: false }], existing_shots: [savedShot] })
+    if (path.endsWith('/canvas')) return Response.json({ ...emptyCanvas, scene_ids: body.scene_ids, plan_acceptance: judgment })
+    throw new Error(`Unexpected ${path}`)
+  })
+  const project = { ...detail, script: { ...detail.script, scenes: [savedScene] } } as ProjectDetail
+  const view = await mount({ project, initialSceneIds: ['saved-scene'], models: [], notice: message => notices.push(message) })
+  try {
+    await act(async () => button('加入画布').click())
+    assert.ok(notices.some(message => /历史分镜没有原始目标验收记录/.test(message)))
+    assert.ok(notices.every(message => !/已通过独立评审|独立评审已通过|导演复核通过/.test(message)))
+  } finally { await view.destroy() }
+})
