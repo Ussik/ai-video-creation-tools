@@ -299,7 +299,12 @@ export function resolveStoryboardPlanningTarget(input: {
 }): { target: StoryboardPlanTarget; credentialIds: string[] } | undefined {
   initialize()
   const wantedScenes = sorted(input.sceneIds).join(',')
-  const rows = db.prepare('SELECT id, target FROM storyboard_plan_credentials WHERE project_id=?').all(input.projectId) as Array<{ id: string; target: string }>
+  const selected = sorted(input.sceneIds)
+  const placeholders = selected.map(() => '?').join(',')
+  const rows = selected.length ? all<{ id: string; target: string }>(`SELECT DISTINCT c.id, c.target
+    FROM storyboard_plan_credentials c
+    JOIN storyboard_plan_credential_scenes s ON s.credential_id=c.id AND s.project_id=c.project_id
+    WHERE c.project_id=? AND s.scene_id IN (${placeholders})`, input.projectId, ...selected) : []
   const intents = new Map<string, { target: StoryboardPlanTarget; credentialIds: string[] }>()
   for (const row of rows) {
     let target: StoryboardPlanTarget

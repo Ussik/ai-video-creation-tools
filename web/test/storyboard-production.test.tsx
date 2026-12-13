@@ -947,3 +947,23 @@ test('a canvas open failure after a confirmed handoff is not described as an unr
     assert.equal(requests.filter(request => request.path.endsWith('/storyboard/canvas')).length, 2)
   } finally { await view.destroy() }
 })
+
+test('a verified handoff with an inconclusive independent review pauses with a no-conclusion notice', async t => {
+  let completed = 0
+  const judgment = { status: 'verified' as const, reason: '按保存时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: 8, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: 'review_inconclusive_no_action' as const,
+    scene_judgments: [{ scene_id: 'scene', status: 'verified' as const, credential_id: 'credential',
+      review_status: 'review_inconclusive_no_action' as const, mode: 'update' as const, duration_mode: 'preserve' as const,
+      target_duration: 8, shot_ids: ['shot'] }] }
+  mockRequests(t, { handoff: () => Response.json({ ...result, plan_acceptance: judgment }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0)
+    const notice = document.querySelector('[role="status"]')!.textContent!
+    assert.match(notice, /成稿独立评审无结论（无需进一步处理）/)
+    assert.doesNotMatch(notice, /成稿独立评审通过|未进行/)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+  } finally { await view.destroy() }
+})

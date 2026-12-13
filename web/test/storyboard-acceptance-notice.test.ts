@@ -11,7 +11,7 @@ const labels = { scene: (id: string) => id === 'scene-a' ? '月台告别' : '列
 
 test('a fully reviewed transfer stays a short verified statement', () => {
   const judgment: StoryboardProductionJudgment = { ...base }
-  assert.equal(storyboardAcceptanceNotice(judgment), '分镜已按原始目标复验。')
+  assert.equal(storyboardAcceptanceNotice(judgment), '分镜已按原始目标复验；成稿独立评审通过。')
   assert.equal(storyboardAcceptanceReviewGap(judgment), false)
 })
 
@@ -58,5 +58,37 @@ test('a mixed verified and historical handoff names each scene instead of callin
   assert.match(notice, /月台告别已按原目标复验并通过/)
   assert.match(notice, /列车入站缺少原始目标验收记录/)
   assert.doesNotMatch(notice, /^历史分镜没有原始目标验收记录/)
+  assert.equal(storyboardAcceptanceReviewGap(judgment), true)
+})
+
+test('verified inconclusive and needs-work review states stay distinct from a pass', () => {
+  const cases = [
+    ['review_inconclusive_no_action', /成稿独立评审无结论（无需进一步处理）/],
+    ['review_inconclusive_needs_user', /成稿独立评审无结论，需要作者核对/],
+    ['inconclusive', /成稿独立评审无结论/],
+    ['needs_work', /成稿独立评审需修改/],
+  ] as const
+  for (const [status, text] of cases) {
+    const judgment: StoryboardProductionJudgment = { ...base, review_status: status, scene_judgments: [
+      { scene_id: 'scene-a', status: 'verified', credential_id: 'credential', review_status: status, mode: 'update',
+        duration_mode: 'preserve', target_duration: 4, shot_ids: ['shot-a'] },
+    ] }
+    const notice = storyboardAcceptanceNotice(judgment, labels)
+    assert.match(notice, text)
+    assert.doesNotMatch(notice, /成稿独立评审通过/)
+    assert.equal(storyboardAcceptanceReviewGap(judgment), true, status)
+  }
+})
+
+test('mixed passed and inconclusive scenes name every actual state', () => {
+  const judgment: StoryboardProductionJudgment = { ...base, review_status: null, scene_judgments: [
+    { scene_id: 'scene-a', status: 'verified', credential_id: 'credential', review_status: 'passed', mode: 'update',
+      duration_mode: 'preserve', target_duration: 4, shot_ids: ['shot-a'] },
+    { scene_id: 'scene-b', status: 'verified', credential_id: 'credential', review_status: 'review_inconclusive_no_action',
+      mode: 'update', duration_mode: 'preserve', target_duration: 4, shot_ids: ['shot-b'] },
+  ] }
+  const notice = storyboardAcceptanceNotice(judgment, labels)
+  assert.match(notice, /列车入站的成稿独立评审无结论（无需进一步处理）/)
+  assert.doesNotMatch(notice, /列车入站的成稿独立评审通过|月台告别.*无结论/)
   assert.equal(storyboardAcceptanceReviewGap(judgment), true)
 })

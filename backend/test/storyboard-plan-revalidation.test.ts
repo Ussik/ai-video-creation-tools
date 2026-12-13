@@ -1816,3 +1816,25 @@ test('a real shot reorder after preflight is rejected even when scene set and co
     preflight: false, handoff_signature: preflight.handoff_signature })
   assert.deepEqual(confirmed.shots.map((item: { id: string }) => item.id), shotIds)
 })
+
+test('a save-only inconclusive review persists and reaches handoff without becoming a pass', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '无结论收束')] }] })
+  f.setReview({ issues: [] }, true)
+  const planned = await f.plan()
+  const inconclusive = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes: draftScenes(planned) })
+  assert.equal(inconclusive.status, 'review_inconclusive_no_action')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: inconclusive.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(saved.created_shots, 2)
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing', preflight: true })
+  assert.equal(preflight.plan_acceptance.status, 'verified')
+  assert.equal(preflight.plan_acceptance.review_status, 'review_inconclusive_no_action')
+  assert.equal(preflight.plan_acceptance.scene_judgments[0].review_status, 'review_inconclusive_no_action')
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature })
+  assert.equal(confirmed.plan_acceptance.review_status, 'review_inconclusive_no_action')
+  assert.notEqual(confirmed.plan_acceptance.review_status, 'passed')
+})

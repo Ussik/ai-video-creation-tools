@@ -34,24 +34,43 @@ export function storyboardAcceptanceNotice(acceptance?: StoryboardProductionJudg
       if (judgment.review_status === 'passed') return `${label}已按原目标复验并通过`
       if (judgment.review_status === 'warnings') return `${label}已按原目标复验但有提醒`
       if (judgment.review_status === 'not_reviewed') return `${label}已按原目标复验，成稿独立评审未进行`
+      if (judgment.review_status === 'review_inconclusive_no_action') return `${label}已按原目标复验，成稿独立评审无结论（无需进一步处理）`
+      if (judgment.review_status === 'review_inconclusive_needs_user') return `${label}已按原目标复验，成稿独立评审无结论，需要作者核对`
+      if (judgment.review_status === 'inconclusive') return `${label}已按原目标复验，成稿独立评审无结论`
+      if (judgment.review_status === 'needs_work') return `${label}已按原目标复验，成稿独立评审需修改`
       return `${label}含未独立评审的补加内容或混合评审状态`
     })
     return `分镜未全部按原始目标复验；${parts.join('；')}。`
   }
-  const notReviewed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === 'not_reviewed')
+  const reviewStatuses = [...new Set(judgments.filter(judgment => judgment.status === 'verified').map(judgment => judgment.review_status))]
+  const statusScenes = (status: string) => quote(judgments
+    .filter(judgment => judgment.status === 'verified' && judgment.review_status === status)
+    .map(judgment => sceneLabel(judgment.scene_id)))
   const mixed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === null)
   const manual = judgments.filter(judgment => judgment.unreviewed_shot_ids?.length)
   const gaps: string[] = []
-  if (notReviewed.length) gaps.push(`${quote(notReviewed.map(judgment => sceneLabel(judgment.scene_id)))}的成稿独立评审未进行`)
+  if (reviewStatuses.includes('not_reviewed')) gaps.push(`${statusScenes('not_reviewed')}的成稿独立评审未进行`)
+  if (reviewStatuses.includes('review_inconclusive_no_action')) gaps.push(`${statusScenes('review_inconclusive_no_action')}的成稿独立评审无结论（无需进一步处理）`)
+  if (reviewStatuses.includes('review_inconclusive_needs_user')) gaps.push(`${statusScenes('review_inconclusive_needs_user')}的成稿独立评审无结论，需要作者核对`)
+  if (reviewStatuses.includes('inconclusive')) gaps.push(`${statusScenes('inconclusive')}的成稿独立评审无结论`)
+  if (reviewStatuses.includes('needs_work')) gaps.push(`${statusScenes('needs_work')}的成稿独立评审需修改`)
+  if (gaps.length && reviewStatuses.includes('warnings')) gaps.push(`${statusScenes('warnings')}的成稿独立评审判定有提醒`)
   if (mixed.length) gaps.push(`${quote(mixed.map(judgment => sceneLabel(judgment.scene_id)))}含未独立评审的补加内容或混合评审状态`)
   for (const judgment of manual) {
     gaps.push(`${sceneLabel(judgment.scene_id)}的补加${quote(judgment.unreviewed_shot_ids!.map(shotLabel))}未独立评审`)
   }
   if (!judgments.length) {
     if (acceptance.review_status === 'not_reviewed') gaps.push('成稿独立评审未进行')
+    else if (acceptance.review_status === 'review_inconclusive_no_action') gaps.push('成稿独立评审无结论（无需进一步处理）')
+    else if (acceptance.review_status === 'review_inconclusive_needs_user') gaps.push('成稿独立评审无结论，需要作者核对')
+    else if (acceptance.review_status === 'inconclusive') gaps.push('成稿独立评审无结论')
+    else if (acceptance.review_status === 'needs_work') gaps.push('成稿独立评审需修改')
     else if (acceptance.review_status === null) gaps.push('含未独立评审的补加内容或混合评审状态')
   }
   if (gaps.length) return `分镜已按原始目标复验；${gaps.join('；')}。`
+  const reviewed = (judgments.length ? reviewStatuses : [acceptance.review_status]).filter(status => status !== undefined)
+  if (reviewed.length && reviewed.every(status => status === 'passed')) return '分镜已按原始目标复验；成稿独立评审通过。'
+  if (reviewed.length && reviewed.every(status => status === 'passed' || status === 'warnings')) return '分镜已按原始目标复验；成稿独立评审判定有提醒。'
   return acceptance.review_status === 'warnings' ? '分镜已按原始目标复验；成稿独立评审判定有提醒。' : '分镜已按原始目标复验。'
 }
 
@@ -62,8 +81,10 @@ export function storyboardAcceptanceReviewGap(acceptance?: StoryboardProductionJ
   if (acceptance.status === 'legacy_unverified') return true
   const judgments = acceptance.scene_judgments || []
   if (judgments.some(judgment => judgment.status === 'legacy_unverified'
-    || judgment.review_status === 'not_reviewed' || judgment.review_status === null || !!judgment.unreviewed_shot_ids?.length)) return true
-  return !judgments.length && (acceptance.review_status === 'not_reviewed' || acceptance.review_status === null)
+    || ['not_reviewed', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive', 'needs_work', null]
+      .includes(judgment.review_status) || !!judgment.unreviewed_shot_ids?.length)) return true
+  return !judgments.length && ['not_reviewed', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive', 'needs_work', null]
+    .includes(acceptance.review_status)
 }
 
 /** Current shots are accepted directly. A previous saved plan can start

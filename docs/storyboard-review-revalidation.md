@@ -99,6 +99,7 @@ plan_acceptance?: {
 - 已保存方案的镜头时长是原目标的一部分：转制作会逐个核对已验收镜头的当前时长。手动把 4+4 改成 5+4 返回 422 `storyboard_production_shot_duration_changed`，不写入画布节点、不新增模型派发。恢复原时长，或按明确的新目标（如 `reestimate`）重新规划并保存后，可正常交接。
 - 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
 - 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
+- `review_inconclusive_no_action`、`review_inconclusive_needs_user` 和旧 `inconclusive` 都表示成稿独立评审没有结论，不表示通过；制作提示分别说明“无结论（无需进一步处理）”“无结论，需要作者核对”和“无结论”，并继续使用既有确认弹窗，不新增付费复查或硬门槛。`needs_work` 单独提示需修改；只有 `passed` 显示独立评审通过，`warnings` 显示有提醒。
 - 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
 - 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_confirmation_required`、`storyboard_production_handoff_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
