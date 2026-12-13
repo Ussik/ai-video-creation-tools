@@ -1359,6 +1359,9 @@ test('a changed replan refreshes image and video nodes across canvases while pre
         title: '无关生成节点', prompt: '独立提示词', settings: { modality: 'image', storyboard_revision: 0, prompt_override: true } },
     ], edges: [{ id: `${key}-old-reference`, source: `${key}-history`, target: `${key}-video`, reference_asset_id: imageId }] }))
   }
+  // Preserve mode requires the source estimate to match. Change the source
+  // first so this history-refresh test does not depend on silent retiming.
+  run('UPDATE script_scenes SET duration=20, updated_at=? WHERE id=?', now(), f.scene.id)
   const current = await f.context()
   const result = await f.invoke('commit', { signature: current.signature, request_id: crypto.randomUUID(), scenes: [
     { scene_id: f.scene.id, scene_duration: 20, shots: [{ ...shot(shotId, 20, '全新镜头标题'),
@@ -1644,6 +1647,9 @@ test('confirming a changed replan preserves shot IDs and history, detaches old m
   run(`INSERT INTO assets (id,project_id,shot_id,kind,filename,path,source,created_at) VALUES (?,?,?,'video','clip.mp4','mock.mp4','import',?)`, assetId, f.project.id, oldId, timestamp)
   run('UPDATE shots SET selected_asset_id=? WHERE id=?', assetId, oldId)
   run('INSERT INTO timeline_clips (id,project_id,shot_id,asset_id,in_ms,out_ms,source_duration_ms) VALUES (?,?,?,?,0,5000,5000)', 'clip-' + oldId, f.project.id, oldId, assetId)
+  // Preserve mode cannot silently retime the source scene. Move the source
+  // estimate first; this test covers shot identity/history, not retiming.
+  run('UPDATE script_scenes SET duration=15, updated_at=? WHERE id=?', now(), f.scene.id)
   const context = await f.context(), plan = { signature: context.signature, request_id: crypto.randomUUID(), scenes: [{ scene_id: f.scene.id, scene_duration: 15, shots: [shot(oldId, 6), shot(null, 9, '出口反应')] }] }
   const result = await f.invoke('commit', plan)
   assert.equal(result.shots.length, 2); assert.equal(result.shots[0].id, oldId); assert.equal(result.shots[0].selected_asset_id, null)

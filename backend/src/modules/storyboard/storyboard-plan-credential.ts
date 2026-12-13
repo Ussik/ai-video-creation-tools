@@ -220,6 +220,38 @@ export function normalizeLegacyStoryboardReview<T extends { directing_review?: {
     independent_review: 'not_performed', outline_reviewed: review.outline_reviewed ?? false } }
 }
 
+/** A candidate must not borrow a larger planning intent by recomputing the
+ * context signature for a subset of its scenes. An exact-scope planning
+ * artifact (preview or task) legitimizes the request; a matching scene from a
+ * strictly larger artifact is rejected. Manual/legacy requests with no
+ * planning artifact keep working. */
+export function assertStoryboardCandidateScope(projectId: string, sceneIds: string[], candidate: Array<{ scene_id: string }>): void {
+  initialize()
+  const requested = new Set(sceneIds)
+  const candidateSignature = new Map(candidate.map(scene => [scene.scene_id, storyboardValueSignature(scene)]))
+  const rows = db.prepare(`SELECT namespace, payload FROM script_step_checkpoints
+    WHERE project_id=? AND (namespace='storyboard-planning-preview' OR namespace LIKE 'storyboard-planning-task:%')`).all(projectId) as Array<{ namespace: string; payload: string }>
+  let borrowed = false
+  for (const row of rows) {
+    let data: any
+    try { data = JSON.parse(row.payload) } catch { continue }
+    const scenes = row.namespace === 'storyboard-planning-preview' ? data?.scenes
+      : data?.snapshot?.result?.scenes || data?.snapshot?.candidate?.scenes
+    if (!Array.isArray(scenes) || !scenes.every(scene => scene && typeof scene.scene_id === 'string')) continue
+    const artifactIds = scenes.map((scene: any) => scene.scene_id)
+    if (artifactIds.length === requested.size && artifactIds.every((id: string) => requested.has(id))) return
+    if (artifactIds.length <= requested.size || ![...requested].every(id => artifactIds.includes(id))) continue
+    if ([...requested].every(id => {
+      const scene = scenes.find((item: any) => item.scene_id === id)
+      if (!scene) return false
+      const { scene_heading: _heading, ...content } = scene
+      return candidateSignature.get(id) === storyboardValueSignature(content)
+    })) borrowed = true
+  }
+  if (borrowed) problem('本次候选来自更大的规划范围，不能缩成部分场次保存；请按当前选场重新规划，或恢复原选场后提交。',
+    'storyboard_candidate_scope_shrunk')
+}
+
 export function saveStoryboardPlanAcceptance(input: {
   projectId: string; sceneIds: string[]; shotIds: string[]; shotScenes: Record<string, string>; designId: string | null
   mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetDuration: number | null

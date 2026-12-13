@@ -274,3 +274,113 @@ test('a legacy preview is shown as unreviewed and still saves through explicit l
     review_id: preview.directing_review.review_id, mode: preview.mode, instructions: preview.instructions, scenes: draftScenes(preview) })
   assert.equal(saved.created_shots, 2)
 })
+
+test('a two-scene plan cannot be shrunk to one scene by recomputing the subset signature', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] },
+    { scene_id: f.other.id, scene_duration: 20, shots: [shot(10), shot(10, '回头反应')] },
+  ] })
+  const full = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  const fullScenes = draftScenes(full), subset = [structuredClone(fullScenes[0]!)]
+  const subsetContext = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const review = await f.invoke('review', { signature: subsetContext.signature, model_id: 'mock-text', mode: 'update',
+    instructions: '', duration_mode: 'preserve', scenes: subset }, 409)
+  assert.match(review.message, /更大的规划范围|缩成部分场次/)
+  const seeded = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: subset,
+    source: subsetContext.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const commit = await f.invoke('commit', { signature: subsetContext.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: seeded.review_id, mode: 'update', instructions: '', duration_mode: 'preserve', scenes: subset }, 409)
+  assert.match(commit.message, /更大的规划范围|缩成部分场次/)
+  const directCommit = await f.invoke('commit', { signature: subsetContext.signature, request_id: crypto.randomUUID(),
+    review_id: seeded.review_id, mode: 'update', instructions: '', duration_mode: 'preserve', scenes: subset }, 409)
+  assert.match(directCommit.message, /更大的规划范围|缩成部分场次/)
+  const withDraftCredential = await f.invoke('review', { signature: subsetContext.signature, model_id: 'mock-text', mode: 'update',
+    instructions: '', duration_mode: 'preserve', plan_credential_id: full.plan_credential_id, scenes: subset }, 409)
+  assert.match(withDraftCredential.message, /选场与本次候选不一致|缩成部分场次/)
+  const withCommitCredential = await f.invoke('commit', { signature: subsetContext.signature, request_id: crypto.randomUUID(),
+    save_only: true, review_id: full.directing_review.review_id, mode: 'update', instructions: '', duration_mode: 'preserve', scenes: subset }, 409)
+  assert.match(withCommitCredential.message, /选场与本次候选不一致|缩成部分场次/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  assert.equal(all('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length, 0)
+})
+
+test('an independently selected single scene still plans and commits with its own exact scope', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan()
+  const scenes = draftScenes(planned)
+  const review = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', scenes })
+  assert.equal(review.status, 'passed')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: review.review_id, mode: planned.mode, instructions: planned.instructions, duration_mode: 'preserve', scenes })
+  assert.equal(saved.created_shots, 2)
+  assert.deepEqual(all<{ source_scene_id: string }>('SELECT source_scene_id FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+    .map(row => row.source_scene_id), [f.scene.id, f.scene.id])
+})
+
+test('partial save-only production keeps the full original target instead of claiming a one-scene plan', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] },
+    { scene_id: f.other.id, scene_duration: 20, shots: [shot(10), shot(10, '回头反应')] },
+  ] })
+  const planned = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 4)
+  await f.prepareReferences([f.scene.id])
+  const partial = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(partial.plan_acceptance.status, 'verified')
+  assert.deepEqual(partial.plan_acceptance.scene_ids, [f.scene.id, f.other.id].sort())
+  assert.equal(partial.plan_acceptance.shot_ids.length, 4)
+  assert.equal(partial.shots.length, 2, 'the request returns only the explicitly produced scene')
+  assert.deepEqual(all<{ source_scene_id: string }>('SELECT source_scene_id FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+    .map(row => row.source_scene_id), [f.scene.id, f.scene.id, f.other.id, f.other.id])
+})
+
+test('a legal exact allocation persists 8 seconds while a manual 5+4 shift cannot become 9', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan()
+  const exact = draftScenes(planned)
+
+  // A manual 5+4 cannot persist 9 seconds under preserve. Keeping scene_duration
+  // at 8 fails the shot-sum rule; raising it to 9 fails the original target.
+  const shifted = structuredClone(exact)
+  shifted[0]!.scene_duration = 9
+  shifted[0]!.shots[0]!.duration = 5
+  shifted[0]!.shots[1]!.duration = 4
+  const shiftedReview = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', plan_credential_id: planned.plan_credential_id, scenes: shifted }, 422)
+  assert.match(shiftedReview.message, /保留原时长|目标|时长/)
+  const seeded = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: shifted,
+    source: planned.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const shiftedCommit = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: seeded.review_id, mode: planned.mode, instructions: planned.instructions, duration_mode: 'preserve', scenes: shifted }, 422)
+  assert.match(shiftedCommit.message, /保留原时长|目标|时长/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  assert.equal(all('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length, 0)
+
+  const legalReview = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, duration_mode: 'preserve', plan_credential_id: planned.plan_credential_id, scenes: exact })
+  assert.equal(legalReview.status, 'passed')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: legalReview.review_id, mode: planned.mode, instructions: planned.instructions, duration_mode: 'preserve', scenes: exact })
+  assert.equal(saved.created_shots, 2)
+  assert.deepEqual(all<{ duration: number; source_scene_id: string }>('SELECT duration, source_scene_id FROM shots WHERE project_id=? ORDER BY position', f.project.id),
+    [{ duration: 4, source_scene_id: f.scene.id }, { duration: 4, source_scene_id: f.scene.id }])
+  assert.equal(one<{ duration: number }>('SELECT duration FROM script_scenes WHERE id=?', f.scene.id)!.duration, 8)
+  assert.deepEqual(JSON.parse(one<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)!.payload).scene_durations,
+    { [f.scene.id]: 8 })
+
+  await f.prepareReferences()
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(handoff.plan_acceptance.status, 'verified')
+  assert.deepEqual(handoff.plan_acceptance.scene_ids, [f.scene.id])
+  assert.equal(handoff.plan_acceptance.shot_ids.length, 2)
+  assert.deepEqual(handoff.shots.map((item: { duration: number }) => item.duration), [4, 4])
+  assert.deepEqual(handoff.shots.map((item: { source_scene_id: string }) => item.source_scene_id), [f.scene.id, f.scene.id])
+})

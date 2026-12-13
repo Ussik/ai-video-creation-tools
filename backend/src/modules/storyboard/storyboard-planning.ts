@@ -44,7 +44,7 @@ import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext 
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
-import { assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, normalizeLegacyStoryboardReview,
+import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, normalizeLegacyStoryboardReview,
   readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
   storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
@@ -750,6 +750,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     let targetDuration: number | undefined
     let reviewTarget: ReturnType<typeof planningTarget>
     if (draftCredential) {
+      if ([...draftCredential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
+        fail('原规划选场与本次候选不一致，不能缩成部分场次复核；请按当前选场重新规划。', 409)
+      }
       if (draftCredential.target.mode !== input.mode || draftCredential.target.duration_mode !== input.duration_mode) {
         fail('分镜方案方式或时长方式已变化，请重新规划后复核', 409)
       }
@@ -759,8 +762,11 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         fail('原规划的总时长目标已变化，请重新规划后复核', 409)
       }
       targetDuration = draftCredential.target.target_duration ?? undefined
-    } else reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
-    validatePlan(input, state, draftCredential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
+    } else {
+      assertStoryboardCandidateScope(id, sceneIds, input.scenes)
+      reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+    }
+    validatePlan(input, state, draftCredential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids), sourceTexts = sources.map(source => source.content)
     const repairHistory = unchangedCandidateHistory(id, input.scenes, input.signature, input.model_id)
@@ -829,6 +835,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     let targetDuration: number | undefined, repairTarget: ReturnType<typeof planningTarget>
     let saved: { status: string; report: unknown; model_id: string }
     if (credential) {
+      if ([...credential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
+        fail('原复核选场与本次候选不一致，不能缩成部分场次修复；请重新复查当前候选。', 409)
+      }
       repairTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
         target_duration: credential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
       readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: repairTarget,
@@ -836,11 +845,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       targetDuration = credential.target.target_duration ?? undefined
       saved = { status: credential.status, report: credential.report, model_id: credential.model_id }
     } else {
+      assertStoryboardCandidateScope(id, sceneIds, input.scenes)
       const legacy = readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature })
       repairTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
       saved = { status: legacy.status, report: legacy.report, model_id: legacy.model_id }
     }
-    validatePlan(input, state, credential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
+    validatePlan(input, state, credential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
     if (saved.status !== 'needs_work') fail('当前草稿没有可用于修复的已核实问题，请先独立复查当前候选', 409)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids)
@@ -902,7 +912,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           return targeted ? composeDirectedShot(shot, scene_direction) : structuredClone(original)
         }),
       })) }).scenes
-      validatePlan({ scenes }, state, credential ? targetDuration : (input.duration_mode === 'reestimate' ? undefined : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0)),
+      validatePlan({ scenes }, state, credential ? targetDuration : undefined,
         input.mode, input.instructions, input.duration_mode)
       const checked = await withModelOperationStage('recheck', () => withDirectorReviewDeadline(controller.signal, signal =>
         generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
@@ -972,6 +982,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       let targetDuration: number | undefined
       let originalTarget: ReturnType<typeof planningTarget>
       if (credential) {
+        if ([...credential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
+          fail('原规划选场与本次候选不一致，不能缩成部分场次保存；请按当前选场重新规划。', 409)
+        }
         const currentTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
           target_duration: credential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
         readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: currentTarget,
@@ -982,11 +995,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       } else {
         // Explicit compatibility for candidates reviewed before target-bound
         // credentials existed. The client cannot mint this evidence itself.
+        assertStoryboardCandidateScope(id, sceneIds, input.scenes)
         readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
           accepted: input.save_only ? ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] : true })
         originalTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
       }
-      validatePlan(input, state, credential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
+      validatePlan(input, state, credential ? targetDuration : undefined, input.mode, input.instructions, input.duration_mode)
       const existing = all<Shot>('SELECT * FROM shots WHERE project_id=? AND deleted_at IS NULL AND superseded_by IS NULL ORDER BY position, id', id), ordered = existing.map(shot => shot.id)
       let design: StoryboardDesign | undefined
       if (input.mode === 'redesign') {
