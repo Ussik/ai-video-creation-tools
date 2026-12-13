@@ -24,6 +24,26 @@ function SourceAnalysisElapsed({ startedAt }: { startedAt?: string }) {
   </small>
 }
 
+const truncationBodyLabels = { partial: '已保留部分正文', empty: '未保留正文', missing: '正文未保存' } as const
+function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNullable<NonNullable<ScriptSourceAnalysis['story_progress']>['pending'][number]>['truncation']> }) {
+  const reason = truncation.reason === 'max_output_tokens' ? '达到输出上限'
+    : truncation.reason === 'length' ? '达到长度上限' : '未记录输出上限原因'
+  const count = truncation.retained_count ? `，已保留 ${truncation.retained_count} 项` : ''
+  const gaps = truncation.gaps.length ? `，待补${truncation.gaps.join('、')}` : ''
+  const estimate = truncation.expected_requests
+    ? truncation.expected_requests.max === 0 ? '没有需要补读的缺口。'
+      : `预计新增 ${truncation.expected_requests.min === truncation.expected_requests.max
+        ? truncation.expected_requests.min
+        : `${truncation.expected_requests.min}–${truncation.expected_requests.max}`} 次请求（上限 ${truncation.expected_requests.max}）`
+    : '预计新增请求次数暂无法确定。'
+  return <>
+    <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
+    <p>{truncation.recovery === 'blocked'
+      ? '不会自动补发；请核对原单或明确开始新的请求。'
+      : `可继续补缺；${estimate}`}</p>
+  </>
+}
+
 const qualityStopLabels = {
   no_progress: '本轮没有产生实质修改或新的有效判断，已停止重复调用模型。',
   uncertain: '部分意见目前无法确定，已保留当前分析和待复核事项。',
@@ -215,7 +235,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
             <div><strong>{item.label}{item.scope_label ? ` · ${item.scope_label}` : ` · 批次 ${index + 1}`}</strong><span>{item.status === 'pending' && item.execution
               ? { running: '处理中', failed: '处理失败', blocked: '等待前置结果' }[item.execution]
               : { saved_response: '已保存完整回答，待校验', truncated: '输出已截断', unknown_response: '请求结果尚未确认', correction_exhausted: '已保存纠正回答，校验未通过', pending: '尚未执行' }[item.status]}</span></div>
-            {item.truncation && <p>已保留 {item.truncation.retained_count} 项{item.truncation.gaps.length ? `，待补${item.truncation.gaps.join('、')}` : ''}</p>}
+            {item.truncation && <SourceTruncationHint truncation={item.truncation} />}
             {item.execution === 'failed' && item.message && <p>{item.message}</p>}
           </div>)}
         </section>}

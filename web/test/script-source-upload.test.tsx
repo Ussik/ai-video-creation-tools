@@ -779,6 +779,41 @@ test('analysis default status has one current phase, one plain reason and one wo
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
+test('truncation details distinguish retained body, recovery availability and bounded request estimates', async () => {
+  const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
+    story_progress: { completed: 0, total: 3, pending: [
+      { key: 'overview', label: '全剧概览与结局', status: 'truncated', truncation: { reason: 'max_output_tokens', body: 'partial',
+        retained_count: 2, gaps: ['结局'], recovery: 'available', expected_requests: { min: 1, max: 1 } } },
+      { key: 'timeline:0', label: '事件与因果', scope_label: '批次 1', status: 'truncated',
+        truncation: { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['第一集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } },
+      { key: 'characters:0', label: '人物与身份', scope_label: '批次 1', status: 'truncated',
+        truncation: { body: 'missing', retained_count: 0, gaps: ['剩余章节'] } },
+      { key: 'threads:0', label: '伏笔与回收', scope_label: '批次 1', status: 'saved_response' },
+    ] } }
+  try {
+    await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }}
+      starting={false} unavailable={false} pollError={false} onStart={() => {}} /></MantineProvider>))
+    await act(() => [...container.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '技术详情')!.click())
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+    const detail = (key: string) => [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes(key))!
+    const overview = detail('全剧概览与结局')
+    assert.match(overview.textContent!, /达到输出上限；已保留部分正文，已保留 2 项，待补结局/)
+    assert.match(overview.textContent!, /可继续补缺；预计新增 1 次请求（上限 1）/)
+    const timeline = detail('事件与因果')
+    assert.match(timeline.textContent!, /未保留正文/)
+    assert.match(timeline.textContent!, /不会自动补发；请核对原单或明确开始新的请求/)
+    assert.doesNotMatch(timeline.textContent!, /预计新增/)
+    const unknown = detail('人物与身份')
+    assert.match(unknown.textContent!, /未记录输出上限原因；正文未保存，待补剩余章节/)
+    assert.match(unknown.textContent!, /可继续补缺；预计新增请求次数暂无法确定/)
+    const threads = detail('伏笔与回收')
+    assert.match(threads.textContent!, /已保存完整回答，待校验/)
+    assert.doesNotMatch(threads.textContent!, /输出已截断/)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
 test('exhausted format answers and unknown requests show distinct concise reasons without inventing a local repair action', async () => {
   const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)

@@ -3,6 +3,7 @@ import { isStructuredOutputError } from '../generation/model-output.js'
 import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
+import { sourceStoryRetainedBody } from '@video-studio/shared/script/script-source-request-recovery'
 export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
@@ -26,7 +27,11 @@ export function sourceStoryTaskResponseFact(task: StoryTask) {
   const retained = task.result === undefined && (responses.some(fact => fact.truncated) ||
     !!task.overview_progress || !!task.list_progress?.replies?.length)
   const saved = retained || responses.some(fact => fact.saved)
-  const truncated = retained && !initial_unknown && !correction_unknown
+  // Progress alone is not proof of an output limit: a crash or a rejected
+  // business response can leave the same structures behind. Only the exact
+  // persisted output-limit checkpoint may become "truncated".
+  const truncated = task.result === undefined && responses.some(fact => fact.truncated) &&
+    !initial_unknown && !correction_unknown
   return { saved, initial_unknown, correction_unknown,
     response: initial_unknown || correction_unknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const,
     ...(truncated ? { truncated: true as const } : {}) }
@@ -75,12 +80,7 @@ export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAn
       const dependencyMessage = task.execution?.status === 'blocked' ? task.execution.message : dependencyBlocked
         ? '前置人物发现尚未完成，本批尚未派发；前置结果可用后继续处理' : undefined
       return { key: task.key, label: labels[task.key.split(':')[0]!] || '全剧整合', status,
-        ...(fact.truncated ? { truncation: {
-          reason: cp?.truncation?.reason, body: cp?.truncation?.body ?? 'partial' as const,
-          retained_count: task.list_progress?.items.length ?? (Object.keys(task.overview_progress?.retained || {}).length +
-            (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0)),
-          gaps: task.overview_progress?.gaps ?? (task.key === 'overview' ? ['概览待核对'] : ['剩余章节']),
-        } } : {}),
+        ...(fact.truncated ? { truncation: truncationDetail(state, task) } : {}),
         ...(batch ? { scope_label: `批次 ${Number(batch[1]) + 1}` } : {}),
         ...(task.execution?.status === 'running' ? { execution: 'running' as const }
           : task.execution?.status === 'failed' || task.failure ? { execution: 'failed' as const }
@@ -111,6 +111,29 @@ function isCharacterCoverageRetry(item: NonNullable<ScriptSourceAnalysis['story_
 function retainedBodies(task: StoryTask) {
   return [task.output_candidate?.checkpoint, ...Object.values(task.list_progress?.windows || {}),
     ...Object.values(task.overview_progress?.windows || {})].flatMap(cp => cp?.truncation?.body ? [cp.truncation.body] : [])
+}
+
+/** Derive the public truncation summary from the checkpoint that actually
+ * carries the output-limit evidence. Progress structures alone never qualify. */
+function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
+  const limit = sourceStoryTaskCheckpoints(task).map(({ checkpoint }) => checkpoint)
+    .find(checkpoint => checkpoint?.output_limit === true)
+  const overview = task.key === 'overview'
+  const stopped = !!(overview ? task.overview_progress?.stopped : task.list_progress?.stopped)
+  const sectionIds = task.list_progress?.section_ids
+  const remaining = sectionIds ? sectionIds.slice((task.list_progress?.cursor ?? -1) + 1) : []
+  const gaps = overview ? task.overview_progress?.gaps ?? ['未完成的概览字段']
+    : sectionIds ? remaining.map(id => state.sections[id]?.title?.trim() || `第 ${id + 1} 节`) : ['剩余章节']
+  const retained_count = task.list_progress?.items.length ??
+    (Object.keys(task.overview_progress?.retained || {}).length +
+      (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
+  const expected_requests = stopped ? { min: 0, max: 0 }
+    : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
+      max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
+      : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
+  return { reason: limit?.truncation?.reason, body: sourceStoryRetainedBody(limit), retained_count, gaps,
+    recovery: stopped ? 'blocked' as const : 'available' as const,
+    ...(expected_requests ? { expected_requests } : {}) }
 }
 
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {

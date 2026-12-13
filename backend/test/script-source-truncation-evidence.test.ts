@@ -76,7 +76,8 @@ test('a 24-section overview that only spends reasoning is consumed once and neve
   assert.equal(task.overview_progress?.stopped, true)
   assert.equal(sourceStoryProgress(state)?.pending[0]?.status, 'truncated')
   assert.deepEqual(sourceStoryProgress(state)?.pending[0]?.truncation,
-    { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'] })
+    { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
+      gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } })
   assert.equal(sourceStoryResume(state)?.available, false)
   assert.equal(sourceStoryResume(state)?.action, 'blocked')
   assert.match(String(sourceStoryResume(state)?.message), /没有留下可校验正文/)
@@ -162,6 +163,74 @@ test('a legacy retained body without truncation metadata still resumes only its 
   assert.equal(story.summary, '钟声引发调查。')
   assert.equal(story.settings?.[0]?.description, '钟声')
   assert.deepEqual(story.ending, { summary: '众人回家。', section_ids: [3] })
+})
+
+test('progress structures alone never claim an output truncation', () => {
+  const input_hash = 'a'.repeat(64)
+  const state: ScriptSourceAnalysis = { id: 'statuses', source_version: 'v', model_id: 'm', status: 'failed', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, error: null, updated_at: 'now',
+    sections: [{ offset: 0, length: 1, title: '第一集', episode_number: 1, summary: '开场', characters: [], events: [] },
+      { offset: 1, length: 1, title: '第二集', episode_number: 2, summary: '继续', characters: [], events: [] }],
+    story_work: { input_hash: 'work', tasks: [
+      { key: 'overview', output_candidate: { context_hash: 'overview', checkpoint: { input_hash,
+        initial_started: { input_hash, intent_id: 'pending' } } } },
+      { key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash, raw: '{"timeline":[]}' } },
+        failure: { message: '条目缺少证据', code: 'model_business_validation' }, execution: { status: 'failed' } },
+    ] } }
+  let progress = sourceStoryProgress(state)!
+  assert.equal(progress.pending.find(item => item.key === 'overview')?.status, 'unknown_response')
+  assert.equal(progress.pending.find(item => item.key === 'overview')?.truncation, undefined)
+  assert.equal(progress.pending.find(item => item.key === 'timeline:0')?.status, 'saved_response')
+  assert.equal(progress.pending.find(item => item.key === 'timeline:0')?.truncation, undefined)
+
+  state.story_work!.tasks.push({ key: 'threads:0', overview_progress: { input_hash, retained: { summary: '已核对摘要' },
+    windows: {}, gaps: ['结局'] } })
+  progress = sourceStoryProgress(state)!
+  assert.equal(progress.pending.find(item => item.key === 'threads:0')?.status, 'saved_response')
+  assert.equal(progress.pending.find(item => item.key === 'threads:0')?.truncation, undefined)
+
+  state.story_work!.tasks.push({ key: 'uncertainties:0', list_progress: { items: [], cursor: -1,
+    replies: [{ section_ids: [0], raw: '{"uncertainties":[]}' }] } })
+  progress = sourceStoryProgress(state)!
+  assert.equal(progress.pending.find(item => item.key === 'uncertainties:0')?.status, 'saved_response')
+  assert.equal(progress.pending.find(item => item.key === 'uncertainties:0')?.truncation, undefined)
+})
+
+test('explicit partial and empty limits expose body, gaps, recovery and bounded estimates', () => {
+  const input_hash = 'a'.repeat(64)
+  const state: ScriptSourceAnalysis = { id: 'limits', source_version: 'v', model_id: 'm', status: 'failed', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, error: null, updated_at: 'now',
+    sections: [{ offset: 0, length: 1, title: '第一集', episode_number: 1, summary: '开场', characters: [], events: [] },
+      { offset: 1, length: 1, title: '第二集', episode_number: 2, summary: '继续', characters: [], events: [] }],
+    story_work: { input_hash: 'work', tasks: [
+      { key: 'overview', output_candidate: { context_hash: 'overview', checkpoint: { input_hash, output_limit: true, raw: '{"summary":"保留","ending":{"summary":"半句',
+        truncation: { input_hash, reason: 'max_output_tokens', body: 'partial' } } },
+        overview_progress: { input_hash, retained: { summary: '保留' }, windows: {}, gaps: ['结局', '覆盖章节'] } },
+      { key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash, output_limit: true, raw: '{"timeline":[',
+        truncation: { input_hash, reason: 'length', body: 'partial' } } },
+        list_progress: { items: [{ summary: '已闭合' }], cursor: 0, section_ids: [0, 1],
+          replies: [{ section_ids: [0], raw: '{"timeline":[{"summary":"已闭合","section_ids":[0],"primary_section_id":0}]}' }] } },
+      { key: 'threads:0', output_candidate: { context_hash: 'threads', checkpoint: { input_hash, output_limit: true, raw: '',
+        truncation: { input_hash, reason: 'max_output_tokens', body: 'empty', usage: { output_tokens: 8192, reasoning_tokens: 8192 } } } },
+        list_progress: { items: [], cursor: -1, stopped: 'empty', section_ids: [0, 1], replies: [] } },
+    ] } }
+  const pending = sourceStoryProgress(state)!.pending
+  const overview = pending.find(item => item.key === 'overview')!
+  assert.equal(overview.status, 'truncated')
+  assert.deepEqual(overview.truncation, { reason: 'max_output_tokens', body: 'partial', retained_count: 1,
+    gaps: ['结局', '覆盖章节'], recovery: 'available', expected_requests: { min: 2, max: 2 } })
+  delete state.story_work!.tasks[0]!.overview_progress
+  const recoveredOverview = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.deepEqual(recoveredOverview.truncation, { reason: 'max_output_tokens', body: 'partial', retained_count: 0,
+    gaps: ['未完成的概览字段'], recovery: 'available', expected_requests: { min: 1, max: 4 } })
+  const timeline = pending.find(item => item.key === 'timeline:0')!
+  assert.equal(timeline.status, 'truncated')
+  assert.deepEqual(timeline.truncation, { reason: 'length', body: 'partial', retained_count: 1,
+    gaps: ['第二集'], recovery: 'available', expected_requests: { min: 1, max: 2 } })
+  const threads = pending.find(item => item.key === 'threads:0')!
+  assert.equal(threads.status, 'truncated')
+  assert.deepEqual(threads.truncation, { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
+    gaps: ['第一集', '第二集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } })
 })
 
 test('a retained body keeps verified overview fields while requesting the remaining gap', async () => {

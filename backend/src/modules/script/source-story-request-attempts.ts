@@ -2,20 +2,6 @@ import { db } from '../../infrastructure/database/db.js'
 import { z } from 'zod'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 
-type RetainedStoryCheckpoint = { raw?: string; truncation?: { body: 'partial' | 'missing' | 'empty' } }
-
-/** Completed output is consumed either way, but only retained text can prove
- * that a targeted follow-up has a real gap to fill. */
-export function sourceStoryRetainedBody(checkpoint?: RetainedStoryCheckpoint): 'partial' | 'missing' | 'empty' {
-  if (!checkpoint) return 'missing'
-  if (checkpoint.truncation?.body) return checkpoint.truncation.body
-  return typeof checkpoint.raw === 'string' && checkpoint.raw.trim() ? 'partial' : 'empty'
-}
-
-export function usableSourceStoryBody(checkpoint?: RetainedStoryCheckpoint): boolean {
-  return sourceStoryRetainedBody(checkpoint) === 'partial' && !!checkpoint?.raw?.trim()
-}
-
 export function isSourceStoryPartContract(name?: string): boolean {
   return /^script_source_story_(overview|characters|characters_merge|timeline|threads|uncertainties|fact_verify|fact_supplement)(?:_page)?(?:_(?:structure|local)_repair)?$/.test(name || '')
 }

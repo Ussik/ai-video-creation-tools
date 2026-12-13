@@ -3,7 +3,7 @@ import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@vi
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
 import { currentModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
 import { recoverClosedSourceFields } from './script-streamed-units.js'
-import { sourceStoryRetainedBody, usableSourceStoryBody } from './source-story-request-attempts.js'
+import { sourceStoryRetainedBody, usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
 
 type Task = NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]
 type Progress = NonNullable<Task['overview_progress']>

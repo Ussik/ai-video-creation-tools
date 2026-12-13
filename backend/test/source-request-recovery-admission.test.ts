@@ -16,6 +16,7 @@ const { sourceRequestRecoveryDetails, admitSourceRequestRecovery, preparedSource
 const { initSourceModelAdmission, recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { TextOutputLimitError } = await import('../src/infrastructure/providers/text-errors.js')
+const { backgroundTextResponse } = await import('../src/infrastructure/providers/text-background.js')
 const { withStructuredDispatchIntent } = await import('../src/modules/generation/model-request-admission.js')
 const { generateStructuredOutput } = await import('../src/modules/generation/model-output.js')
 const { withModelRequestContext, modelTaskPolicies } = await import('../src/modules/generation/model-task-policy.js')
@@ -344,6 +345,66 @@ test('historical overview distinguishes missing and empty bodies and preserves u
     assert.ok(threads!.output_candidate!.checkpoint.initial_started)
     assert.equal(result.reconciliation.checkpoint_unknown, true)
   }
+})
+
+test('background response rows and response_key are reconstructed without attributing other responses', async t => {
+  let reply = '', responseId = 'resp_bg_limit', fetches = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetches++
+    return Response.json({ id: responseId, status: 'completed', output_text: reply })
+  })
+  const make = async (kind: 'limit' | 'completed', targeted = false) => {
+    const f = fixture(), state = f.load().state
+    db.prepare('DELETE FROM source_model_requests WHERE project_id=?').run(f.id)
+    delete state.story
+    state.phase = 'synthesis'
+    const input_hash = 'b'.repeat(64), intent_id = 'background-' + f.id
+    const checkpoint = { input_hash, initial_started: { input_hash, intent_id } }
+    state.story_work = { input_hash, tasks: [{ key: 'overview', output_candidate: { context_hash: input_hash, checkpoint } }] }
+    db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), f.id)
+    const controller = new AbortController()
+    const provider = async (_project: string, _model: string, prompt: string, _contract: unknown, requestSignal: AbortSignal) => {
+      const response = await backgroundTextResponse('https://fixture.invalid/responses', { model: 'fixture', input: prompt }, {},
+        requestSignal, value => value, () => {})
+      const payload = await response.json() as { output_text: string }
+      if (kind === 'limit') throw new TextOutputLimitError(payload.output_text, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+      return payload.output_text
+    }
+    const adapter = sourceModelRecovery(f.id, state.id, sourceAnalysisRequestIdentity(state), provider)
+    const intent = { intent_id, input_hash, initial_input_hash: input_hash, phase: 'initial' as const }
+    const args = [f.id, state.model_id, '后台概览', { name: 'script_source_story_overview', schema: {} }, controller.signal] as const
+    const run = (work: () => Promise<unknown>) => withModelRequestContext({ policy: modelTaskPolicies.generation,
+      resultDetails: { task_key: 'overview', ...(targeted ? { request_category: 'targeted' as const } : {}) } },
+    () => withStructuredDispatchIntent(intent, work))
+    if (kind === 'limit') await assert.rejects(run(() => adapter(...args)), TextOutputLimitError)
+    else await run(() => adapter(...args))
+    const row = f.oldRow() as { scope: string; response_key: string | null }
+    assert.ok(row.response_key)
+    const responses = () => db.prepare('SELECT * FROM source_model_responses WHERE project_id=? AND scope=?')
+      .all(f.id, row.scope) as Array<{ scope: string; response_key: string; payload: string }>
+    assert.equal(responses().length, 1)
+    return { ...f, row, responses, read: () => run(() => adapter.readCompleted!(...args)) }
+  }
+
+  reply = '{"summary":"后台摘要","ending":{"summary":"半句'
+  const limited = await make('limit')
+  assert.equal(limited.details().reconciliation.status, 'truncated')
+  await assert.rejects(limited.read(), TextOutputLimitError)
+  assert.equal(limited.details().reconciliation.status, 'truncated')
+
+  reply = '{"summary":"后台完成"}'; responseId = 'resp_bg_done'
+  const completed = await make('completed', true)
+  assert.equal(await completed.read(), reply)
+
+  reply = '{"summary":"后台摘要","ending":{"summary":"半句'; responseId = 'resp_bg_limit_extra'
+  const conflict = await make('limit')
+  db.prepare('INSERT INTO source_model_responses (project_id,scope,response_key,payload) VALUES (?,?,?,?)')
+    .run(conflict.id, conflict.row.scope, 'other-background', '{"state":"accepted","id":"resp_other"}')
+  const before = conflict.responses()
+  await assert.rejects(conflict.read(), (error: unknown) => (error as { code?: string }).code === 'source_request_unknown')
+  assert.deepEqual(conflict.responses(), before)
+  assert.notEqual(conflict.details().reconciliation.status, 'truncated')
+  assert.equal(fetches, 3)
 })
 
 test('overview gap replay checks the actual child dispatch and preserves missing-body evidence', async () => {

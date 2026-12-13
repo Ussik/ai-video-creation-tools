@@ -22,6 +22,18 @@ export function sourceCheckpointResponseFact(checkpoint?: ScriptSourcePartOutput
     ...(truncated ? { truncated: true as const } : {}) }
 }
 
+/** Completed output is consumed either way, but only retained text can prove
+ * that a targeted follow-up has a real gap to fill. */
+export function sourceStoryRetainedBody(checkpoint?: Pick<ScriptSourcePartOutputCheckpoint, 'raw' | 'truncation'>): 'partial' | 'missing' | 'empty' {
+  if (!checkpoint) return 'missing'
+  if (checkpoint.truncation?.body) return checkpoint.truncation.body
+  return typeof checkpoint.raw === 'string' && checkpoint.raw.trim() ? 'partial' : 'empty'
+}
+
+export function usableSourceStoryBody(checkpoint?: Pick<ScriptSourcePartOutputCheckpoint, 'raw' | 'truncation'>): boolean {
+  return sourceStoryRetainedBody(checkpoint) === 'partial' && !!checkpoint?.raw?.trim()
+}
+
 export type SourceRequestReconciliation = {
   version: 1
   status: 'saved_response' | 'trusted_not_sent' | 'unknown_response' | 'no_pending_request' | 'inconsistent' | 'truncated'

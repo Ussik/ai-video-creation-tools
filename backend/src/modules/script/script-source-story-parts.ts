@@ -31,7 +31,7 @@ import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStory
 import { isStoryListKind, readClosedStoryItems, shrinkStoryWindow, storyListCursor, type StoryListKind } from './script-source-story-list-cursor.js'
 import { continueSourceOverview } from './script-source-overview-recovery.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
-import { usableSourceStoryBody } from './source-story-request-attempts.js'
+import { usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
   analysisRunMatchesSource,
@@ -1009,6 +1009,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             if (!batch.length || !isStoryListKind(task.kind)) throw emptyStop()
             const kind: StoryListKind = task.kind
             const progress = saved.list_progress ??= { items: [], cursor: -1, replies: [] }
+            progress.section_ids ??= [...batch]
             if (progress.stopped === 'identity') throw scopeStop()
             if (progress.stopped === 'empty') throw emptyStop()
             const held = saved.output_candidate?.checkpoint

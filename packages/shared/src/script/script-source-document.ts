@@ -57,6 +57,8 @@ export type ScriptSourceStoryListProgress = {
   items: unknown[]
   /** Index into the original batch. -1 means nothing in that batch is committed yet. */
   cursor: number
+  /** Exact original section batch, retained only to describe the remaining gap. */
+  section_ids?: number[]
   replies: Array<{ section_ids: number[]; raw: string; complete?: true }>
   windows?: Record<string, ScriptSourcePartOutputCheckpoint>
   consumed?: string[]
@@ -214,7 +216,11 @@ export type ScriptSourceAnalysis = {
   event_progress?: { confirmed: number; pending: number; unresolved: number; contradicted: number }
   story_progress?: { completed: number; total: number; can_retry?: boolean; retryable_keys?: string[]; protected_keys?: string[]; pending: Array<{ key: string; label: string;
     status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending' | 'truncated'; scope_label?: string; message?: string;
-    truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[] }
+    truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[];
+      /** Whether a continuation can still fill the recorded gap automatically. */
+      recovery?: 'available' | 'blocked'
+      /** Bounded request estimate; absent means the exact count cannot be determined. */
+      expected_requests?: { min: number; max: number } }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

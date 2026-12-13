@@ -77,11 +77,37 @@ export function verifiedStoryDelivery(projectId: string, query: StoryDispatchQue
   const stamp = epoch ? epoch.consumed_at : link?.source_updated_at
   const local = epoch ? epoch.local_request_id : link?.local_request_id
   if (!local || !stamp || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(local)) return
-  const version = hash([event, snapshot, attempt])
+  // The background layer persists a `creating` marker before the provider POST
+  // and later rewrites the same request row to `accepted`. Its response key may
+  // be part of the dispatch binding, or may be learned only after the response.
+  // Try only these exact reconstructions; any other added or changed response
+  // row remains a conflict instead of being attributed to this attempt.
+  const responseScope = epoch ? scope + ':epoch:' + epoch.id : scope
+  const responseKey = epoch ? epoch.response_key : row.response_key
   if (epoch) epoch.upstream_request_id = null
   else link!.upstream_request_id = null
   Object.assign(row, { state: 'dispatched', delivery: 'unknown', result: null, updated_at: stamp })
-  if (hash(snapshot) !== event.ledger_binding) return
+  type SnapshotResponse = { scope: string; response_key: string; payload: string }
+  const normalized = structuredClone(snapshot) as typeof snapshot
+  const target = (epoch ? (normalized.epochs as SourceRecoveryEpoch[]).at(-1)! : normalized.base as SourceRequestRow)
+  target.response_key = null
+  normalized.responses = (normalized.responses as SnapshotResponse[])
+    .filter(item => !responseKey || item.scope !== responseScope || item.response_key !== responseKey)
+  const variants: Array<typeof snapshot> = []
+  if (responseKey) {
+    for (const keepRow of [false, true]) for (const keepKey of [false, true]) {
+      const candidate = structuredClone(normalized) as typeof snapshot
+      const candidateTarget = (epoch ? (candidate.epochs as SourceRecoveryEpoch[]).at(-1)! : candidate.base as SourceRequestRow)
+      candidateTarget.response_key = keepKey ? responseKey : null
+      if (keepRow) candidate.responses = [...(candidate.responses as SnapshotResponse[]),
+        { scope: responseScope, response_key: responseKey, payload: '{"state":"creating"}' }]
+        .sort((left, right) => left.scope.localeCompare(right.scope) || left.response_key.localeCompare(right.response_key))
+      variants.push(candidate)
+    }
+  } else variants.push(normalized)
+  const reconstructed = variants.find(candidate => hash(candidate) === event.ledger_binding)
+  if (!reconstructed) return
+  const version = hash([event, reconstructed, attempt])
   return { state, result, version, dispatch: { run_id: row.run_id, request_key: key, local_request_id: local,
     ...(epoch ? { epoch_id: epoch.id } : {}) } }
 }
