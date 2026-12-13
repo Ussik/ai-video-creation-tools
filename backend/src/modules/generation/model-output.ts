@@ -431,13 +431,33 @@ function pendingInitialDelivery(): Error {
     statusCode: 409, code: 'structured_initial_delivery_pending', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
   })
 }
-const storyListOutputContracts = new Set(['script_source_story_timeline', 'script_source_story_threads', 'script_source_story_uncertainties'])
+const storyOutputContracts = new Set(['script_source_story_overview', 'script_source_story_timeline', 'script_source_story_threads', 'script_source_story_uncertainties'])
 /** Provider finished and the text is in hand, but the output budget cut it off. */
 function retainCompletedTruncation(name: string, error: unknown): error is TextOutputLimitError {
-  return storyListOutputContracts.has(name) && error instanceof TextOutputLimitError && error.delivery === 'completed'
-    && error.outputLimitKind === 'text' && error.partialText.trim().length > 0
+  return storyOutputContracts.has(name) && error instanceof TextOutputLimitError && error.delivery === 'completed'
+    && ['max_output_tokens', 'length'].includes(error.reason)
 }
-function keepTruncatedBody(checkpoint: StructuredOutputCheckpoint, error: TextOutputLimitError) {
+type LimitDispatch = NonNullable<NonNullable<StructuredOutputCheckpoint['truncation']>['dispatch']>
+// Only the local adapter can attach a journal identity to a provider error.
+const limitEvidence = new WeakMap<TextOutputLimitError, { intent: StructuredDispatchIntent; dispatch: LimitDispatch; missing: boolean }>()
+export function bindTruncatedDelivery(error: TextOutputLimitError, intent: StructuredDispatchIntent, dispatch: LimitDispatch, missing = false) {
+  limitEvidence.set(error, { intent, dispatch, missing })
+  return error
+}
+export function keepTruncatedBody(checkpoint: StructuredOutputCheckpoint, error: TextOutputLimitError,
+  dispatch?: LimitDispatch, missing = false) {
+  const evidence = limitEvidence.get(error)
+  if (evidence) {
+    if (evidence.intent.phase !== 'initial' || evidence.intent.intent_id !== checkpoint.initial_started?.intent_id ||
+      evidence.intent.input_hash !== checkpoint.input_hash || evidence.intent.initial_input_hash !== checkpoint.input_hash) throw pendingInitialDelivery()
+    dispatch = evidence.dispatch
+    missing = evidence.missing
+  }
+  checkpoint.truncation = {
+    input_hash: checkpoint.input_hash!, intent_id: checkpoint.initial_started?.intent_id,
+    reason: error.reason, body: missing ? 'missing' : error.partialText.trim() ? 'partial' : 'empty',
+    usage: error.usage, output_limit: error.outputLimit, dispatch,
+  }
   checkpoint.raw = error.partialText
   checkpoint.original_raw ??= error.partialText
   checkpoint.output_limit = true
@@ -466,12 +486,17 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
     try { options.persistCheckpoint?.() }
     catch (cause) { throw Object.assign(new Error('结构输出检查点保存失败', { cause }), { statusCode: 500 }) }
   }
+  if (checkpoint?.initial_started && storyOutputContracts.has(name) && options.preserveInputIdentity &&
+    (!checkpoint.initial_started.intent_id || checkpoint.input_hash !== inputHash || checkpoint.initial_started.input_hash !== inputHash)) {
+    throw pendingInitialDelivery()
+  }
   if (checkpoint && checkpoint.input_hash && checkpoint.input_hash !== inputHash && options.preserveInputIdentity) {
     throw Object.assign(new Error('已保存目录与当前契约身份不匹配；原回答和请求保护已保留，不能因升级重新派发'), {
       statusCode: 409, code: 'structured_checkpoint_identity_mismatch', failure_stage: 'recovery', retryable: false,
     })
   }
   if (checkpoint && checkpoint.input_hash !== inputHash) {
+    delete checkpoint.output_limit; delete checkpoint.truncation
     checkpoint.input_hash = inputHash; delete checkpoint.raw; delete checkpoint.original_raw; delete checkpoint.correction; delete checkpoint.correction_started; delete checkpoint.initial_started; delete checkpoint.local_repair; delete checkpoint.correction_request; delete checkpoint.syntax_repair; delete checkpoint.structural_repair
     persistCheckpoint()
   }
@@ -488,6 +513,11 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       text = frozen.prompt; requestContract = frozen.contract
     }
     const key = correction ? fingerprint([text, requestContract]) : inputHash
+    if (!correction && checkpoint?.output_limit && storyOutputContracts.has(name)) {
+      if (checkpoint.initial_started || checkpoint.truncation && checkpoint.truncation.input_hash !== inputHash) throw pendingInitialDelivery()
+      const limit = checkpoint.truncation
+      throw new TextOutputLimitError(checkpoint.raw ?? '', limit?.reason ?? 'length', limit?.usage, limit?.output_limit)
+    }
     if (checkpoint && !correction && checkpoint.raw !== undefined) { reusedOutput = true; return checkpoint.raw }
     if (checkpoint?.correction && checkpoint.correction.input_hash === key) { reusedOutput = true; return checkpoint.correction.raw }
     // Delivery guards precede budget admission. Never reinterpret an existing
@@ -503,9 +533,13 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       if (checkpoint.initial_started) {
         // Unknown delivery is not a fresh purchase. Replay a stored completion first.
         let replayed: string | undefined
-        try { replayed = await readSettledStructuredOutput(generate, text, requestContract) }
+        const initial = checkpoint.initial_started
+        if (storyOutputContracts.has(name) && (!initial.intent_id || initial.input_hash !== inputHash)) throw pendingInitialDelivery()
+        try { replayed = await withStructuredDispatchIntent(initial.intent_id ? {
+          intent_id: initial.intent_id, input_hash: initial.input_hash, initial_input_hash: inputHash!, phase: 'initial',
+        } : undefined, () => readSettledStructuredOutput(generate, text, requestContract)) }
         catch (error) {
-          if (retainCompletedTruncation(name, error)) {
+          if (retainCompletedTruncation(name, error) && limitEvidence.has(error) && checkpoint.initial_started === initial && !modelStepSignal(options.signal)?.aborted) {
             keepTruncatedBody(checkpoint, error)
             persistCheckpoint()
           }
@@ -546,6 +580,14 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       const localDenied = isLocalModelAdmissionDenied(error, intent)
       const providerNotSent = delivery === 'not_sent' && !structuredDispatchMayHaveSent(intent)
       const activeMarker = correction ? checkpoint?.correction_started : checkpoint?.initial_started
+      if (checkpoint && !correction && retainCompletedTruncation(name, error)) {
+        modelStepSignal(options.signal)?.throwIfAborted()
+        if (options.completedOnly && (!intent || !limitEvidence.has(error))) throw pendingInitialDelivery()
+        if (activeMarker !== marker || checkpoint.input_hash !== inputHash || marker && marker.input_hash !== inputHash) throw pendingInitialDelivery()
+        keepTruncatedBody(checkpoint, error)
+        persistCheckpoint()
+        throw error
+      }
       if (checkpoint && options.completedOnly && intent && error instanceof SettledOutputReplayMiss &&
         activeMarker?.intent_id === intent.intent_id) {
         if (correction) delete checkpoint.correction_started
@@ -556,7 +598,7 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
         activeMarker?.intent_id === intent.intent_id && activeMarker.input_hash === intent.input_hash)
       let replayed: string | undefined
       if (!options.completedOnly && !correction && unknownStructuredDelivery(error)) {
-        try { replayed = await readSettledStructuredOutput(generate, text, requestContract) }
+        try { replayed = await withStructuredDispatchIntent(intent, () => readSettledStructuredOutput(generate, text, requestContract)) }
         catch (replayError) {
           finishRecovery?.()
           throw replayError
@@ -565,11 +607,6 @@ async function structuredOutput<T>(name: string, schema: z.ZodType<T>, generate:
       if (replayed !== undefined) value = replayed
       else {
         finishRecovery?.()
-        if (checkpoint && sameAttempt && !correction && retainCompletedTruncation(name, error)) {
-          keepTruncatedBody(checkpoint, error)
-          persistCheckpoint()
-          throw error
-        }
         const producedText = error instanceof TextProviderError && modelCallProducedText(error)
         const terminatedBeforeText = error instanceof TextProviderError && (error.responseTerminated || error.delivery === 'completed') && !producedText
         const terminatedCorrection = options.resumeTerminatedCorrection && error instanceof TextProviderError &&

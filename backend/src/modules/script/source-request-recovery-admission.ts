@@ -13,6 +13,9 @@ import { sourceAnalysisRecoveryCheckpoint, sourceAnalysisRecoveryCheckpoints, so
 import { sourceModelAdmissionFact, applyTrustedNotSentToCheckpoint } from './source-model-recovery.js'
 import { prepareSourceQualityNextRound } from './script-source-ordinary-dispatch.js'
 import { hasUsableSourceQuality } from './script-source-quality.js'
+import { verifiedStoryTruncation } from './source-model-admission.js'
+import { sourceAnalysisRequestIdentity } from './script-source-identity.js'
+import { keepTruncatedBody } from '../generation/model-output.js'
 
 export type SourceRecoveryAnalysis = ScriptSourceAnalysis & { budget_steps?: Record<string, unknown> }
 export type SourceRecoveryContext = { document: Omit<ScriptSourceDocument, 'analysis'>; state: SourceRecoveryAnalysis; configuration_hash: string; local_active: boolean }
@@ -30,10 +33,35 @@ function binding(context: Context) {
     model_id: context.state.model_id, configuration_hash: context.configuration_hash,
     source_digest: sourceRecoveryDigest(context.document.content), feedback_digest: sourceRecoveryDigest(sourceFeedbackIdentity(context.state) ?? null) }
 }
+/** Only applied to a read projection or the transaction's private snapshot. */
+function reconcileStoryLimits(projectId: string, state: Analysis) {
+  const checkpoints = sourceAnalysisRecoveryCheckpoints(state)
+  const identity = sourceAnalysisRequestIdentity(state)
+  const scope = sourceRecoveryDigest(state.controlled_recovery
+    ? { identity, controlled_recovery: state.controlled_recovery.authorization_id } : identity)
+  const runs = [state.id, ...(state.story_response_run_ids || [])]
+  const proofs = checkpoints.flatMap(({ checkpoint: cp, story_task_key: taskKey, phase }) => {
+    const marker = cp?.initial_started
+    if (!cp || !taskKey || !/^(overview|(timeline|threads|uncertainties):\d+)$/.test(taskKey) ||
+      phase !== 'initial' || !marker?.intent_id || cp.input_hash !== marker.input_hash ||
+      cp.raw !== undefined || cp.original_raw !== undefined || cp.output_limit || cp.truncation ||
+      cp.correction_request || cp.correction_started || cp.correction ||
+      checkpoints.filter(item => item.checkpoint?.initial_started?.intent_id === marker.intent_id).length !== 1) return []
+    const proof = verifiedStoryTruncation(projectId, { scope, runs, taskKey,
+      intent: { intent_id: marker.intent_id, input_hash: marker.input_hash, initial_input_hash: cp.input_hash, phase } })
+    return proof ? [{ cp, proof }] : []
+  })
+  return proofs.map(({ cp, proof }) => {
+    keepTruncatedBody(cp, proof.error, proof.dispatch, proof.missing)
+    return { version: proof.version, dispatch: proof.dispatch }
+  })
+}
 function reconciliation(projectId: string, context: Context, blockers: ReturnType<typeof sourceRequestBlockers>) {
   const selected = sourceAnalysisRecoveryCheckpoint(context.state), checkpoints = sourceAnalysisRecoveryCheckpoints(context.state)
   const responses = checkpoints.map(item => sourceCheckpointResponseFact(item.checkpoint))
-  const saved = responses.some(item => item.saved), safeSaved = responses.some(item => item.response === 'saved_response')
+  const truncated = responses.some(item => item.truncated)
+  const saved = responses.some(item => item.saved && !item.truncated)
+  const safeSaved = responses.some(item => item.response === 'saved_response' && !item.truncated)
   const admissionFor = ({ checkpoint, phase, binding }: typeof selected) => {
     const marker = phase === 'correction' ? checkpoint?.correction_started : checkpoint?.initial_started
     return marker ? sourceModelAdmissionFact(projectId, { run_ids: [context.state.id, ...(context.state.story_response_run_ids || [])],
@@ -42,7 +70,7 @@ function reconciliation(projectId: string, context: Context, blockers: ReturnTyp
   const admission = admissionFor(selected)
   const completedStoryAttempt = checkpoints.some(item => item.story_task_key && admissionFor(item)?.verdict === 'completed')
   const unknown = responses.some(item => item.initial_unknown || item.correction_unknown) ||
-    !saved && sourceAnalysisResume(context.state).action === 'reconcile_request'
+    !saved && !truncated && sourceAnalysisResume(context.state).action === 'reconcile_request'
   const base = { version: 1 as const, saved_response: saved || completedStoryAttempt, checkpoint_unknown: unknown, ledger_unknown: blockers.length,
     can_reconcile: !context.local_active && ['failed', 'paused'].includes(context.state.status) &&
       context.state.configuration_hash === context.configuration_hash }
@@ -50,6 +78,8 @@ function reconciliation(projectId: string, context: Context, blockers: ReturnTyp
   if (unknown && admission?.verdict === 'trusted_not_sent') facts = { ...base, status: 'trusted_not_sent',
     next: saved || completedStoryAttempt ? 'local_revalidate' : 'explicit_continue',
     message: '有精确绑定本次尝试的派发前拒绝证据，可在本地纠正未发送标记；本次操作不会调用模型或授予新的生成许可。' }
+  else if (truncated && !unknown && !blockers.length) facts = { ...base, status: 'truncated', next: 'local_revalidate',
+    message: '模型已达到输出上限。先在本地校验已保存内容，继续时只补缺失部分。' }
   else if (completedStoryAttempt) facts = { ...base, status: 'saved_response', next: 'local_revalidate',
     message: '请求台账已有与子任务派发记录对应的完整回答。可以读取原回答并重新执行本地校验。' }
   else if (safeSaved) facts = { ...base, status: 'saved_response', next: 'local_revalidate',
@@ -94,13 +124,15 @@ function clearTrustedNotSentCheckpoints(projectId: string, state: Analysis) {
   return cleared
 }
 function view(projectId: string, context: Context) {
-  const { state, document } = context
+  const { document } = context
+  const state = structuredClone(context.state)
+  const limits = reconcileStoryLimits(projectId, state)
   const runs = [state.id, ...(state.story_response_run_ids || [])]
   const blockers = sourceRequestBlockers(projectId, runs)
-  const assessed = reconciliation(projectId, context, blockers)
+  const assessed = reconciliation(projectId, { ...context, state }, blockers)
   const stored = db.prepare('SELECT id,source_version,status,snapshot,updated_at FROM script_source_analyses WHERE project_id=?').get(projectId)
   const cas = sourceRecoveryDigest({ projectId, document, stored, configuration_hash: context.configuration_hash, blockers,
-    reconciliation: assessed.facts, admission: assessed.admission })
+    reconciliation: assessed.facts, admission: assessed.admission, limits })
   const workflow = db.prepare(`SELECT id,client_action_id,analysis_id,target_run_id,analysis_binding,phase,local_snapshot,scope,scope_token,result
     FROM source_request_recovery_workflows WHERE project_id=? AND (analysis_id=? OR target_run_id=?) ORDER BY rowid DESC LIMIT 1`)
     .get(projectId, state.id, state.id) as { id: string; client_action_id: string; analysis_id: string; target_run_id: string | null;
@@ -188,6 +220,7 @@ export function reconcileSourceRequestRecovery(projectId: string, input: SourceR
     if (!original) sourceRecoveryConflict('分析已变化，本地恢复未保存。')
     const next = structuredClone(context.state)
     const assessed = reconciliation(projectId, { ...context, state: next }, sourceRequestBlockers(projectId, [next.id, ...(next.story_response_run_ids || [])]))
+    const limits = reconcileStoryLimits(projectId, next)
     const cleared = clearTrustedNotSentCheckpoints(projectId, next)
     prepareSourceQualityNextRound(next)
     const nextContext = { ...context, state: next }
@@ -198,7 +231,7 @@ export function reconcileSourceRequestRecovery(projectId: string, input: SourceR
     db.prepare(`INSERT INTO source_request_local_recoveries
       (id,project_id,client_action_id,request_digest,analysis_binding,analysis_id,before_snapshot,after_snapshot,facts,created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?)`).run(actionId, projectId, input.client_action_id, digest, sourceRequestRecoveryBinding(context), context.state.id,
-        original.snapshot, afterSnapshot, JSON.stringify({ before: assessed.facts, admission: assessed.admission, cleared, after }), stamp)
+        original.snapshot, afterSnapshot, JSON.stringify({ before: assessed.facts, admission: assessed.admission, cleared, limits, after }), stamp)
     if (afterSnapshot !== original.snapshot) {
       const changed = db.prepare('UPDATE script_source_analyses SET snapshot=?,updated_at=? WHERE project_id=? AND id=? AND snapshot=?')
         .run(afterSnapshot, stamp, projectId, context.state.id, original.snapshot)

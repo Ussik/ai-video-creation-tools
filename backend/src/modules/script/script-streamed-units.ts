@@ -7,7 +7,8 @@ const stopPrefix = Symbol('incomplete or invalid JSON prefix')
 class StreamedUnitsReader {
   private cursor = 0
 
-  constructor(private readonly raw: string, private readonly units: Record<string, unknown[]>) {}
+  constructor(private readonly raw: string, private readonly units: Record<string, unknown[]>,
+    private readonly fields?: Map<string, unknown>) {}
 
   read(): void {
     try {
@@ -67,12 +68,21 @@ class StreamedUnitsReader {
     this.expect('{')
     this.whitespace()
     if (this.raw[this.cursor] === '}') { this.cursor++; return }
+    const seen = this.fields && role !== 'other' ? new Set<string>() : undefined
     while (this.cursor < this.raw.length) {
       const key = this.string()
       this.whitespace()
       this.expect(':')
       const target = role !== 'other' && Object.hasOwn(this.units, key) ? this.units[key] : undefined
+      const start = this.cursor
+      if (seen && (seen.has(key) || role === 'root' && (seen.has('result') || key === 'result' && seen.size))) {
+        this.fields!.clear()
+        for (const items of Object.values(this.units)) items.length = 0
+        throw stopPrefix
+      }
+      seen?.add(key)
       this.value(depth + 1, role === 'root' && key === 'result' ? 'result' : 'other', target)
+      if (seen && key !== 'result') this.fields!.set(key, JSON.parse(this.raw.slice(start, this.cursor)))
       this.whitespace()
       if (this.raw[this.cursor] === '}') { this.cursor++; return }
       this.expect(',')
@@ -99,6 +109,13 @@ class StreamedUnitsReader {
     }
     throw stopPrefix
   }
+}
+
+/** Only closed overview fields and complete settings survive a cut. */
+export function recoverClosedSourceFields(raw: string) {
+  const fields = new Map<string, unknown>(), settings: unknown[] = []
+  new StreamedUnitsReader(raw, { settings }, fields).read()
+  return { fields, settings }
 }
 
 /** Recover only closed direct members of $.artifacts / $.scenes, including

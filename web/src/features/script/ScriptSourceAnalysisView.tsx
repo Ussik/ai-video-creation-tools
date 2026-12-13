@@ -214,7 +214,8 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
           {pendingTasks.map((item, index) => <div className="sd-analysis-task-detail" key={item.key}>
             <div><strong>{item.label}{item.scope_label ? ` · ${item.scope_label}` : ` · 批次 ${index + 1}`}</strong><span>{item.status === 'pending' && item.execution
               ? { running: '处理中', failed: '处理失败', blocked: '等待前置结果' }[item.execution]
-              : { saved_response: '已保存完整回答，待校验', unknown_response: '请求结果尚未确认', correction_exhausted: '已保存纠正回答，校验未通过', pending: '尚未执行' }[item.status]}</span></div>
+              : { saved_response: '已保存完整回答，待校验', truncated: '输出已截断', unknown_response: '请求结果尚未确认', correction_exhausted: '已保存纠正回答，校验未通过', pending: '尚未执行' }[item.status]}</span></div>
+            {item.truncation && <p>已保留 {item.truncation.retained_count} 项{item.truncation.gaps.length ? `，待补${item.truncation.gaps.join('、')}` : ''}</p>}
             {item.execution === 'failed' && item.message && <p>{item.message}</p>}
           </div>)}
         </section>}

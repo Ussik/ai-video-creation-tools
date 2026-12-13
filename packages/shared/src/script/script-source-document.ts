@@ -30,11 +30,21 @@ export type ScriptSourceCharacterEvidenceIssue = {
   section_ids: number[]; evidence_section_ids: number[]
 }
 export type ScriptSourceAnnotation = { first_unit: number; last_unit: number; kind: 'heading' | 'action' | 'dialogue' | 'vo' | 'os' | 'outline' | 'note' | 'other'; speaker: string | null; scene_start: boolean; episode_number: number | null }
+export type SourceTruncation = {
+  reason: 'length' | 'max_output_tokens'
+  body: 'partial' | 'empty' | 'missing'
+  intent_id?: string
+  input_hash: string
+  usage?: { input_tokens?: number; output_tokens?: number; reasoning_tokens?: number }
+  output_limit?: number
+  dispatch?: { run_id: string; request_key: string; local_request_id: string; epoch_id?: string }
+}
 export type ScriptSourcePartOutputCheckpoint = {
   automatic_next?: ScriptSourcePartOutputCheckpoint
   input_hash?: string; raw?: string; original_raw?: string; correction?: { input_hash: string; raw: string }
   /** Completed provider text retained after an output-limit truncation. */
   output_limit?: true
+  truncation?: SourceTruncation
   initial_started?: { input_hash: string; intent_id?: string }; correction_started?: { input_hash: string; intent_id?: string }
   syntax_repair?: { policy: 'quoted-lines-v1' | 'quoted-lines-v2-deterministic' | 'quoted-lines-v3-local' | 'stage-content-v1-insertion-only'; original_hash: string; repaired_hash: string; escape_offsets: number[] }
   correction_request?: { base_input_hash: string; input_hash: string; prompt: string;
@@ -151,6 +161,14 @@ export type ScriptSourceAnalysis = {
   story_work?: { policy?: 'source-story-v5' | 'source-story-v6' | 'source-story-v7' | 'source-story-v8'; plan_version?: 1 | 2 | 3 | 4 | 5; evidence_pack_version?: 1 | 2; input_hash: string; tasks: Array<{ key: string; result?: unknown; execution?: { status: 'running' | 'completed' | 'failed' | 'blocked'; depends_on?: string[]; message?: string; started_at?: number; ended_at?: number };
     event_batches?: string[][]
     event_projection?: true
+    overview_progress?: {
+      input_hash: string
+      retained: Partial<Pick<ScriptSourceStory, 'summary' | 'ending' | 'settings'> & { covered_section_ids: number[] }>
+      settings_prefix?: NonNullable<ScriptSourceStory['settings']>
+      gaps: string[]
+      windows: Record<string, ScriptSourcePartOutputCheckpoint>
+      stopped?: true
+    }
     legacy_timeline_result?: unknown
     fact_role_units?: Array<[string, number]>
     retry_round?: number
@@ -195,7 +213,8 @@ export type ScriptSourceAnalysis = {
   story_role_evidence?: Array<ScriptSourceQuote & { character_name: string; role: string; unit_id: number; section_id: number }>
   event_progress?: { confirmed: number; pending: number; unresolved: number; contradicted: number }
   story_progress?: { completed: number; total: number; can_retry?: boolean; retryable_keys?: string[]; protected_keys?: string[]; pending: Array<{ key: string; label: string;
-    status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending'; scope_label?: string; message?: string;
+    status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending' | 'truncated'; scope_label?: string; message?: string;
+    truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[] }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

@@ -3,6 +3,9 @@ import { after, test } from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { z } from 'zod'
+import type { StructuredOutputCheckpoint } from '../src/modules/generation/model-output-checkpoints.js'
+import type { StructuredGenerator } from '../src/modules/generation/model-output.js'
 import type { ScriptSourceAnalysis, ScriptSourceDocument } from '@video-studio/shared/script/script-source-document'
 const dataDir = await mkdtemp(join(tmpdir(), 'studio-explicit-source-admission-'))
 process.env.VIDEO_STUDIO_DATA_DIR = dataDir
@@ -12,6 +15,11 @@ const { initSourceRequestRecovery, supersedePreparedSourceEpochs } = await impor
 const { sourceRequestRecoveryDetails, admitSourceRequestRecovery, preparedSourceInitialRetry, reconcileSourceRequestRecovery, sourceRequestRecoveryBinding, assertSourceRequestRecoveryBinding } = await import('../src/modules/script/source-request-recovery-admission.js')
 const { initSourceModelAdmission, recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
+const { TextOutputLimitError } = await import('../src/infrastructure/providers/text-errors.js')
+const { withStructuredDispatchIntent } = await import('../src/modules/generation/model-request-admission.js')
+const { generateStructuredOutput } = await import('../src/modules/generation/model-output.js')
+const { withModelRequestContext, modelTaskPolicies } = await import('../src/modules/generation/model-task-policy.js')
+const { sourceAnalysisRequestIdentity } = await import('../src/modules/script/script-source-identity.js')
 const { sourceFeedbackContext, validateSourceFeedbackChecks, saveSourceFeedbackReviewProof, hasSourceFeedbackReviewProof } = await import('../src/modules/script/script-source-feedback-review.js')
 const { createScriptRequestUsage } = await import('../src/infrastructure/providers/text-request-usage.js')
 const { explicitModelWorkflowBudgetResume, modelWorkflowBudgetKey } = await import('../src/modules/generation/model-workflow-budget.js')
@@ -241,6 +249,152 @@ test('proof-only state updates still invalidate a stale admission CAS before any
   assert.throws(() => admitSourceRequestRecovery(f.id, input, f.load), /上次展示的请求或分析状态已变化/)
   assert.equal(f.count('source_request_recovery_actions'), 0); assert.equal(f.count('source_request_recovery_epochs'), 0)
   assert.equal(JSON.stringify(f.oldRow()), f.frozen)
+})
+
+async function historicalOverview(cancel = false) {
+  const f = fixture(), state = f.load().state
+  db.prepare('DELETE FROM source_model_requests WHERE project_id=?').run(f.id)
+  delete state.story
+  state.phase = 'synthesis'
+  const input_hash = 'e'.repeat(64), intent_id = 'old-overview-' + f.id
+  const checkpoint = { input_hash, initial_started: { input_hash, intent_id } }
+  state.story_work = { input_hash, tasks: [{ key: 'overview', output_candidate: { context_hash: input_hash, checkpoint } }] }
+  const save = () => db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), f.id)
+  save()
+  const controller = new AbortController(), raw = '{"summary":"原摘要","ending":{"summary":"半句'
+  const adapter = sourceModelRecovery(f.id, state.id, sourceAnalysisRequestIdentity(state), async () => {
+    notifyTextRequest('dispatch', { request_id: intent_id, delivery: 'unknown' })
+    notifyTextRequest('metrics', { delivery: 'completed' })
+    if (cancel) controller.abort()
+    throw new TextOutputLimitError(raw, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+  })
+  const intent = { intent_id, input_hash, initial_input_hash: input_hash, phase: 'initial' as const }
+  const args = [f.id, state.model_id, '扩读概览', { name: 'script_source_story_overview', schema: {} }, controller.signal] as const
+  const run = (work: () => Promise<unknown>) => withModelRequestContext({
+    policy: modelTaskPolicies.generation, resultDetails: { task_key: 'overview' },
+  }, () => withStructuredDispatchIntent(intent, work))
+  await assert.rejects(run(() => adapter(...args)), cancel ? { name: 'AbortError' } : TextOutputLimitError)
+  const localInput = () => ({ analysis_id: state.id, cas_token: f.details().cas_token,
+    client_action_id: 'resolve-limit', decision: 'reconcile_local' as const })
+  return { ...f, state, save, checkpoint, intent_id, raw, localInput, read: () => run(() => adapter.readCompleted!(...args)) }
+}
+
+test('historical overview uses one exact dispatched limit, GET is read-only and local reconciliation is idempotent', async () => {
+  const f = await historicalOverview(), before = f.oldRow()
+  const changes = db.prepare('SELECT total_changes() AS n').get()
+  assert.equal(f.details().reconciliation.status, 'truncated')
+  assert.deepEqual(db.prepare('SELECT total_changes() AS n').get(), changes)
+  assert.deepEqual(f.load().state, f.state)
+  await assert.rejects(f.read(), TextOutputLimitError)
+  const input = f.localInput(), resolved = reconcileSourceRequestRecovery(f.id, input, f.load)
+  const cp = f.load().state.story_work!.tasks[0]!.output_candidate!.checkpoint
+  assert.equal(cp.initial_started, undefined)
+  assert.equal(cp.raw, f.raw)
+  assert.equal(cp.truncation?.reason, 'max_output_tokens')
+  assert.equal(cp.truncation?.dispatch?.local_request_id, f.intent_id)
+  assert.equal(cp.truncation?.usage?.output_tokens, 8192)
+  assert.equal(reconcileSourceRequestRecovery(f.id, input, f.load).action_id, resolved.action_id)
+  assert.deepEqual(f.oldRow(), before)
+  assert.equal(f.count('source_request_recovery_epochs'), 0)
+  assert.equal(f.count('source_request_local_recoveries'), 1)
+})
+
+test('historical overview refuses incomplete, conflicting, late and mismatched proof after reload', async () => {
+  for (const drift of ['scope', 'input', 'phase', 'task', 'run', 'intent', 'duplicate', 'link', 'delivery', 'reason', 'late', 'owner']) {
+    const f = await historicalOverview(), input = f.localInput()
+    const row = f.oldRow() as { scope: string; request_key: string }
+    if (drift === 'scope') f.state.source_version += '-different'
+    if (drift === 'input') f.checkpoint.input_hash = 'f'.repeat(64)
+    if (drift === 'phase') db.prepare("UPDATE source_model_admission_events SET phase='correction' WHERE project_id=?").run(f.id)
+    if (drift === 'task') f.state.story_work!.tasks[0]!.key = 'threads:0'
+    if (drift === 'run') db.prepare("UPDATE source_model_requests SET run_id='other' WHERE project_id=?").run(f.id)
+    if (drift === 'intent') f.checkpoint.initial_started.intent_id += '-another'
+    if (drift === 'duplicate') f.state.story_work!.tasks.push(structuredClone(f.state.story_work!.tasks[0]!))
+    if (drift === 'link') db.prepare('DELETE FROM source_request_dispatch_links WHERE project_id=?').run(f.id)
+    if (drift === 'delivery') db.prepare("UPDATE source_model_requests SET delivery='output_started' WHERE project_id=?").run(f.id)
+    if (drift === 'reason') db.prepare('UPDATE source_model_requests SET result=? WHERE project_id=?').run('{"reason":"disconnected"}', f.id)
+    if (drift === 'late') {
+      const { recordLateSourceRequest } = await import('../src/modules/script/source-request-recovery.js')
+      recordLateSourceRequest(f.id, row.scope, row.request_key, f.state.id, 'completed', 'completed', 'late')
+    }
+    if (drift === 'owner') recordSourceModelAdmission(f.id, f.state.id, row.scope, row.request_key,
+      { input_hash: f.checkpoint.input_hash, initial_input_hash: f.checkpoint.input_hash, phase: 'initial', intent_id: 'another' }, 'dispatched')
+    f.save()
+    assert.throws(() => reconcileSourceRequestRecovery(f.id, input, f.load), /已变化/, drift)
+    assert.equal(f.details().reconciliation.checkpoint_unknown, true, drift)
+    const before = f.oldRow()
+    reconcileSourceRequestRecovery(f.id, f.localInput(), f.load)
+    assert.deepEqual(f.load().state.story_work!.tasks[0]!.output_candidate!.checkpoint, f.checkpoint, drift)
+    assert.deepEqual(f.oldRow(), before, drift)
+  }
+})
+
+test('historical overview distinguishes missing and empty bodies and preserves unrelated unknown requests', async () => {
+  for (const body of ['missing', 'empty']) {
+    const f = await historicalOverview()
+    db.prepare('UPDATE source_model_requests SET result=? WHERE project_id=?').run(
+      JSON.stringify({ reason: 'length', ...(body === 'empty' ? { partialText: '' } : {}) }), f.id)
+    f.state.story_work!.tasks.push({ key: 'threads:0', output_candidate: { context_hash: 'sibling',
+      checkpoint: { input_hash: 'other', initial_started: { input_hash: 'other' } } } })
+    f.save()
+    assert.equal(f.details().reconciliation.checkpoint_unknown, true)
+    const result = reconcileSourceRequestRecovery(f.id, f.localInput(), f.load)
+    const [overview, threads] = result.analysis.story_work!.tasks
+    assert.equal(overview!.output_candidate!.checkpoint.truncation?.body, body)
+    assert.ok(threads!.output_candidate!.checkpoint.initial_started)
+    assert.equal(result.reconciliation.checkpoint_unknown, true)
+  }
+})
+
+test('overview gap replay checks the actual child dispatch and preserves missing-body evidence', async () => {
+  for (const limited of [false, true]) {
+    const f = fixture(), state = f.load().state, signal = new AbortController().signal
+    db.prepare('DELETE FROM source_model_requests WHERE project_id=?').run(f.id)
+    let sends = 0, pending: StructuredOutputCheckpoint | undefined
+    const local = 'child-' + f.id
+    const adapter = sourceModelRecovery(f.id, state.id, sourceAnalysisRequestIdentity(state), async () => {
+      sends++
+      notifyTextRequest('dispatch', { request_id: local, delivery: 'unknown' })
+      notifyTextRequest('metrics', { request_id: local, upstream_request_id: 'upstream-1', delivery: 'completed' })
+      if (limited) throw new TextOutputLimitError('{"summary":"', 'length')
+      return '{"summary":"原回答"}'
+    })
+    const generate: StructuredGenerator = (prompt, contract) => adapter(f.id, state.model_id, prompt, contract, signal)
+    generate.readCompleted = (prompt, contract) => adapter.readCompleted!(f.id, state.model_id, prompt, contract, signal)
+    const run = (checkpoint: StructuredOutputCheckpoint) => generateStructuredOutput('script_source_story_overview',
+      z.object({ summary: z.string() }), generate, '仅补摘要', {
+        checkpoint, guardInitialDispatch: true, preserveInputIdentity: true, maxAttempts: 1, signal,
+        context: { policy: modelTaskPolicies.generation, resultDetails: { task_key: 'overview', request_category: 'targeted' } },
+        persistCheckpoint: () => { if (checkpoint.initial_started && !pending) pending = structuredClone(checkpoint) },
+      })
+    const live: StructuredOutputCheckpoint = {}
+    if (limited) {
+      await assert.rejects(run(live), TextOutputLimitError)
+      assert.equal(live.truncation?.dispatch?.local_request_id, local)
+      db.prepare('UPDATE source_model_requests SET result=? WHERE project_id=?').run('{"reason":"length"}', f.id)
+    } else await run(live)
+    assert.ok(pending?.initial_started)
+    const wrong = structuredClone(pending)
+    wrong.initial_started!.intent_id = 'another'
+    await assert.rejects(run(wrong), { code: 'source_request_unknown' })
+    assert.equal(wrong.initial_started?.intent_id, 'another')
+    if (limited) {
+      await assert.rejects(run(pending), TextOutputLimitError)
+      assert.equal(pending.truncation?.body, 'missing')
+      assert.equal(pending.truncation?.dispatch?.local_request_id, local)
+    } else assert.equal((await run(pending)).summary, '原回答')
+    assert.equal(pending.initial_started, undefined)
+    assert.equal(sends, 1)
+  }
+})
+
+test('historical overview cancellation quarantines a late limit and preserves the dispatched owner', async () => {
+  const f = await historicalOverview(true)
+  assert.equal(f.count('source_request_late_events'), 1)
+  assert.equal((f.oldRow() as { state: string }).state, 'dispatched')
+  assert.equal(f.details().blockers.length, 1)
+  reconcileSourceRequestRecovery(f.id, f.localInput(), f.load)
+  assert.deepEqual(f.load().state.story_work, f.state.story_work)
 })
 
 function localFixture(kind: 'unknown' | 'saved' | 'trusted') {

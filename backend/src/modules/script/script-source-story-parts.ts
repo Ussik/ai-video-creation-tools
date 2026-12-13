@@ -1,4 +1,4 @@
-import { isLocalModelReplayOnly, withStructuredDispatchIntent } from '../generation/model-request-admission.js'
+import { currentStructuredDispatchIntent, isLocalModelReplayOnly, withStructuredDispatchIntent } from '../generation/model-request-admission.js'
 import { splitSourceStoryScope, retainSourceScopeTransfers } from './script-source-story-scope-transfer.js'
 import { sourceStoryEvidenceInput } from './script-source-evidence-input.js'
 import { storyPartLocalRepair } from './script-source-story-local-repair.js'
@@ -20,7 +20,7 @@ import { TextOutputLimitError } from '../../infrastructure/providers/text-errors
 import { createGenerationSteps } from './script-generation-steps.js'
 import { generatePagedReviewItems } from './script-review-pagination.js'
 import { recoverArrayStream } from './script-streamed-units.js'
-import { modelStepSignal, runModelStep } from '../generation/model-execution.js'
+import { claimModelAttempt, modelStepSignal, runModelStep } from '../generation/model-execution.js'
 import { createSourceCharacterEvidence } from './script-source-character-evidence.js'
 import { createScriptSourceFactWorkflow, SourceEventVerificationPending, sourceEventTimeline } from './script-source-facts.js'
 import { buildScriptCharacterSourceContext, type ScriptCharacterSourceContext } from './script-character-source-context.js'
@@ -29,7 +29,7 @@ import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
 import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStoryReplayVersion, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { isStoryListKind, readClosedStoryItems, shrinkStoryWindow, storyListCursor, type StoryListKind } from './script-source-story-list-cursor.js'
-import { settledStoryListPartial } from './source-story-request-attempts.js'
+import { continueSourceOverview } from './script-source-overview-recovery.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
@@ -469,7 +469,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       : saved.context.strategy === 'whole-source-v1' && compatibleFullContext &&
         (saved.result !== undefined || !saved.context.fallback_from_hash || saved.context.fallback_from_hash === scoped?.context_hash))
     if (!compatible) {
-      if (deliveryUnknown(saved)) throw pendingRequest()
+      if (deliveryUnknown(saved) || sourceStoryTaskResponseFact(saved).truncated) throw pendingRequest()
       archiveCandidate()
       delete saved.result; delete saved.failure; delete saved.output_candidate; saved.context = desiredContext; persist()
     }
@@ -691,9 +691,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       return result
     }
-    if (durableStoryTask && generate.readCompleted) {
+    if (generate.readCompleted) {
       ledgerGenerate.readCompleted = async (prompt, contract) => {
         if (!contract || !durableTaskId) return generate.readCompleted!(prompt, contract)
+        // A pending child must be matched by dispatch intent in the source
+        // ledger, even if another attempt has identical normalized input.
+        if (currentStructuredDispatchIntent() && currentModelRequestContext()?.resultDetails?.request_category === 'targeted')
+          return generate.readCompleted!(prompt, contract)
         const normalizedInput = { task_key: task.key, prompt, contract: { name: contract.name, schema: contract.schema } }
         const replay = findReplayableAttempt(analysisSourceRevisionId(state.id) || '', task.key, normalizedInput)
         if (replay) {
@@ -707,6 +711,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         if (findAttemptForInput(analysisSourceRevisionId(state.id) || '', task.key, normalizedInput)?.status === 'unknown') {
           throw Object.assign(new Error(`${task.kind} 任务的未知请求不能恢复或重发`), { code: 'source_request_unknown', delivery: 'unknown' })
         }
+        const result = await generate.readCompleted!(prompt, contract)
+        if (result === undefined) return
         updateAnalysisTaskInputVersion(durableTaskId, normalizedInput)
         const acquired = acquireAnalysisTaskLease(durableTaskId, leaseOwner)
         if (acquired === undefined) throw new Error(`${task.kind} 任务「${task.key}」已由其他 worker 持有`)
@@ -715,8 +721,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           contractVersion: createHash('sha256').update(JSON.stringify(contract)).digest('hex'),
           traceContext: { analysis_run_id: state.id, task_key: task.key, replay: true } })
         ledgerAttemptId = attempt.id
-        const result = await withAnalysisAttempt(attempt.id, () => generate.readCompleted!(prompt, contract))
-        if (result && !responseArtifactForAttempt(attempt.id)) {
+        if (!responseArtifactForAttempt(attempt.id)) {
           recordModelAttemptState(attempt.id, 'completed', { reconciled: true, replayed_from_legacy_request: true })
           saveResponseArtifact({ attemptId: attempt.id, payload: result, complete: true, delivery: 'completed' })
         }
@@ -728,11 +733,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     if (!value && !resumingCharacterPages &&
       (saved.output_candidate || generate.readCompleted && (saved.failure || saved.recovery))) {
       const retained = saved.output_candidate?.context_hash === candidateHash(useScoped) ? saved.output_candidate : undefined
+      if (!retained && (deliveryUnknown(saved) || saved.output_candidate?.checkpoint.output_limit)) throw pendingRequest()
       if (retained?.checkpoint.input_hash) {
         const input = requestInput(useScoped, retained)
         const request = initialStructuredOutputRequest(`script_source_story_${task.kind}`, input.wireSchema, input.prompt)
         if (retained.checkpoint.input_hash !== request.input_hash) {
           const cp = retained.checkpoint
+          if (cp.output_limit || saved.overview_progress || saved.list_progress) throw pendingRequest()
           const phase = cp.correction_started && !cp.correction ? 'correction' : 'initial'
           const marker = phase === 'correction' ? cp.correction_started : cp.initial_started
           if (deliveryUnknown(saved)) {
@@ -756,7 +763,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       // An old buggy continuation could replace a complete candidate with an
       // empty diagnosed request. Probe only the code-owned original prompt,
       // exact scope/contract/run lineage; never search by recency or content.
-      if (generate.readCompleted && (!retained || retained.previous_failure && !retained.checkpoint.raw &&
+      if (generate.readCompleted && !saved.list_progress && !saved.overview_progress && (!retained || retained.previous_failure && !retained.checkpoint.output_limit && !retained.checkpoint.raw &&
         !retained.checkpoint.correction && !retained.checkpoint.initial_started && !retained.checkpoint.correction_started)) {
         // These exact program-owned range diagnostics were previously folded
         // into a replacement prompt by the buggy regenerate path. Reconstruct
@@ -773,17 +780,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         candidates.push({ context_hash: candidateHash(useScoped), checkpoint: {} })
       }
       for (const candidate of candidates) {
-        if (isStoryListKind(task.kind)) {
-          const checkpointRaw = typeof candidate.checkpoint.raw === 'string' ? candidate.checkpoint.raw : undefined
-          const truncatedCheckpoint = candidate.checkpoint.output_limit === true && !!checkpointRaw?.trim()
-          const listed = saved.list_progress?.replies.some(reply => reply.raw.trim())
-          const ledgerPartial = !checkpointRaw && !listed ? settledStoryListPartial(state.id, task.key) : undefined
-          const retainedRaw = truncatedCheckpoint ? checkpointRaw : listed ? saved.list_progress?.replies.find(reply => reply.raw.trim())?.raw : ledgerPartial
-          if (retainedRaw?.trim()) {
-            limitedResponse = new TextOutputLimitError(retainedRaw, 'length')
-            break
-          }
-        }
+        if (candidate.checkpoint.output_limit || isStoryListKind(task.kind) && saved.list_progress?.replies.length) break
         ledgerAttemptId = undefined
         let failure: unknown
         let replayAttempt = 1
@@ -882,6 +879,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           failure = issue
         }
         if (failure instanceof TextOutputLimitError) {
+          if (task.kind === 'overview' || isStoryListKind(task.kind)) {
+            if (!candidate.checkpoint.output_limit || replayAttempt !== 1) throw failure
+            break
+          }
           limitedResponse = failure
           if (replayAttempt === 1) delete candidate.checkpoint.initial_started
           else { archiveCandidate(); candidate.checkpoint = {} }
@@ -938,7 +939,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
     }
     if (!value) {
-      if (hasUnknownDelivery() && !(generate.readCompleted && resumingCharacterPages)) throw pendingRequest()
+      const resumingWindows = saved.output_candidate?.checkpoint.output_limit && (saved.overview_progress || saved.list_progress)
+      if (hasUnknownDelivery() && !(generate.readCompleted && (resumingCharacterPages || resumingWindows))) throw pendingRequest()
       // A legacy full result that fails validation can adopt the current
       // package; a recorded fallback always resumes directly with full source.
       if (!saved.context) { saved.context = desiredContext; useScoped = !!scoped; persist() }
@@ -982,6 +984,22 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           const sameIds = (left: readonly number[], right: readonly number[]) => left.length === right.length && left.every((id, index) => id === right[index])
           const scopeStop = () => Object.assign(new Error('这一批的章节或单元号对不上，已停住这一批'), { code: 'source_story_scope_invalid', retryable: false })
           const emptyStop = () => Object.assign(new Error('缩小这一批后仍没有闭合条目，已停住这一批'), { code: 'source_story_output_limit', retryable: false })
+          const blockDispatch = () => {
+            if (localValidationOnly || hasUnknownDelivery()) return pendingRequest()
+            // Single-attempt children skip the transport retry wrapper that
+            // normally claims this step's allowance. Replays are free.
+            claimModelAttempt()
+          }
+          const continueOverview = async () => {
+            const candidate = saved.output_candidate!
+            const result = overviewSchema.parse(await continueSourceOverview({
+              task: saved, checkpoint: candidate.checkpoint, sectionCount: state.sections.length,
+              schema: overviewSchema, prompt: requestInput(false, candidate).prompt,
+              signal: stepSignal, generate: ledgerGenerate, persist, blockDispatch,
+            }))
+            validateResponse(result, false)
+            return result
+          }
           const continueStoryList = async (seed?: string): Promise<Result> => {
             const batch = [...(task.section_ids || [])]
             if (!batch.length || !isStoryListKind(task.kind)) throw emptyStop()
@@ -989,14 +1007,9 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             const progress = saved.list_progress ??= { items: [], cursor: -1, replies: [] }
             if (progress.stopped === 'identity') throw scopeStop()
             if (progress.stopped === 'empty') throw emptyStop()
-            const seeded = (seed?.trim()
-              || (saved.output_candidate?.checkpoint.output_limit === true && typeof saved.output_candidate.checkpoint.raw === 'string' ? saved.output_candidate.checkpoint.raw : '')
-              || (!progress.replies.some(reply => reply.raw.trim()) ? settledStoryListPartial(state.id, task.key) || '' : '')).trim()
-            if (seeded && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
             const held = saved.output_candidate?.checkpoint
-            if (held && (held.output_limit || seeded)) {
-              delete held.raw; delete held.original_raw; delete held.output_limit; delete held.initial_started
-            }
+            const seeded = seed ?? (held?.output_limit ? held.raw ?? '' : undefined)
+            if (seeded !== undefined && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
             saved.list_progress = progress
             persist()
             const unitIds = new Set(scriptSourcePassages(source.content).flatMap(passage => passage.units.map(unit => unit.id)))
@@ -1007,9 +1020,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             }
             const textFor = async (window: number[]): Promise<{ raw: string; complete: boolean }> => {
               const existing = progress.replies.find(reply => sameIds(reply.section_ids, window))
-              if (existing?.raw.trim()) return { raw: existing.raw, complete: existing.complete === true }
+              if (existing) return { raw: existing.raw, complete: existing.complete === true }
               const windowKey = JSON.stringify(window)
               const windowCheckpoint = (progress.windows ??= {})[windowKey] ??= {}
+              if (windowCheckpoint.raw === undefined && !windowCheckpoint.initial_started) {
+                const blocked = blockDispatch()
+                if (blocked) throw blocked
+              }
               const narrowed: Task = { ...requestTask, section_ids: window }
               const prompt = `这一批只续写尚未提交的章节 ${window.join('、')}。已经闭合的 ${progress.items.length} 条不再输出。只写本窗口里新的闭合条目；游标从最后一条继续，输出被截断时已闭合的条目会提交。\n` +
                 partPrompt(narrowed, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source)
@@ -1017,18 +1034,18 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               try {
                 const value = await generateStructuredOutput(`script_source_story_${kind}`, schema, ledgerGenerate, prompt, {
                   signal: stepSignal, checkpoint: windowCheckpoint, guardInitialDispatch: true, preserveInputIdentity: true,
+                  context: { ...currentModelRequestContext(), policy: currentModelRequestContext()?.policy || modelTaskPolicies.generation,
+                    resultDetails: { task_key: task.key, section_ids: window, request_category: 'targeted' } },
                   maxAttempts: 1, stopOnBusinessError: true, persistCheckpoint: () => { saved.list_progress = progress; persist() },
                 })
                 const raw = JSON.stringify(value)
-                delete windowCheckpoint.raw; delete windowCheckpoint.original_raw; delete windowCheckpoint.output_limit; delete windowCheckpoint.initial_started
                 remember(window, raw, true)
                 saved.list_progress = progress
                 persist()
                 return { raw, complete: true }
               } catch (error) {
-                if (error instanceof TextOutputLimitError && error.outputLimitKind === 'text' && error.delivery === 'completed' && error.partialText.trim()) {
-                  const raw = typeof windowCheckpoint.raw === 'string' && windowCheckpoint.raw.trim() ? windowCheckpoint.raw : error.partialText
-                  delete windowCheckpoint.raw; delete windowCheckpoint.original_raw; delete windowCheckpoint.output_limit; delete windowCheckpoint.initial_started
+                if (error instanceof TextOutputLimitError && windowCheckpoint.output_limit && !windowCheckpoint.initial_started) {
+                  const raw = windowCheckpoint.raw ?? ''
                   remember(window, raw, false)
                   saved.list_progress = progress
                   persist()
@@ -1140,10 +1157,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             }))
             return validatePage(items)
           }
-          if (isStoryListKind(task.kind) && (limitedResponse || saved.list_progress?.replies.length || saved.list_progress?.stopped || saved.output_candidate?.checkpoint.output_limit || settledStoryListPartial(state.id, task.key))) {
-            if (limitedResponse && !(limitedResponse.outputLimitKind === 'text' && limitedResponse.delivery === 'completed' && limitedResponse.partialText.trim())) throw limitedResponse
-            return continueStoryList(limitedResponse?.partialText)
+          if (isStoryListKind(task.kind) && (saved.list_progress?.replies.length || saved.list_progress?.stopped || saved.output_candidate?.checkpoint.output_limit)) {
+            return continueStoryList()
           }
+          if (task.kind === 'overview' && saved.output_candidate?.checkpoint.output_limit) return continueOverview()
           if (limitedResponse && !useScoped && task.kind !== 'overview') return pageList(limitedResponse.partialText)
           if (limitedResponse && task.kind === 'overview') throw limitedResponse
           const request = async (local: boolean): Promise<Result> => {
@@ -1252,17 +1269,16 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                 }
                 if (scopeRequired) throw scopeRequired
                 if (error instanceof TextOutputLimitError) {
+                  if (task.kind === 'overview' || isStoryListKind(task.kind)) {
+                    if (!retained.checkpoint.output_limit || retained.checkpoint.initial_started) throw error
+                    return task.kind === 'overview' ? continueOverview() : continueStoryList(error.partialText)
+                  }
                   if (retained.checkpoint.correction_started && !retained.checkpoint.correction) {
                     archiveCandidate()
                     retained.checkpoint = {}
                     persist()
                   }
-                  if (task.kind === 'overview') throw error
                   if (local) throw new CharacterScopeRequired('人物列表输出需要分批，扩读完整原文后继续同一任务')
-                  if (isStoryListKind(task.kind)) {
-                    if (error.outputLimitKind === 'text' && error.delivery === 'completed' && error.partialText.trim()) return continueStoryList(error.partialText)
-                    throw error
-                  }
                   return pageList(error.partialText)
                 }
                 throw error
@@ -1309,6 +1325,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       saved.result = value
       if (saved.context?.strategy === 'whole-source-v1') saved.context.input_hash = stableFullHash
       clearPendingRoles()
+      if (saved.output_candidate?.checkpoint.output_limit) archiveCandidate()
       if (!saved.output_candidate?.checkpoint.correction_started || saved.output_candidate.checkpoint.correction) delete saved.output_candidate
       delete saved.output_checkpoint
       delete saved.failure

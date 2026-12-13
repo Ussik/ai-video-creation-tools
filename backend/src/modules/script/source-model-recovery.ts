@@ -5,7 +5,7 @@ import { withTextResponseRecovery, type BackgroundResponse } from '../../infrast
 import { currentModelRequestContext, withModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
 import { TextOutputLimitError, TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { currentStructuredDispatchIntent, protectStructuredDispatchIntent, type StructuredDispatchIntent } from '../generation/model-request-admission.js'
-import { initSourceModelAdmission, recordSourceModelAdmission, sourceModelAdmissionDenied } from './source-model-admission.js'
+import { initSourceModelAdmission, recordSourceModelAdmission, sourceModelAdmissionDenied, verifiedStoryDelivery, verifiedStoryTruncation } from './source-model-admission.js'
 export { sourceModelAdmissionFact, applyTrustedNotSentToCheckpoint } from './source-model-admission.js'
 export type { SourceModelAdmissionFact, SourceModelAdmissionQuery } from './source-model-admission.js'
 import { isSourceAnalysisContract } from '../generation/source-analysis-contracts.js'
@@ -20,7 +20,7 @@ import { estimateCompletionTime } from './smart-recovery-decision.js'
 import { addRequestRecoveryFields } from '../../infrastructure/database/request-recovery-migration.js'
 import { initSourceStoryRequestAttempts, isSourceStoryPartContract, readSourceStoryResponse, recordSourceStoryAttempt,
   sourceStoryAttemptKeys, sourceStoryAttemptMatchesTask, sourceStoryOutputLimit, sourceStoryTaskAttemptKeys } from './source-story-request-attempts.js'
-import { SettledOutputReplayMiss } from '../generation/model-output.js'
+import { bindTruncatedDelivery, SettledOutputReplayMiss } from '../generation/model-output.js'
 import { initSourceAnalysisTaskLedger } from './source-analysis-task-ledger.js'
 
 /** Directory-page transport that never produced a body. `retry` may buy the
@@ -67,6 +67,14 @@ const readRequest = (projectId: string, scope: string, key: string) => db.prepar
 function storyAttemptForRun(projectId: string, scope: string, wireKey: string, runs: string[]) {
   const keys = sourceStoryAttemptKeys(projectId, scope, wireKey)
   const intent = currentStructuredDispatchIntent()
+  const taskKey = storyTaskKey()
+  const targeted = currentModelRequestContext()?.resultDetails?.request_category === 'targeted'
+  if (targeted && intent) {
+    if (!taskKey) sourceUnknownRequest()
+    const proof = verifiedStoryDelivery(projectId, { scope, runs, taskKey, wireKey, intent })
+    if (!proof) sourceUnknownRequest()
+    if (proof.state === 'completed') return { state: proof.state, delivery: 'completed', result: proof.result }
+  }
   const links = intent ? db.prepare(`SELECT DISTINCT request_key FROM source_model_admission_events
     WHERE project_id=? AND scope=? AND intent_id=? AND input_hash=? AND phase=? AND outcome='dispatched'`)
     .all(projectId, scope, intent.intent_id, intent.input_hash, intent.phase) as Array<{ request_key: string }> : []
@@ -77,7 +85,7 @@ function storyAttemptForRun(projectId: string, scope: string, wireKey: string, r
     const prior = latestSourceRecoveryEpoch(projectId, scope, oldKey, runs) ?? readRequest(projectId, scope, oldKey)
     if (prior && runs.includes(prior.run_id) && sourceStoryAttemptMatchesTask(projectId, scope, oldKey, storyTaskKey()) &&
       (prior.state === 'completed' && typeof prior.result === 'string' || prior.state === 'failed' ||
-        prior.state === 'settled' && ['not_sent', 'rejected', 'completed'].includes(prior.delivery))) {
+        prior.state === 'settled' && ['not_sent', 'rejected'].includes(prior.delivery))) {
       throw new SettledOutputReplayMiss('原契约对应的请求已结束，完整响应已按原身份保留')
     }
   }
@@ -86,8 +94,13 @@ function storyAttemptForRun(projectId: string, scope: string, wireKey: string, r
     if (!sourceStoryAttemptMatchesTask(projectId, scope, key, storyTaskKey())) continue
     const row = latestSourceRecoveryEpoch(projectId, scope, key, runs) ?? readRequest(projectId, scope, key)
     if (!row || !runs.includes(row.run_id)) continue
+    if (intent && row.state === 'settled' && row.delivery === 'completed') {
+      const proof = taskKey && verifiedStoryTruncation(projectId, { scope, runs, taskKey, wireKey, intent })
+      if (!proof || proof.dispatch.request_key !== key) sourceUnknownRequest()
+      throw bindTruncatedDelivery(proof.error, intent, proof.dispatch, proof.missing)
+    }
     if (links.length === 1 && (row.state === 'failed' || row.state === 'settled' && row.result === null &&
-      ['not_sent', 'rejected', 'completed'].includes(row.delivery))) {
+      ['not_sent', 'rejected'].includes(row.delivery))) {
       throw new SettledOutputReplayMiss('上次模型请求已结束，可按当前任务继续')
     }
     return row
@@ -287,6 +300,11 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       row.run_id !== runId && !row.response_key && !frozenSourceRequest(projectId, scope, key) ? key : undefined
     if (storyPart && row && runs.includes(row.run_id) && (!epoch || !delivered.has(key)) &&
       sourceStoryAttemptMatchesTask(projectId, scope, key, taskKey)) {
+      if (intent && row.state === 'settled' && row.delivery === 'completed') {
+        const proof = taskKey && verifiedStoryTruncation(projectId, { scope, runs, taskKey, wireKey, intent })
+        if (!proof || proof.dispatch.request_key !== key) sourceUnknownRequest()
+        throw bindTruncatedDelivery(proof.error, intent, proof.dispatch, proof.missing)
+      }
       const result = readSourceStoryResponse(row)
       if (result !== undefined) { delivered.add(key); return result }
     }
@@ -642,7 +660,7 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
           // Never claim a possible send until every synchronous admission
           // observer and durable journal has completed successfully.
           completedDispatch = true; dispatched = true; delivery = 'unknown'; protectStructuredDispatchIntent(intent)
-          if (epoch) ownedRequestId = String(metric.request_id)
+          if (typeof metric.request_id === 'string') ownedRequestId = metric.request_id
         }
         else parent?.onDispatch?.(value)
       },
@@ -670,8 +688,19 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
         const silent = !args[4].aborted && !blockedDispatch && !backgroundPending
           ? directorySilentTransport(args[3]?.name, issue, delivery, { outputStarted, responseChars, outputTokens, httpStatus }, typeof taskKey === 'string' ? taskKey : undefined)
           : undefined
-        if (storyPart && issue instanceof TextOutputLimitError && !blockedDispatch) {
+        if (storyPart && issue instanceof TextOutputLimitError) {
+          if (!completedDispatch || blockedDispatch || args[4].aborted || issue.delivery !== 'completed' ||
+            ['not_sent', 'rejected'].includes(delivery)) {
+            if (completedDispatch) recordLateSourceRequest(projectId, scope, key, runId, 'settled', issue.delivery, sourceStoryOutputLimit(issue), epoch?.id)
+            options.onLedgerSettled?.({ delivery: 'unknown', unknown: true, sent: completedDispatch, releaseUnknown: false })
+            args[4].throwIfAborted()
+            sourceUnknownRequest()
+          }
           if (!upsert('settled', 'completed', sourceStoryOutputLimit(issue))) sourceRecoveryConflict('当前请求的输出上限结果保存失败')
+          if (intent && ownedRequestId) bindTruncatedDelivery(issue, intent, {
+            run_id: runId, request_key: key, local_request_id: ownedRequestId, ...(epoch ? { epoch_id: epoch.id } : {}),
+          })
+          delivery = 'completed'
           options.onLedgerPartial?.(issue.partialText, delivery)
         } else if (backgroundPending && dispatched && !blockedDispatch) upsert('dispatched', delivery === 'completed' ? 'accepted' : delivery)
         else if (silent) {
@@ -687,6 +716,10 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       }
       // Completion persistence is outside the provider-failure catch. A failed
       // write must preserve the dispatch barrier even if upstream completed.
+      if (storyPart && completedDispatch && args[4].aborted) {
+        recordLateSourceRequest(projectId, scope, key, runId, 'completed', 'completed', result, epoch?.id)
+        args[4].throwIfAborted()
+      }
       if (!upsert('completed', 'completed', result)) sourceRecoveryConflict('原执行结果晚于新的恢复决定，已隔离保存而未采用')
       options.onLedgerComplete?.(result, { scope, requestKey: key,
         ...(typeof backgroundKey === 'string' ? { responseKey: backgroundKey } : {}),

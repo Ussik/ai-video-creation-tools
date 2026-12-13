@@ -30,7 +30,7 @@ import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { createHash } from 'node:crypto'
 import { SourceEventVerificationPending } from './script-source-facts.js'
-import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry } from './script-source-story-progress.js'
+import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { all, db, newId, now, one, run, type Model, type Provider } from '../../infrastructure/database/db.js'
 import { CompletedOutputReplayMiss, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator, type OutputContract } from '../generation/model-output.js'
 import { withLocalModelReplayOnly } from '../generation/model-request-admission.js'
@@ -1438,13 +1438,18 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         state.automatic_recovery = createAutomaticOutputRecovery()
         state.automatic_recovery_round = (previous.automatic_recovery_round || 1) + 1
         const selectedKeys = request.retryAnalysisId ? retryKeys : request.checkpointRetryId ? checkpointKeys : undefined
-        if (selectedKeys) state.story_retry_by_task = true
+        if (selectedKeys || state.story_work?.tasks.some(task => {
+          const fact = sourceStoryTaskResponseFact(task)
+          return fact.truncated || fact.response === 'unknown_response'
+        })) state.story_retry_by_task = true
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
         // receives a new bounded correction request before dependent tasks run.
         for (const task of state.story_work?.tasks || []) {
           if (state.story_retry_by_task && !previous.story_retry_by_task) task.retry_round = previous.automatic_recovery_round
           if (task.result !== undefined) continue
+          const fact = sourceStoryTaskResponseFact(task)
+          if (fact.truncated || fact.response === 'unknown_response') continue
           if (task.key.startsWith('fact_') && !selectedKeys) continue
           if (selectedKeys && !selectedKeys.includes(task.key)) continue
           if (state.story_retry_by_task) task.retry_round = state.automatic_recovery_round

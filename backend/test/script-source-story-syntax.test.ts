@@ -9,6 +9,7 @@ import { compactSourceStoryMaterials } from '../src/modules/script/script-source
 import { retryableSourceStoryKeys, sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
 import { createAutomaticOutputRecovery } from '../src/modules/generation/automatic-output-recovery.js'
 import { sourceAnalysisFixture } from './fixtures/script-source-analysis.js'
+import { TextOutputLimitError } from '../src/infrastructure/providers/text-errors.js'
 
 const threadsSchema = z.object({ threads: z.array(z.object({ setup: z.string(), payoff: z.string().nullable(), section_ids: z.array(z.number()) }).strict()) }).strict()
 const malformed = '{\n "threads": [\n {\n "setup": "主角持有"照夜剑"。",\n "payoff": "终局以"照夜剑"斩敌。",\n "section_ids": [0]\n }\n ]\n}'
@@ -82,6 +83,31 @@ test('partitioned synthesis saves recovered threads and audits through the actua
   assert.deepEqual(state.sections, sections)
   assert.equal(calls, total)
   assert.equal(policy, 'source-story-v8')
+})
+
+test('overview gap retains the expanded evidence when the second overview request is truncated', async () => {
+  const { state, source } = fixture()
+  let calls = 0, extra = -1
+  const ids = state.sections.map((_, id) => id)
+  await synthesizeSourceStory(state, async prompt => {
+    const marker = '【全剧整合资料】\n'
+    const input = JSON.parse(prompt.slice(prompt.lastIndexOf(marker) + marker.length))
+    if (input.part.key !== 'overview') return sourceAnalysisFixture(prompt)!
+    const read: number[] = input.evidence_input.selected_section_ids
+    if (++calls === 1) {
+      extra = ids.find(id => !read.includes(id))!
+      assert.ok(extra >= 0)
+      return JSON.stringify({ needs_section_ids: [extra], reason: '核实中段人物经历' })
+    }
+    assert.ok(read.includes(extra))
+    if (calls === 2) throw new TextOutputLimitError('{"summary":"主角持剑。","covered_section_ids":' +
+      JSON.stringify(ids) + ',"settings":[],"ending":{"summary":"残', 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    assert.match(prompt, /仅返回 ending/)
+    return JSON.stringify({ ending: { summary: '主角获胜。', section_ids: [23] } })
+  }, () => {}, new AbortController().signal, undefined, undefined, source)
+  assert.equal(calls, 3)
+  assert.equal(state.story?.summary, '主角持剑。')
+  assert.equal(state.story?.ending?.summary, '主角获胜。')
 })
 
 test('a scoped thread batch can request and cite its distant payoff', async () => {

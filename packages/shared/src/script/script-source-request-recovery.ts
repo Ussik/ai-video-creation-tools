@@ -13,10 +13,10 @@ export function sourceCheckpointResponseFact(checkpoint?: ScriptSourcePartOutput
   checkpoint = sourceCheckpointLeaf(checkpoint)
   // A completed output-limit body is progress. Unknown means the request
   // started and no body came back to keep.
-  const truncated = checkpoint?.output_limit === true && typeof checkpoint.raw === 'string' && checkpoint.raw.trim().length > 0
-  const initialUnknown = !!checkpoint?.initial_started && typeof checkpoint.raw !== 'string' && !truncated
+  const truncated = checkpoint?.output_limit === true && (typeof checkpoint.raw === 'string' || !!checkpoint.truncation)
+  const initialUnknown = !!checkpoint?.initial_started && (typeof checkpoint.raw !== 'string' || truncated)
   const correctionUnknown = !!checkpoint?.correction_started && typeof checkpoint.correction?.raw !== 'string'
-  const saved = typeof checkpoint?.raw === 'string' || typeof checkpoint?.correction?.raw === 'string'
+  const saved = truncated || typeof checkpoint?.raw === 'string' || typeof checkpoint?.correction?.raw === 'string'
   return { saved, initial_unknown: initialUnknown, correction_unknown: correctionUnknown,
     response: initialUnknown || correctionUnknown ? 'unknown_response' as const : saved ? 'saved_response' as const : 'not_started' as const,
     ...(truncated ? { truncated: true as const } : {}) }
@@ -24,7 +24,7 @@ export function sourceCheckpointResponseFact(checkpoint?: ScriptSourcePartOutput
 
 export type SourceRequestReconciliation = {
   version: 1
-  status: 'saved_response' | 'trusted_not_sent' | 'unknown_response' | 'no_pending_request' | 'inconsistent'
+  status: 'saved_response' | 'trusted_not_sent' | 'unknown_response' | 'no_pending_request' | 'inconsistent' | 'truncated'
   next: 'local_revalidate' | 'explicit_continue' | 'provider_reconcile' | 'inspect_conflict' | 'none'
   message: string
   saved_response: boolean

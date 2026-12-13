@@ -1,4 +1,5 @@
 import { db } from '../../infrastructure/database/db.js'
+import { z } from 'zod'
 import { TextOutputLimitError } from '../../infrastructure/providers/text-errors.js'
 
 export function isSourceStoryPartContract(name?: string): boolean {
@@ -57,21 +58,21 @@ export function sourceStoryAttemptMatchesTask(projectId: string, scope: string, 
   return !attempt?.task_key || attempt.task_key === taskKey
 }
 
-/** Earliest settled output-limit body for one story task. A miss never dispatches. */
-export function settledStoryListPartial(runId: string, taskKey: string): string | undefined {
-  if (!/^(timeline|threads|uncertainties):/.test(taskKey)) return
-  try {
-    const rows = db.prepare(`SELECT r.result FROM source_model_requests r
-      JOIN source_story_request_attempts a
-        ON a.project_id = r.project_id AND a.scope = r.scope AND a.request_key = r.request_key
-      WHERE r.run_id = ? AND a.task_key = ? AND r.state = 'settled' AND r.delivery = 'completed'
-      ORDER BY r.updated_at ASC`).all(runId, taskKey) as Array<{ result: string | null }>
-    for (const row of rows) {
-      if (!row.result) continue
-      const parsed = JSON.parse(row.result) as { partialText?: unknown }
-      if (typeof parsed.partialText === 'string' && parsed.partialText.trim()) return parsed.partialText
-    }
-  } catch { /* Ledger tables are absent until recovery is initialized. */ }
+const tokenCount = z.number().int().nonnegative().optional()
+const settledLimit = z.object({
+  reason: z.enum(['length', 'max_output_tokens']), partialText: z.string().optional(),
+  outputLimit: z.number().int().positive().optional(),
+  usage: z.object({ input_tokens: tokenCount, output_tokens: tokenCount, reasoning_tokens: tokenCount }).strict().optional(),
+}).strict()
+
+export function parseSourceStoryLimit(result: string | null) {
+  if (!result) return
+  let value: unknown
+  try { value = JSON.parse(result) } catch { return }
+  const parsed = settledLimit.safeParse(value)
+  if (!parsed.success) return
+  const { partialText, reason, usage, outputLimit } = parsed.data
+  return { error: new TextOutputLimitError(partialText ?? '', reason, usage, outputLimit), missing: partialText === undefined }
 }
 
 export function sourceStoryOutputLimit(error: TextOutputLimitError): string {
@@ -85,7 +86,10 @@ export function readSourceStoryResponse(row: { state: string; delivery: string; 
   if (row.delivery !== 'completed' || row.result === null) return
   if (row.state === 'completed') return row.result
   if (row.state === 'settled') {
-    const { partialText, reason, usage, outputLimit } = JSON.parse(row.result)
-    throw new TextOutputLimitError(partialText, reason, usage, outputLimit)
+    const limit = parseSourceStoryLimit(row.result)
+    if (limit) throw limit.error
+    throw Object.assign(new Error('原请求缺少可验证的结束原因，需核对原单'), {
+      code: 'source_request_unknown', delivery: 'unknown', statusCode: 409, retryable: false,
+    })
   }
 }

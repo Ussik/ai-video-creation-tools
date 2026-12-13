@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { TextOutputLimitError, TextProviderError } from '../src/infrastructure/providers/text-errors.js'
+import { claimModelAttempt } from '../src/modules/generation/model-execution.js'
+import { currentStructuredDispatchIntent } from '../src/modules/generation/model-request-admission.js'
 import { sourceStoryProgress, sourceStoryResume } from '../src/modules/script/script-source-story-progress.js'
 import { readClosedStoryItems } from '../src/modules/script/script-source-story-list-cursor.js'
 import { synthesizeSourceStory } from '../src/modules/script/script-source-story.js'
@@ -119,7 +121,7 @@ test('saved truncated text is submitted on re-entry without buying it again', as
   assert.equal(task.output_candidate?.checkpoint.output_limit, true)
   assert.equal(task.output_candidate?.checkpoint.initial_started, undefined)
   assert.match(String(task.output_candidate?.checkpoint.raw), /角色0听见钟声/)
-  assert.equal(sourceStoryTaskStatus(state), 'pending')
+  assert.equal(sourceStoryTaskStatus(state), 'truncated')
   assert.notEqual(sourceStoryResume(state)?.action, 'reconcile_request')
   const before = windows.length
   const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
@@ -128,6 +130,134 @@ test('saved truncated text is submitted on re-entry without buying it again', as
   assert.ok(story.timeline.some(item => item.summary.includes('角色0')))
   assert.ok(story.timeline.some(item => item.summary.includes('角色1')))
   assert.equal(story.timeline.length, 4)
+})
+
+const heldOverview = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
+const finalEnding = { summary: '众人回家。', section_ids: [3] }
+
+test('overview gap resumes a saved child response after restart without buying either request again', async () => {
+  const { state, source } = manuscript()
+  const calls: string[] = []
+  let snapshot: ScriptSourceAnalysis | undefined
+  const generate = async (prompt: string, contract?: { schema: unknown }) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    calls.push(prompt)
+    if (calls.length === 1) throw new TextOutputLimitError(heldOverview, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    assert.match(prompt, /仅返回 ending/)
+    assert.deepEqual(Object.keys((contract!.schema as { properties: object }).properties), ['ending'])
+    return JSON.stringify({ ending: finalEnding })
+  }
+  const persist = () => {
+    const progress = state.story_work?.tasks[0]?.overview_progress
+    if (!snapshot && progress?.windows.ending?.raw) {
+      snapshot = structuredClone(state)
+      throw new Error('simulated restart')
+    }
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, persist, signal(), undefined, 1000, source), /检查点保存失败/)
+  assert.ok(snapshot)
+  const task = snapshot.story_work!.tasks[0]!
+  assert.equal(task.output_candidate?.checkpoint.truncation?.output_limit, 8192)
+  assert.equal(task.output_candidate?.checkpoint.truncation?.usage?.output_tokens, 8192)
+  assert.deepEqual(task.overview_progress?.gaps, ['结局'])
+  assert.equal(sourceStoryProgress(snapshot)?.pending[0]?.status, 'truncated')
+  assert.equal(sourceStoryResume(snapshot)?.action, 'continue')
+  for (let i = 0; i < 2; i++) {
+    const story = await synthesizeSourceStory(snapshot, generate, () => {}, signal(), undefined, 1000, source)
+    assert.equal(story.summary, '钟声引发调查。')
+    assert.deepEqual(story.ending, finalEnding)
+    assert.equal(story.settings?.[0]?.description, '钟声')
+    assert.equal(task.retry_history?.at(-1)?.candidate?.raw, heldOverview)
+    assert.equal(calls.length, 2)
+  }
+})
+
+test('overview gap reads an interrupted child by its saved intent and never resends on a miss', async () => {
+  const { state, source } = manuscript()
+  let calls = 0, reads = 0, child = ''
+  const generate = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    if (++calls === 1) throw new TextOutputLimitError(heldOverview, 'length')
+    child = prompt
+    throw new Error('simulated crash after child dispatch')
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  const snapshot = structuredClone(state)
+  const window = snapshot.story_work!.tasks[0]!.overview_progress!.windows.ending!
+  const intent = structuredClone(window.initial_started!)
+  const replay = Object.assign(generate, { readCompleted: async (prompt: string) => {
+    if (prompt !== child) return
+    assert.equal(currentStructuredDispatchIntent()?.intent_id, intent.intent_id)
+    if (++reads === 2) return JSON.stringify({ ending: finalEnding })
+  } })
+  const resume = () => synthesizeSourceStory(snapshot, replay, () => {}, signal(), undefined, 1000, source)
+  delete window.input_hash
+  await assert.rejects(resume())
+  assert.equal(reads, 0)
+  assert.deepEqual(window.initial_started, intent)
+  window.input_hash = intent.input_hash
+  await assert.rejects(resume())
+  assert.deepEqual(window.initial_started, intent)
+  assert.deepEqual((await resume()).ending, finalEnding)
+  assert.equal(reads, 2)
+  assert.equal(calls, 2)
+})
+
+test('overview gap leaves no dispatch marker for an unaffordable child', async () => {
+  const { state, source } = manuscript()
+  let calls = 0
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    calls++
+    for (let i = 0; i < 2; i++) claimModelAttempt()
+    throw new TextOutputLimitError(heldOverview, 'length')
+  }, () => {}, signal(), undefined, 1000, source), { code: 'model_attempts_exhausted' })
+  assert.equal(calls, 1)
+  const progress = state.story_work!.tasks[0]!.overview_progress!
+  assert.deepEqual(progress.gaps, ['结局'])
+  assert.equal(progress.windows.ending?.initial_started, undefined)
+})
+
+test('overview gap keeps closed settings and excludes invalid or unfinished items', async () => {
+  const { state, source } = manuscript()
+  const fields: string[] = []
+  const story = await synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    const field = /仅返回 (\w+)/.exec(prompt)?.[1]
+    if (!field) throw new TextOutputLimitError('{"result":{"summary":"调查钟声。","covered_section_ids":[0,1,2,3],"ending":{"summary":"无效","section_ids":[9]},"settings":[{"description":"已存","section_ids":[0]},{"description":"错误","section_ids":[8]},{"description":"残句', 'length')
+    fields.push(field)
+    if (field === 'ending') return JSON.stringify({ ending: finalEnding })
+    assert.match(prompt, /已存/)
+    assert.doesNotMatch(prompt, /残句/)
+    return JSON.stringify({ settings: [{ description: '补缺', section_ids: [2] }] })
+  }, () => {}, signal(), undefined, 1000, source)
+  assert.deepEqual(fields, ['ending', 'settings'])
+  assert.deepEqual(story.settings?.map(item => item.description), ['已存', '补缺'])
+})
+
+test('overview gap blocks a disconnected child and stops after a repeated output limit', async () => {
+  for (const disconnected of [true, false]) {
+    const { state, source } = manuscript()
+    let calls = 0
+    const run = () => synthesizeSourceStory(state, async prompt => {
+      const { part } = inputFrom(prompt)
+      if (part.kind !== 'overview') return JSON.stringify(reply(part))
+      if (++calls === 1) throw new TextOutputLimitError(heldOverview, 'length')
+      if (!disconnected) throw new TextOutputLimitError('{"ending":', 'length')
+      throw Object.assign(new TextProviderError('中断', false, 'stream_disconnected'), {
+        delivery: 'output_started', outputStarted: true, responseTerminated: false,
+      })
+    }, () => {}, signal(), undefined, 1000, source)
+    await assert.rejects(run())
+    assert.equal(sourceStoryResume(state)?.action, disconnected ? 'reconcile_request' : 'blocked')
+    assert.equal(!!state.story_work!.tasks[0]!.overview_progress?.windows.ending?.initial_started, disconnected)
+    await assert.rejects(run())
+    assert.equal(calls, 2)
+  }
 })
 
 test('a request whose body never came back still requires reconciliation', async () => {

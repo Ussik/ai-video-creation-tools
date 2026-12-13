@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { db, now } from '../../infrastructure/database/db.js'
+import type { SourceRecoveryEpoch, SourceRequestRow } from './source-request-recovery.js'
+import { parseSourceStoryLimit, sourceStoryAttemptKeys } from './source-story-request-attempts.js'
 import type { StructuredOutputCheckpoint } from '../generation/model-output-checkpoints.js'
 import { markLocalModelAdmissionDenied, type LocalModelAdmissionReason, type StructuredDispatchIntent } from '../generation/model-request-admission.js'
 
@@ -33,6 +35,62 @@ type Event = {
   ledger_binding: string; observed_at: string; evidence_hash: string
 }
 const eventHash = ({ evidence_hash: _, ...event }: Event) => hash({ policy: 'source-local-admission-v1', ...event })
+
+/** A settled row alone does not identify the sender. Reconstruct the dispatch
+ * snapshot using only the fields the provider is allowed to finish updating. */
+type StoryDispatchQuery = {
+  scope: string; runs: string[]; taskKey: string; intent: StructuredDispatchIntent; wireKey?: string
+}
+export function verifiedStoryDelivery(projectId: string, query: StoryDispatchQuery) {
+  const { scope, runs, taskKey, intent } = query
+  if (!intent.intent_id || intent.phase !== 'initial' || intent.input_hash !== intent.initial_input_hash ||
+    !/^[a-f0-9]{64}$/.test(intent.input_hash) || !exists('source_model_admission_events') ||
+    !exists('source_story_request_attempts') || !exists('source_request_dispatch_links')) return
+  const events = db.prepare('SELECT * FROM source_model_admission_events WHERE project_id=? AND intent_id=?')
+    .all(projectId, intent.intent_id) as Event[]
+  const [event] = events
+  if (events.length !== 1 || !event || event.scope !== scope || !runs.includes(event.run_id) ||
+    event.phase !== intent.phase || event.outcome !== 'dispatched' || event.reason_code || event.error_code ||
+    event.input_hash !== intent.input_hash || event.initial_input_hash !== intent.initial_input_hash ||
+    eventHash(event) !== event.evidence_hash) return
+  const key = event.request_key
+  const attempt = db.prepare('SELECT task_key,wire_key FROM source_story_request_attempts WHERE project_id=? AND scope=? AND request_key=?')
+    .get(projectId, scope, key) as { task_key: string; wire_key: string } | undefined
+  if (!attempt || attempt.task_key !== taskKey || !/^[a-f0-9]{64}$/.test(attempt.wire_key) ||
+    query.wireKey && query.wireKey !== attempt.wire_key) return
+  const keys = sourceStoryAttemptKeys(projectId, scope, attempt.wire_key)
+  if (keys[0] !== key || key !== attempt.wire_key && key !== hash(['source-story-request-attempt-v1', attempt.wire_key, keys[1]])) return
+  const owners = db.prepare(`SELECT id FROM source_model_admission_events
+    WHERE project_id=? AND scope=? AND request_key=? AND run_id=? AND outcome='dispatched'`)
+    .all(projectId, scope, key, event.run_id)
+  if (owners.length !== 1) return
+  const snapshot = ledgerSnapshot(projectId, scope, key)
+  const epoch = snapshot.epochs.at(-1) as SourceRecoveryEpoch | undefined
+  if (snapshot.epochs.filter(value => (value as SourceRecoveryEpoch).run_id === event.run_id).length > 1 ||
+    epoch && (snapshot.base as SourceRequestRow | null)?.run_id === event.run_id) return
+  const row = epoch ?? snapshot.base as SourceRequestRow | null
+  if (!snapshot.base || snapshot.late_events.length || !row || row.run_id !== event.run_id ||
+    !['completed', 'settled'].includes(row.state) || row.delivery !== 'completed' || row.result === null) return
+  const { state, result } = row
+  const link = snapshot.links[0] as { run_id: string; source_updated_at: string; local_request_id: string; upstream_request_id: string | null } | undefined
+  if (!epoch && (snapshot.links.length !== 1 || link?.run_id !== row.run_id)) return
+  const stamp = epoch ? epoch.consumed_at : link?.source_updated_at
+  const local = epoch ? epoch.local_request_id : link?.local_request_id
+  if (!local || !stamp || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(local)) return
+  const version = hash([event, snapshot, attempt])
+  if (epoch) epoch.upstream_request_id = null
+  else link!.upstream_request_id = null
+  Object.assign(row, { state: 'dispatched', delivery: 'unknown', result: null, updated_at: stamp })
+  if (hash(snapshot) !== event.ledger_binding) return
+  return { state, result, version, dispatch: { run_id: row.run_id, request_key: key, local_request_id: local,
+    ...(epoch ? { epoch_id: epoch.id } : {}) } }
+}
+export function verifiedStoryTruncation(projectId: string, query: StoryDispatchQuery) {
+  const delivery = verifiedStoryDelivery(projectId, query)
+  if (delivery?.state !== 'settled') return
+  const limit = parseSourceStoryLimit(delivery.result)
+  if (limit) return { ...limit, version: delivery.version, dispatch: delivery.dispatch }
+}
 export function recordSourceModelAdmission(projectId: string, runId: string, scope: string, requestKey: string,
   intent: StructuredDispatchIntent | undefined, outcome: 'denied' | 'dispatched', reason: LocalModelAdmissionReason | null = null, issue?: unknown) {
   if (!intent) return
