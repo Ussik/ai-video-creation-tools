@@ -11,10 +11,10 @@ import { scriptDiagnosticDisplayText } from './script-display-text'
 import DirectorTaskPreview from './DirectorTaskPreview'
 import './director-activity.css'
 
-export default function DirectorActivity({ activity, execution, pending, failed, historical = false, disabled, compact = false, suppressDraftAction = false, suppressStopAction = false, onOpenDraft, onOpenDocuments, onOpenSource, onRetry, onRecover, onStop, onContinue, onContinueWithModel, continueModelName }: {
+export default function DirectorActivity({ activity, execution, pending, failed, historical = false, disabled, compact = false, suppressDraftAction = false, suppressStopAction = false, suppressResultSummary = false, onOpenDraft, onOpenDocuments, onOpenSource, onRetry, onRecover, onStop, onContinue, onContinueWithModel, continueModelName }: {
   activity?: ScriptActivity[]; execution?: ScriptExecution; pending?: boolean; failed?: boolean; disabled?: boolean;
   historical?: boolean;
-  compact?: boolean; suppressDraftAction?: boolean; suppressStopAction?: boolean;
+  compact?: boolean; suppressDraftAction?: boolean; suppressStopAction?: boolean; suppressResultSummary?: boolean;
   onOpenDraft?: () => void; onOpenDocuments?: () => void; onOpenSource?: (source: ScriptActivityTarget) => void;
   onContinueWithModel?: () => void; continueModelName?: string;
   onContinue?: () => void; onRetry?: () => void; onRecover?: () => void; onStop?: () => void;
@@ -64,7 +64,7 @@ export default function DirectorActivity({ activity, execution, pending, failed,
     {execution?.targets?.length ? <p className="sd-activity-scope">处理范围：{execution.targets.join('、')}</p> : null}
     {pending ? <div className="sd-activity-current" role="status"><span className="sd-activity-current-dot" /><div><strong>{currentLabel}</strong><p>{summary}</p></div>
       {active && <time title="当前步骤已用时">{formatProcessingDuration(activeMs)}</time>}
-    </div> : <p className="sd-activity-result">{summary}</p>}
+    </div> : !suppressResultSummary && <p className="sd-activity-result">{summary}</p>}
     {pending && (waiting || showStopAction) && <div className="sd-activity-wait">{waiting && <span>当前步骤仍在处理中，已等待 {formatProcessingDuration(activeMs)}。</span>}{showStopAction && <Button type="button" className="sd-activity-stop" onClick={onStop} data-workspace-control="" variant="subtle"><Square size={11} fill="currentColor" aria-hidden="true" />停止任务</Button>}</div>}
     {!pending && onContinue && <Button type="button" className="sd-activity-continue" disabled={disabled} onClick={onContinue} variant="light" size="xs">继续未完成步骤</Button>}
     {!pending && onContinueWithModel && <Button type="button" disabled={disabled} onClick={onContinueWithModel} variant="subtle" size="xs">换用{continueModelName || '所选模型'}继续</Button>}

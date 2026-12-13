@@ -32,6 +32,7 @@ export function hasRetainedGenerationWork(checkpoint: GenerationCheckpoint): boo
     if (Array.isArray(state.pendingArtifacts) && state.pendingArtifacts.length > 0) return true
     if (Array.isArray(state.blockedArtifacts) && state.blockedArtifacts.length > 0) return true
     if (Array.isArray(state.blockedScenes) && state.blockedScenes.length > 0) return true
+    if (Array.isArray(state.sceneIssues) && state.sceneIssues.length > 0) return true
     return ['artifacts', 'scenes', 'blocks'].some(key => !Array.isArray(state[key]) || state[key].length > 0)
   })
 }

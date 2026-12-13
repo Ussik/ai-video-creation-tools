@@ -665,6 +665,97 @@ test('confirming stages preserves other documents, episodes, scene IDs and exist
   assert.deepEqual((await call<{ script: typeof revised }>('GET', `/api/projects/${project.id}`)).script, afterAdd.script)
 })
 
+test('ordinary same-version updates keep episodes contiguous and match scene identity without source IDs', async () => {
+  const project = await call<{ id: string }>('POST', '/api/projects', { name: '分集更新身份' })
+  type DraftScene = { source_scene_id?: string; heading: string; location: string; time_of_day: string; characters: string; action: string; dialogue: string; narration: string; duration: number }
+  const scene = (heading: string, action: string): DraftScene => ({ heading, location: '车站', time_of_day: '夜', characters: '林舟', action, dialogue: `${heading}对白`, narration: '', duration: 10 })
+  const save = async (scenes: DraftScene[], payload: Record<string, unknown> = {}) => call<{ scenes: Array<Scene & { episode_number: number }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, {
+    stage: 'episode', episode_number: 1, source_version: null, scene_coverage_confirmed: true,
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第1集正文。' }], scenes, ...payload,
+  })
+  const first = await save([scene('出租车', '林舟在出租车里发现旧车票。'), scene('站台', '林舟在站台核对时刻表。')])
+  const cabId = first.scenes.find(item => item.heading === '出租车')!.id
+  const platformId = first.scenes.find(item => item.heading === '站台')!.id
+  const shots = await call<{ shots: Shot[] }>('POST', `/api/projects/${project.id}/script/convert-to-shots`, { scene_ids: [cabId, platformId] })
+  await call('PUT', `/api/projects/${project.id}/script/director/draft`, {
+    stage: 'episode', episode_number: 2, source_version: null, scene_coverage_confirmed: true,
+    artifacts: [{ artifact_type: 'episode_script', title: '第2集', content: '第2集正文。' }], scenes: [scene('码头', '第2集码头事实。')],
+  })
+  const before = (await call<{ script: Script & { artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string; updated_at: string; status: string }> } }>('GET', `/api/projects/${project.id}`)).script
+  const update = [scene('站台', '站台对白保留，动作有修订。'), scene('出租车', '出租车动作保留。'), scene('码头', '第1集新增的码头场。')]
+  const saved = await save(update, { episode_version: episodeVersion(project.id, before as never, { stage: 'episode', episode_number: 1, artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第1集正文。' }], scenes: update } as never) })
+  const episodeOne = saved.scenes.filter(item => item.episode_number === 1)
+  const episodeTwo = saved.scenes.filter(item => item.episode_number === 2)
+  assert.deepEqual(episodeOne.map(item => item.heading), ['站台', '出租车', '码头'])
+  assert.deepEqual(episodeOne.map(item => item.position), [0, 1, 2])
+  assert.equal(episodeTwo.length, 1)
+  assert.equal(episodeTwo[0]!.position, 3, 'later episodes stay one contiguous block after the edited episode')
+  assert.equal(episodeOne.find(item => item.heading === '站台')!.id, platformId)
+  assert.equal(episodeOne.find(item => item.heading === '出租车')!.id, cabId)
+  assert.ok(![cabId, platformId].includes(episodeOne.find(item => item.heading === '码头')!.id))
+  const afterShots = all<Shot>('SELECT * FROM shots WHERE project_id=? ORDER BY position', project.id)
+  assert.equal(afterShots.length, 2)
+  for (const shot of shots.shots) {
+    assert.equal(afterShots.find(item => item.id === shot.id)!.source_scene_id, shot.source_scene_id)
+    const boundHeading = saved.scenes.find(item => item.id === shot.source_scene_id)!.heading
+    assert.equal(shot.source_scene_id, boundHeading === '出租车' ? cabId : platformId, 'each shot stays with its own scene after reordering')
+  }
+  assert.equal(episodeTwo[0]!.action, '第2集码头事实。')
+  const after = (await call<{ script: Script & { artifacts: Array<{ id: string; artifact_type: string; episode_number: number; content: string; updated_at: string; status: string }> } }>('GET', `/api/projects/${project.id}`)).script
+  assert.equal(after.artifacts.find(item => item.episode_number === 2)!.content, '第2集正文。')
+  const episodeTwoDraft = { stage: 'episode', episode_number: 2, artifacts: [{ artifact_type: 'episode_script', title: '第2集', content: '第2集正文。' }], scenes: [scene('码头', '第2集码头事实。')] }
+  assert.equal(episodeVersion(project.id, after as never, episodeTwoDraft as never), episodeVersion(project.id, before as never, episodeTwoDraft as never),
+    'inserting a scene in episode one does not change episode two\'s version')
+  const episodeTwoUpdate = [scene('码头', '第2集码头事实。'), scene('灯塔', '第2集新增灯塔场。')]
+  const afterSecond = await call<{ scenes: Array<Scene & { episode_number: number }> }>('PUT', `/api/projects/${project.id}/script/director/draft`, {
+    stage: 'episode', episode_number: 2, source_version: null, scene_coverage_confirmed: true, episode_version: episodeVersion(project.id, after as never, {
+      stage: 'episode', episode_number: 2, artifacts: [{ artifact_type: 'episode_script', title: '第2集', content: '第2集正文。' }], scenes: episodeTwoUpdate,
+    } as never), artifacts: [{ artifact_type: 'episode_script', title: '第2集', content: '第2集正文。' }], scenes: episodeTwoUpdate,
+  })
+  assert.deepEqual(afterSecond.scenes.filter(item => item.episode_number === 1).map(item => item.position), [0, 1, 2])
+  assert.deepEqual(afterSecond.scenes.filter(item => item.episode_number === 2).map(item => item.position), [3, 4])
+  assert.deepEqual(afterSecond.scenes.filter(item => item.episode_number === 2).map(item => item.heading), ['码头', '灯塔'])
+  const afterSecondRead = (await call<{ script: Script }>('GET', `/api/projects/${project.id}`)).script
+  assert.deepEqual(afterSecondRead.scenes.filter(item => item.episode_number === 1).map(item => item.heading), ['站台', '出租车', '码头'])
+})
+
+test('ambiguous or replaced scene identity blocks writes while explicit IDs and explicit deletion remain available', async () => {
+  const project = await call<{ id: string }>('POST', '/api/projects', { name: '分集身份边界' })
+  type DraftScene = { source_scene_id?: string; heading: string; location: string; time_of_day: string; characters: string; action: string; dialogue: string; narration: string; duration: number }
+  const twin = (): DraftScene => ({ heading: '同名场', location: '', time_of_day: '', characters: '', action: '完全相同的事实。', dialogue: '相同的对白。', narration: '', duration: 10 })
+  const save = async (scenes: DraftScene[], version?: string) => app.inject({ method: 'PUT', url: `/api/projects/${project.id}/script/director/draft`, payload: {
+    stage: 'episode', episode_number: 1, source_version: null, scene_coverage_confirmed: true, ...(version ? { episode_version: version } : {}),
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第1集正文。' }], scenes,
+  } })
+  assert.equal((await save([twin(), twin()])).statusCode, 200)
+  const snapshot = async () => (await call<{ script: any }>('GET', `/api/projects/${project.id}`)).script
+  const current = await snapshot()
+  const version = (scenes: DraftScene[]) => episodeVersion(project.id, current as never, { stage: 'episode', episode_number: 1, artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第1集正文。' }], scenes } as never)
+  const before = JSON.stringify(current.scenes)
+  const ambiguous = await save([twin(), twin()], version([twin(), twin()]))
+  assert.equal(ambiguous.statusCode, 409, ambiguous.body)
+  assert.equal(JSON.parse(ambiguous.body).code, 'episode_scene_identity_review_required')
+  assert.equal(JSON.stringify((await snapshot()).scenes), before, 'ambiguous identity writes nothing')
+  const replacement = [{ ...twin(), heading: '完全替换场', action: '完全不同的新事实。', dialogue: '' } as DraftScene, twin()]
+  const replaced = await save(replacement, version(replacement))
+  assert.equal(replaced.statusCode, 409, replaced.body)
+  assert.equal(JSON.parse(replaced.body).code, 'episode_scene_identity_review_required')
+  assert.match(replaced.body, /无法唯一确认/)
+  assert.equal(JSON.stringify((await snapshot()).scenes), before, 'replacement without identity writes nothing')
+  const ids = current.scenes.map(scene => scene.id)
+  const explicit = await save([{ ...twin(), source_scene_id: ids[1] }, { ...twin(), source_scene_id: ids[0] }], version([twin(), twin()]))
+  assert.equal(explicit.statusCode, 200, explicit.body)
+  const reordered = (await snapshot()).scenes
+  assert.deepEqual(reordered.map(scene => scene.id), [ids[1], ids[0]])
+  const deleted = await call<{ ok: boolean }>('DELETE', `/api/script-scenes/${ids[1]}`, undefined)
+  assert.equal(deleted.ok, true)
+  const afterDelete = await snapshot()
+  const remaining = afterDelete.scenes[0]!
+  const deleteUpdate = await save([{ ...twin(), heading: remaining.heading, action: remaining.action, dialogue: remaining.dialogue }], episodeVersion(project.id, afterDelete as never, { stage: 'episode', episode_number: 1, artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第1集正文。' }], scenes: [{ ...twin(), heading: remaining.heading }] } as never))
+  assert.equal(deleteUpdate.statusCode, 200, deleteUpdate.body)
+  assert.equal((await snapshot()).scenes.length, 1)
+})
+
 test('script director conversations persist per project and replace their messages atomically', async () => {
   const project = await call<{ id: string }>('POST', '/api/projects', { name: '对话保存' })
   const saved = await call<{ id: string; label: string; messages: Array<{ role: string; text: string }> }>(

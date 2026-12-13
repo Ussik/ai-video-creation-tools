@@ -10,6 +10,7 @@ const directory = await mkdtemp(join(tmpdir(), 'studio-episode-scene-continuatio
 process.env.VIDEO_STUDIO_DATA_DIR = directory
 const { buildApp } = await import('../src/app.js')
 const { db, all } = await import('../src/infrastructure/database/db.js')
+const { episodeVersion } = await import('../src/modules/script/script-document-tools.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'episode continuation regression uses an isolated database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -271,6 +272,89 @@ test('one episode envelope carries the script and its scenes, and a missing scen
   }
 })
 
+
+test('ordinary supplement and tool-draft commits refuse positional incident identity and preserve shots', async t => {
+  const f = await fixture()
+  const first = threeScenes[0]!, second = threeScenes[2]!
+  const content = `第1场 ${first.heading}\n${first.action}\n${first.dialogue}\n第2场 ${second.heading}\n${second.action}\n${second.dialogue}`
+  await adopt(f, { draft: legacyDraft([first, second], content) }, 200)
+  const saved = f.formal().scenes
+  const firstId = saved.find(scene => scene.heading === first.heading)!.id
+  const secondId = saved.find(scene => scene.heading === second.heading)!.id
+  const shots = await api('POST', `/api/projects/${f.project.id}/script/convert-to-shots`, { scene_ids: [firstId, secondId] })
+  db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(f.project.id)
+  const snapshot = () => { const formal = f.formal(); return { outline: formal.script[0]?.outline || '', characters: formal.script[0]?.characters || '',
+    generation_options: {}, artifacts: formal.documents, scenes: formal.scenes } }
+  const draft = (scenes: unknown[], extra: Record<string, unknown> = {}) => ({ stage: 'episode', operation: 'supplement', episode_number: 1,
+    source_version: null, scene_coverage_confirmed: true,
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: scenes.map((item: any, index: number) => `第${index + 1}场 ${item.heading}\n${item.action}\n${item.dialogue}`).join('\n') }],
+    scenes, ...extra })
+  const put = async (scenes: unknown[], extra: Record<string, unknown> = {}) => app.inject({ method: 'PUT', url: `${f.director}/draft`,
+    payload: draft(scenes, { ...extra, episode_version: episodeVersion(f.project.id, snapshot() as never, draft(scenes) as never) }) })
+  const reversed = await put([second, first])
+  assert.equal(reversed.statusCode, 200, reversed.body)
+  const updated = f.formal().scenes
+  assert.equal(updated.find(scene => scene.heading === second.heading)!.id, secondId)
+  assert.equal(updated.find(scene => scene.heading === first.heading)!.id, firstId)
+  for (const shot of shots.shots) {
+    const bound = updated.find(scene => scene.id === shot.source_scene_id)!
+    assert.equal(shot.source_scene_id, bound.heading === first.heading ? firstId : secondId, 'shots stay with their scene content')
+  }
+  assert.equal(f.formal().documents.filter(doc => doc.episode_number === 1).length, 1, 'the missing document is created once')
+  const stableScenes = JSON.stringify(f.formal().scenes), stableShots = JSON.stringify(all('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id))
+  const ambiguous = await put([{ ...first, heading: first.heading }, { ...first, heading: first.heading }], { operation: 'generate' })
+  assert.equal(ambiguous.statusCode, 409, ambiguous.body)
+  assert.equal(JSON.parse(ambiguous.body).code, 'episode_scene_identity_review_required')
+  assert.equal(JSON.stringify(f.formal().scenes), stableScenes, 'ambiguous identity writes no scene')
+  assert.equal(JSON.stringify(all('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id)), stableShots, 'ambiguous identity keeps shots')
+  const partial = await put([{ ...second, source_scene_id: secondId }, { ...first }], { operation: 'generate' })
+  assert.equal(partial.statusCode, 422, partial.body)
+  assert.equal(JSON.parse(partial.body).code, 'episode_scene_identity_missing')
+  assert.equal(JSON.stringify(f.formal().scenes), stableScenes, 'a partial identity set writes nothing')
+  const explicit = await put([{ ...second, source_scene_id: secondId }, { ...first, source_scene_id: firstId }], { operation: 'generate' })
+  assert.equal(explicit.statusCode, 200, explicit.body)
+  const appended = await put([{ ...first }, { ...second }, { ...scene, heading: '新增场', action: '新增动作。' }], { operation: 'generate' })
+  assert.equal(appended.statusCode, 200, appended.body)
+  const final = f.formal().scenes
+  assert.equal(final.find(scene => scene.heading === first.heading)!.id, firstId)
+  assert.equal(final.find(scene => scene.heading === second.heading)!.id, secondId)
+  assert.ok(![firstId, secondId].includes(final.find(scene => scene.heading === '新增场')!.id))
+})
+
+test('director tool-draft supplement maps reversed scenes by content or blocks ambiguity before commit', async t => {
+  const f = await fixture()
+  const first = threeScenes[0]!, second = threeScenes[2]!
+  const content = `第1场 ${first.heading}\n${first.action}\n${first.dialogue}\n第2场 ${second.heading}\n${second.action}\n${second.dialogue}`
+  await adopt(f, { draft: legacyDraft([first, second], content) }, 200)
+  const saved = f.formal().scenes
+  const firstId = saved.find(scene => scene.heading === first.heading)!.id
+  const secondId = saved.find(scene => scene.heading === second.heading)!.id
+  db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(f.project.id)
+  const before = f.formal()
+  mockScenes(t, [second, first], `第1场 ${second.heading}\n${second.action}\n${second.dialogue}\n第2场 ${first.heading}\n${first.action}\n${first.dialogue}`, '第1集')
+  const workflow = { stage: 'episode', operation: 'supplement', scope: 'episode', episode_number: 1, intent: 'stage_design', artifact_types: ['episode_script'] }
+  const result = await api('POST', `${f.director}/chat`, { model_id: f.model.id, mode: 'script', use_tools: true, workflow, messages: [{ role: 'user', text: '补齐本集缺失正文和分场。' }] })
+  assert.ok(result.tool_draft, result.reply)
+  assert.equal(result.tool_draft.workflow.scenes.find((scene: any) => scene.heading === second.heading).source_scene_id, secondId)
+  assert.equal(result.tool_draft.workflow.scenes.find((scene: any) => scene.heading === first.heading).source_scene_id, firstId)
+  await api('POST', `${f.director}/tool-drafts/${result.tool_draft.id}/commit`, { version: result.tool_draft.version, approved: true })
+  const after = f.formal().scenes
+  assert.equal(after.find(scene => scene.heading === second.heading)!.id, secondId)
+  assert.equal(after.find(scene => scene.heading === first.heading)!.id, firstId)
+
+  const ambiguousFixture = await fixture()
+  const sameContent = `第1场 ${first.heading}\n${first.action}\n${first.dialogue}`
+  await adopt(ambiguousFixture, { draft: legacyDraft([first], sameContent) }, 200)
+  const ambiguousSaved = ambiguousFixture.formal().scenes[0]!
+  db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(ambiguousFixture.project.id)
+  const ambiguousBefore = ambiguousFixture.formal()
+  mockScenes(t, [first, first], `第1场 ${first.heading}\n${first.action}\n${first.dialogue}`, '第1集')
+  const blocked = await app.inject({ method: 'POST', url: `${ambiguousFixture.director}/chat`, payload: { model_id: ambiguousFixture.model.id, mode: 'script', use_tools: true, workflow, messages: [{ role: 'user', text: '补齐本集缺失正文和分场。' }] } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'episode_scene_identity_review_required')
+  assert.deepEqual(ambiguousFixture.formal(), ambiguousBefore)
+  assert.equal(ambiguousFixture.formal().scenes[0]!.id, ambiguousSaved.id)
+})
 test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {
   for (const useTools of [true, false]) await t.test(useTools ? 'tool draft' : 'JSON draft', async t => {
     const f = await fixture(), before = f.formal(), contracts: string[] = []

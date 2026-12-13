@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { createStreamScope } from '@video-studio/shared/script/script-stream-policy'
 import { scriptArtifactLabels, scriptArtifactTypes, scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
 import { scriptTaskArtifactTypes } from '@video-studio/shared/script/script-task-contract'
+import { episodeSceneIssueLimits } from '@video-studio/shared/script/episode-scene-coverage'
 import { TextOutputLimitError, TextProviderError } from '../../infrastructure/providers/text-errors.js'
 import { generateStructuredOutput, restoreOptionalNulls, type OutputContract } from '../generation/model-output.js'
 import { parseStructuredOutput } from '../generation/structured-output.js'
@@ -14,7 +15,8 @@ import { repairStageScenes } from './script-stage-scene-repair.js'
 import { stageSemanticBlock, emptyStageBlockStructure, normalizeStageBlock, stageBlockScopeConflict } from './script-stage-block-repair.js'
 import { createGenerationSteps, type GenerationSteps } from './script-generation-steps.js'
 import { createBlockStreamReader, createWorkflowStreamReader, recoverBlockStream, recoverWorkflowStream } from './script-streamed-units.js'
-import { workflowDraftFieldInstructions, workflowEnvelope, workflowGenerationDraftSchema, workflowScene, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
+import { parseEpisodeSceneSlots, sceneIssueProblems, workflowDraftFieldInstructions, workflowEnvelope, workflowGenerationDraftSchema, workflowScene, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
+import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 
 /** The callback receives the cumulative text for this one response. Ordinary
  * two-argument generators remain usable, including non-streaming providers. */
@@ -58,7 +60,8 @@ export const stageInitialResponseDiagnosticSchema = z.object({
 const surplusSchema = z.array(blockedUnit).max(scriptArtifactTypes.length)
 export const stageContinuationStateSchema = z.object({
   version: z.literal(1), round: z.number().int().nonnegative(), initialEnded: z.boolean(),
-  artifacts: z.array(artifactSchema).max(scriptArtifactTypes.length), scenes: z.array(workflowScene).max(100),
+  artifacts: z.array(artifactSchema).max(scriptArtifactTypes.length), scenes: z.array(workflowScene).max(episodeSceneIssueLimits.items),
+  sceneIssues: episodeSceneIssueListSchema.default([]),
   target: z.enum(scriptArtifactTypes).nullable(), mode: z.enum(['document', 'scenes']),
   blocks: z.array(semanticBlock).max(200), noProgress: z.number().int().nonnegative(),
   focused: z.boolean().default(false),
@@ -66,7 +69,7 @@ export const stageContinuationStateSchema = z.object({
   pendingArtifacts: z.array(pendingStageArtifact).max(scriptArtifactTypes.length).default([]),
   initialComplete: z.boolean().default(false),
   blockedArtifacts: z.array(blockedUnit).max(scriptArtifactTypes.length).default([]),
-  blockedScenes: z.array(blockedUnit).max(100).default([]),
+  blockedScenes: z.array(blockedUnit).max(episodeSceneIssueLimits.items).default([]),
   pendingSceneRepair: workflowEnvelope.nullable().default(null),
   pendingBlockResponse: z.object({
     value: z.record(z.string(), z.unknown()), diagnostics: z.array(z.string().max(500)).max(12),
@@ -100,6 +103,7 @@ const normalized = (text: string) => text.replace(/\s+/gu, '')
 const failure = (message: string, code: string) => Object.assign(new Error(message), { code, statusCode: 422 })
 const continuePreservedUnits = Symbol('continue retained units instead of rewriting the response')
 const repairProjectScenes = Symbol('correct extra scenes without rewriting complete project documents')
+const retainedSceneIssues = Symbol('return the retained episode draft with scene diagnostics')
 const normalizePreservedBlocks = Symbol('reconcile a retained continuation page locally')
 
 /** Start with one complete stage request. Only an explicitly truncated response
@@ -115,7 +119,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
   const saved = steps.checkpoint.steps[checkpointId]
   const restored = saved?.input_hash === identityHash ? stateSchema.safeParse(saved.value) : undefined
   let state: State = restored?.success ? restored.data : { version: 1, round: 0, initialEnded: false,
-    artifacts: [], scenes: [], target: null, mode: 'document', blocks: [], noProgress: 0, focused: false, pendingArtifacts: [], initialComplete: false, blockedArtifacts: [], blockedScenes: [], pendingSceneRepair: null, pendingBlockResponse: null, blockStructureCorrections: [], blockConflicts: [] }
+    artifacts: [], scenes: [], sceneIssues: [], target: null, mode: 'document', blocks: [], noProgress: 0, focused: false, pendingArtifacts: [], initialComplete: false, blockedArtifacts: [], blockedScenes: [], pendingSceneRepair: null, pendingBlockResponse: null, blockStructureCorrections: [], blockConflicts: [] }
   const allowed = scriptTaskArtifactTypes(request)
   const savedSurplus = steps.checkpoint.steps[surplusCheckpointId]
   const restoredSurplus = savedSurplus?.input_hash === identityHash ? surplusSchema.safeParse(savedSurplus.value) : undefined
@@ -125,7 +129,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
   }
   if (state.artifacts.some(item => !allowed.includes(item.artifact_type)) || new Set(state.artifacts.map(item => item.artifact_type)).size !== state.artifacts.length ||
     state.target && !allowed.includes(state.target) || request.stage !== 'episode' && state.scenes.length) {
-    state = { version: 1, round: 0, initialEnded: false, artifacts: [], scenes: [], target: null, mode: 'document', blocks: [], noProgress: 0, focused: false, pendingArtifacts: [], initialComplete: false, blockedArtifacts: [], blockedScenes: [], pendingSceneRepair: null, pendingBlockResponse: null, blockStructureCorrections: [], blockConflicts: [] }
+    state = { version: 1, round: 0, initialEnded: false, artifacts: [], scenes: [], sceneIssues: [], target: null, mode: 'document', blocks: [], noProgress: 0, focused: false, pendingArtifacts: [], initialComplete: false, blockedArtifacts: [], blockedScenes: [], pendingSceneRepair: null, pendingBlockResponse: null, blockStructureCorrections: [], blockConflicts: [] }
   }
   // Use semantic units from the first request when the caller knows the
   // response is large, or the retained business input clearly describes long
@@ -156,7 +160,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
   const observedResponseConflicts = new Set<string>()
   let responseConflict = false
   const semanticState = () => signature({ target: state.target, mode: state.mode, focused: state.focused,
-    artifacts: state.artifacts, scenes: state.scenes, blocks: state.blocks,
+    artifacts: state.artifacts, scenes: state.scenes, sceneIssues: state.sceneIssues, blocks: state.blocks,
     pendingArtifacts: state.pendingArtifacts, blockedArtifacts: state.blockedArtifacts, blockedScenes: state.blockedScenes,
     pendingSceneRepair: state.pendingSceneRepair, pendingBlockResponse: state.pendingBlockResponse })
   let previousSnapshot = ''
@@ -174,7 +178,8 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
       completed_units: state.target ? state.blocks.length : state.artifacts.length, total_units: state.target ? null : allowed.length })
   }
   function finalDraft(value: unknown) {
-    const draft = workflowGenerationDraftSchema.parse({ ...(value as object), ...request })
+    const draft = workflowGenerationDraftSchema.parse({ ...(value as object), ...request,
+      ...(state.sceneIssues.length ? { scene_issues: state.sceneIssues } : {}) })
     options.validate?.(draft)
     return draft
   }
@@ -204,20 +209,20 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
     persist()
     throw failure(message, code)
   }
-  function validScenes(values: unknown[]) {
-    const result: z.infer<typeof workflowScene>[] = []
+  function episodeSceneSlots(values: unknown[]) {
     const sources = new Set<string>()
-    for (const value of values) {
+    return parseEpisodeSceneSlots(values, value => {
       const parsed = standaloneScene.safeParse(restoreOptionalNulls(value, sceneInputSchema))
-      // Scenes are an ordered prefix. An invalid middle scene cannot be
-      // skipped while retaining later scenes as though no gap existed.
-      if (!parsed.success || request.stage !== 'episode') break
-      if (parsed.data.source_scene_id && (request.operation !== 'regenerate' || sources.has(parsed.data.source_scene_id))) break
+      if (!parsed.success) return { success: false, problems: sceneIssueProblems(parsed.error) }
+      if (parsed.data.source_scene_id && request.operation !== 'regenerate') {
+        return { success: false, problems: [{ field: 'source_scene_id', message: '首次生成分集不能引用已有场次ID' }] }
+      }
+      if (parsed.data.source_scene_id && sources.has(parsed.data.source_scene_id)) {
+        return { success: false, problems: [{ field: 'source_scene_id', message: '场次原ID不能重复' }] }
+      }
       if (parsed.data.source_scene_id) sources.add(parsed.data.source_scene_id)
-      result.push(parsed.data)
-    }
-    if (result.length > 100) throw failure('分集场次超过当前数据结构允许的100场，已保留此前完整结果。', 'stage_continuation_capacity')
-    return result
+      return { success: true, data: parsed.data }
+    })
   }
   const normalizeArtifact = (value: unknown) => normalizeStageArtifact(value, allowed, request.episode_number)
   const normalizeArtifactEnvelope = (value: unknown) => {
@@ -293,18 +298,32 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
     if (state.blockedScenes.length && request.stage !== 'episode') {
       throw failure('完整响应改写或遗漏了此前返回的分场，原始结果已保留，请重新生成当前阶段。', 'stage_continuation_conflict')
     }
-    const scenes = validScenes(recovered.scenes)
-    for (let index = 0; index < scenes.length; index++) {
-      const previous = state.scenes[index]
-      if (previous && signature(previous) !== signature(scenes[index])) rejectInitialUnit('scene', index, recovered.scenes[index], '模型重新输出的场次与已保留场次冲突，已停止覆盖此前完整结果。', 'stage_continuation_conflict')
-      if (!previous) state.scenes.push(scenes[index]!)
+    const incoming = request.stage === 'episode' ? episodeSceneSlots(recovered.scenes) : { scenes: [], scene_issues: [] }
+    const incomingIssues = incoming.scene_issues || []
+    // A resumed stream can repeat the whole scene array or continue it. Keep
+    // the complete restart when it matches the retained prefix; otherwise add
+    // the new positions after the retained slot count.
+    if (!state.scenes.length && !state.sceneIssues.length) {
+      state.scenes = incoming.scenes
+      state.sceneIssues = incomingIssues
+    } else if (!(state.scenes.every((scene, index) => incoming.scenes[index] && signature(scene) === signature(incoming.scenes[index])) &&
+      incomingIssues.length >= state.sceneIssues.length)) {
+      const offset = state.scenes.length + state.sceneIssues.length
+      state.scenes.push(...incoming.scenes)
+      state.sceneIssues.push(...incomingIssues.map(issue => ({ ...issue, index: issue.index + offset })))
+    } else {
+      state.scenes = incoming.scenes
+      state.sceneIssues = incomingIssues
     }
     persist()
     if (invalidArtifact) {
       throw failure('响应包含不符合字段契约的完整文档，不能将其视为仅缺少栏目或外壳损坏；此前完整结果已保留。', 'stage_continuation_invalid_unit')
     }
-    if (scenes.length !== recovered.scenes.length) {
-      rejectInitialUnit('scene', scenes.length, recovered.scenes[scenes.length], '响应包含字段不合法或场次ID不符合当前操作的完整场次，不能过滤后采用；此前完整结果已保留。', 'stage_continuation_invalid_unit')
+    if (!completeResponse) return
+    if (state.sceneIssues.length) {
+      state.initialComplete = false; persist()
+      if (request.stage === 'episode' && allowed.every(type => state.artifacts.some(item => item.artifact_type === type))) throw retainedSceneIssues
+      throw failure('响应包含字段不合法或场次ID不符合当前操作的完整场次；合格场次、坏场原项和位置已保留。请检查后补齐分场。', 'stage_continuation_invalid_unit')
     }
   }
   function retainedTitle() {
@@ -397,7 +416,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
       }
       const combinedLength = state.blocks.reduce((sum, item) => sum + item.content.length + 2, block.content.length)
       const sceneCount = (state.mode === 'scenes' ? state.scenes.length : 0) + state.blocks.reduce((sum, item) => sum + item.scenes.length, block.scenes.length)
-      if (combinedLength > 100000 || state.blocks.length >= 200 || sceneCount > 100) {
+      if (combinedLength > 100000 || state.blocks.length >= 200 || sceneCount > episodeSceneIssueLimits.items) {
         throw failure('接续内容已超过当前文档或场次数据结构允许的范围，已保留此前完整结果。', 'stage_continuation_capacity')
       }
       state.blocks.push(block); state.focused = false; state.noProgress = 0; added++; persist()
@@ -617,10 +636,13 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
         else steps.forget(checkpointId)
         throw error
       }
-      if (error instanceof TextProviderError && error.retryable && (state.artifacts.length || state.scenes.length || state.blocks.length || state.pendingArtifacts.length || state.pendingBlockResponse)) {
+      if (error instanceof TextProviderError && error.retryable && (state.artifacts.length || state.scenes.length || state.sceneIssues.length || state.blocks.length || state.pendingArtifacts.length || state.pendingBlockResponse)) {
         // Reissuing the entire request would compete with already retained
         // prose. Stop this transport attempt; an explicit resume consumes the
         // preserved units instead of rewriting them.
+        if (request.stage === 'episode' && state.sceneIssues.length) {
+          throw Object.assign(failure('分集场次有误，合格场次、坏场原项和位置已保留；请先补齐分场与正文。', 'stage_continuation_invalid_unit'), { cause: error })
+        }
         throw Object.assign(new Error(error.message, { cause: error }), { code: 'stage_stream_interrupted', statusCode: error.statusCode })
       }
       throw error
@@ -645,6 +667,17 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
       if (blocked.length !== state.blockedArtifacts.length) { state.blockedArtifacts = blocked; persist() }
     }
     if (state.blockedArtifacts.length || state.blockedScenes.length) throw failure('此前文档或场次含有无法仅通过字段格式修正的问题，原始结果已保留，不能当作缺少内容跳过。请检查结果或调整创作要求后重新生成。', 'stage_continuation_invalid_unit')
+    // A resumed checkpoint with complete prose and retained scene diagnostics
+    // returns the same preview instead of asking the model to rewrite scenes.
+    if (request.stage === 'episode' && state.sceneIssues.length) {
+      if (allowed.every(type => state.artifacts.some(item => item.artifact_type === type))) {
+        state.initialEnded = true; persist()
+        return done(finalDraft({ artifacts: state.artifacts, scenes: state.scenes }))
+      }
+      // The bad slot and every valid scene are retained, but incomplete prose
+      // must not trigger another dispatch that could resend those scenes.
+      throw failure('分集场次有误，合格场次、坏场原项和位置已保留；请先补齐分场与正文。', 'stage_continuation_invalid_unit')
+    }
     if (state.pendingArtifacts.length) {
       const types = new Set(state.artifacts.map(item => item.artifact_type))
       const ids = new Set<string>()
@@ -715,6 +748,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
         return done(finalDraft(result))
       } catch (error) {
         if (error === repairProjectScenes) return correctProjectScenes()
+        if (error === retainedSceneIssues) { state.initialEnded = true; persist(); return done(finalDraft({ artifacts: state.artifacts, scenes: state.scenes })) }
         if (!(error instanceof TextOutputLimitError) && error !== continuePreservedUnits) {
           throw error
         }
@@ -729,8 +763,34 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
       }
     }
   }
+  // Old checkpoints stored only a valid scene prefix and quarantined the bad
+  // slot; their complete response diagnostic still contains every input item.
+  // Reparse it with the current positional rules before any new dispatch.
+  function recoverRetainedSceneDiagnostics() {
+    if (request.stage !== 'episode' || state.sceneIssues.length) return
+    const savedDiagnostic = steps.checkpoint.steps[diagnosticCheckpointId]
+    if (!savedDiagnostic || savedDiagnostic.input_hash !== identityHash) return
+    const diagnostic = stageInitialResponseDiagnosticSchema.safeParse(savedDiagnostic.value)
+    if (!diagnostic.success) return
+    let recovered: { artifacts: unknown[]; scenes: unknown[] } | undefined
+    try { recovered = recoverWorkflowStream(diagnostic.data.raw_output) } catch { recovered = undefined }
+    if (!recovered) return
+    const incoming = episodeSceneSlots(recovered.scenes)
+    if (incoming.scenes.length + (incoming.scene_issues?.length || 0) <= state.scenes.length + state.sceneIssues.length) return
+    state.scenes = incoming.scenes
+    state.sceneIssues = incoming.scene_issues || []
+    state.blockedScenes = []
+    for (const value of recovered.artifacts) {
+      const artifact = artifactSchema.safeParse(normalizeArtifact(value))
+      if (artifact.success && allowed.includes(artifact.data.artifact_type) && !state.artifacts.some(item => item.artifact_type === artifact.data.artifact_type)) state.artifacts.push(artifact.data)
+    }
+    state.initialComplete = false
+    persist()
+  }
+
   const scope = createStreamScope(options.signal, { totalMs: options.budgetMs ?? null })
   try { return await scope.wait((async () => {
+    recoverRetainedSceneDiagnostics()
     const initialDraft = await runModelStep('workflow_draft', options.signal, initialStage)
     if (initialDraft) return initialDraft
     if (!state.target && allowed.every(type => state.artifacts.some(item => item.artifact_type === type))
@@ -795,6 +855,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
       if (complete && state.blockConflicts.some(item => !item.resolved)) throw new StageBlockConflictError()
       if (added) state.focused = false
       else state.focused = true
+      if (state.sceneIssues.length) throw retainedSceneIssues
       if (complete && (state.blocks.length || state.mode === 'scenes' && state.scenes.length)) {
         if (state.mode === 'document') {
           const blocks = state.blocks
@@ -829,6 +890,7 @@ export async function generateStageDraftWithContinuation(request: z.infer<typeof
     options.onProgress?.(`已保留 ${state.artifacts.length} 份完整文档${state.blocks.length ? `及当前文档的 ${state.blocks.length} 段完整内容` : ''}，本轮接续已停止，可继续未完成内容。`)
     throw failure('阶段创作已达到本轮接续轮次上限，已保留全部完整单元。可点击“重试本轮”从已保留内容继续补全。', 'stage_continuation_exhausted')
   })()) } catch (error) {
+    if (error === retainedSceneIssues) return done(finalDraft({ artifacts: state.artifacts, scenes: state.scenes }))
     if (latestInitialResponse !== undefined) {
       const diagnostics = error && typeof error === 'object' && 'diagnostics' in error && typeof error.diagnostics === 'string'
         ? error.diagnostics.slice(0, 6000) : undefined

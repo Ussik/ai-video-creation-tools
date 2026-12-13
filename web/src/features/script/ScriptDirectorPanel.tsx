@@ -2471,8 +2471,10 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     const openDraft = currentDraft ? () => { setReaderKey(null); setReaderReference(null); setArtifactsOpen(false); setWorkflowOpen(false); setPreviewOpen(true) }
       : ['draft', 'partial'].includes(execution?.outcome?.kind || '') && execution?.outcome?.draft_id ? () => void recoverExecution(message) : undefined
     const interrupted = !historicalFailure && (message.failed || execution?.outcome?.kind === 'failed' || execution?.outcome?.kind === 'cancelled')
+    const plain = (value?: string) => (value || '').replace(/\s+/g, '').replace(/[。.!！?？]+$/u, '')
+    const suppressResultSummary = !message.pending && !historicalFailure && !!execution?.outcome?.summary && plain(execution.outcome.summary) === plain(replyDisplayText(message))
     return <DirectorActivity activity={message.activity} execution={execution} pending={message.pending} failed={historicalFailure ? false : message.failed} historical={historicalFailure}
-      compact suppressDraftAction={Boolean(currentDraft)} suppressStopAction={working === 'chat' && !artifactsOpen && !workflowOpen}
+      compact suppressDraftAction={Boolean(currentDraft)} suppressStopAction={working === 'chat' && !artifactsOpen && !workflowOpen} suppressResultSummary={suppressResultSummary}
       disabled={busy || closing || Boolean(recoveringMessageId)} onOpenDraft={openDraft} onOpenDocuments={openExecutionDocuments} onOpenSource={openExecutionSource}
       onContinueWithModel={!historicalFailure && message.task_can_resume && interrupted && !sourceChatBlocked && selectedModel ? () => void continueDirectorTask(message,true) : undefined} continueModelName={selectedModel?.name}
       onContinue={!historicalFailure && message.task_can_resume && interrupted && !sourceChatBlocked ? () => void continueDirectorTask(message) : undefined}

@@ -114,7 +114,14 @@ test('episode redesign reads all sources, previews safely and preserves document
   }
   assert.equal(saved.artifacts!.find(doc => doc.id === source.id)!.content, '作者确认前调整的完整正文')
   for (const original of before.artifacts!.filter(doc => doc.id !== source.id)) assert.deepEqual(saved.artifacts!.find(doc => doc.id === original.id), original)
-  assert.deepEqual(saved.scenes.filter(scene => scene.episode_number !== 1), before.scenes.filter(scene => scene.episode_number !== 1))
+  const otherBefore = before.scenes.filter(scene => scene.episode_number !== 1)
+  const otherAfter = saved.scenes.filter(scene => scene.episode_number !== 1)
+  // The edited episode stays one contiguous block; later episodes only shift
+  // their ordering positions, never their content or version document.
+  assert.deepEqual(otherAfter.map(({ position: _position, ...scene }) => scene), otherBefore.map(({ position: _position, ...scene }) => scene))
+  const episodeScenes = saved.scenes.filter(scene => scene.episode_number === 1)
+  assert.deepEqual(episodeScenes.map(scene => scene.position), Array.from({ length: episodeScenes.length }, (_, index) => index))
+  for (const scene of otherAfter) assert.ok(scene.position > episodeScenes.at(-1)!.position)
   assert.deepEqual(references(), originalReferences)
   assert.equal(workflowProgress(saved).next_episode, 3)
 })

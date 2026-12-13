@@ -27,4 +27,5 @@ const issueSchema = z.object({
   problems: z.array(problemSchema).min(1).max(episodeSceneIssueLimits.problems),
 }).strict()
 
-export const episodeSceneIssuesSchema = z.array(issueSchema).min(1).max(episodeSceneIssueLimits.items).optional()
+export const episodeSceneIssueListSchema = z.array(issueSchema).max(episodeSceneIssueLimits.items)
+export const episodeSceneIssuesSchema = episodeSceneIssueListSchema.min(1).optional()

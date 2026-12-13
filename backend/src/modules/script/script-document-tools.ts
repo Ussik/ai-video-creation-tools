@@ -307,7 +307,12 @@ export function discardToolDraft(projectId: string, id: string, expected: string
     return { ...draft, status: 'discarded' as const }
   })()
 }
-function episodeSceneVersion(script: ScriptSnapshot, episode: number) { return version(script.scenes.filter(scene => scene.episode_number === episode)) }
+function episodeSceneVersion(script: ScriptSnapshot, episode: number) {
+  // Global positions also order other episodes. Hash only the episode's own
+  // order so inserting a scene in one episode cannot invalidate another.
+  return version(script.scenes.filter(scene => scene.episode_number === episode)
+    .sort((a, b) => a.position - b.position).map((scene, index) => ({ ...scene, position: index })))
+}
 function editedWorkflow(workflow: WorkflowDraft, documents: ScriptToolDraft['documents'], scenes?: WorkflowDraft['scenes']) {
   const total = workflow.scenes.length + (workflow.scene_issues?.length || 0)
   if (workflow.stage === 'episode' && scenes && scenes.length < total) problem('请提交全部分场，包含本集全部已有场次；不能从草稿中直接删除场次')
@@ -325,17 +330,64 @@ export function episodeVersion(projectId: string, script: ScriptSnapshot, draft:
     draft.scenes.length + (draft.scene_issues?.length || 0)])
 }
 
+function normalizedIdentity(value: string) {
+  return value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
+}
+
+function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: string; narration?: string }) {
+  return {
+    heading: normalizedIdentity(scene.heading || ''),
+    passages: [scene.action, scene.dialogue, scene.narration].map(value => normalizedIdentity(value || '')).filter(value => value.length >= 4),
+    text: normalizedIdentity([scene.action, scene.dialogue, scene.narration].filter(Boolean).join('\n')),
+  }
+}
+
+/** Match a writer's scenes without source IDs to saved scenes by content, never
+ * by count or array index. Only a unique best match is bound. Reordered scenes
+ * keep their own shot/material identity; added scenes stay new. An unmatched
+ * saved scene or a tie means the preview cannot be applied safely. */
+function matchEpisodeSceneIdentities(draft: WorkflowDraft, sources: ScriptScene[]) {
+  const candidates = draft.scenes.map(scene => {
+    const evidence = sceneEvidence(scene)
+    const scored = sources.map(source => {
+      const saved = sceneEvidence(source)
+      let score = 0
+      if (evidence.heading && evidence.heading === saved.heading) score += 4
+      for (const passage of saved.passages) if (evidence.text.includes(passage)) score += 3
+      if (saved.heading && evidence.text.includes(saved.heading)) score += 1
+      return { id: source.id, score }
+    }).filter(item => item.score > 0).sort((a, b) => b.score - a.score)
+    return { scene, scored }
+  })
+  const owner = new Map<string, number>(), assigned = new Map<number, string>()
+  const ambiguous = new Set<number>()
+  for (const [index, { scored }] of candidates.entries()) {
+    if (!scored.length) continue
+    if (scored.length > 1 && scored[0]!.score === scored[1]!.score) { ambiguous.add(index); continue }
+    const id = scored[0]!.id
+    if (owner.has(id)) { ambiguous.add(index); ambiguous.add(owner.get(id)!); continue }
+    owner.set(id, index); assigned.set(index, id)
+  }
+  const unmatched = sources.filter(source => !owner.has(source.id))
+  if (ambiguous.size || unmatched.length) {
+    const slots = [...new Set([...ambiguous].map(index => index + 1)
+      .concat(unmatched.map(source => sources.indexOf(source) + 1)))].sort((a, b) => a - b)
+    throw Object.assign(new Error(`无法唯一确认第 ${slots.join('、')} 场与已有场次的对应关系；镜头和素材尚未改动。请核对预览后重试，或使用重新设计并明确绑定原场次ID。`),
+      { statusCode: 409, code: 'episode_scene_identity_review_required' })
+  }
+  draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
+}
+
 /** A version-matched ordinary update keeps the existing scene rows (and their
- * shots/bindings) instead of replacing the episode. If the writer did not emit
- * explicit source IDs, bind the ordered preview slots before validation; the
- * preview was created against this exact scene count. Explicit IDs are still
- * checked below, and the caller never deletes scenes implicitly. */
+ * shots/bindings) instead of replacing the episode. Explicit source IDs from a
+ * redesign are validated below. Without IDs, content must identify each saved
+ * scene uniquely; the caller never deletes scenes implicitly. */
 export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: ScriptSnapshot) {
   if (draft.stage !== 'episode' || draft.operation === 'regenerate') return
   const sources = current.scenes.filter(scene => scene.episode_number === draft.episode_number).sort((a, b) => a.position - b.position)
   if (!sources.length || draft.scene_issues?.length || draft.scenes.some(scene => scene.source_scene_id)) return
   if (draft.scenes.length < sources.length) problem('本集已有场次不能通过普通草稿静默删除；请先明确删除要移除的场次')
-  draft.scenes = draft.scenes.map((scene, index) => index < sources.length ? { ...scene, source_scene_id: sources[index]!.id } : scene)
+  matchEpisodeSceneIdentities(draft, sources)
 }
 
 export function episodeDraftCoverage(draft: WorkflowDraft) {
@@ -410,18 +462,35 @@ function draftSceneIds(draft: ScriptToolDraft) {
     : draft.scene_changes?.map(change => change.id) || []
 }
 export function saveWorkflowScenes(projectId: string, workflow: WorkflowDraft, current: ScriptSnapshot, timestamp: string) {
-  const positions = current.scenes.filter(scene => scene.episode_number === workflow.episode_number).map(scene => scene.position).sort((a, b) => a - b)
-  const nextPosition = Math.max(-1, ...current.scenes.map(scene => scene.position)) + 1
-  for (const [index, scene] of workflow.scenes.entries()) {
-    // Reuse this episode's slots; any added scenes use new slots. Other
-    // episodes keep their positions and all saved scenes keep their IDs.
-    const position = positions[index] ?? nextPosition + index - positions.length
-    if (scene.source_scene_id) run(`UPDATE script_scenes SET position=?, heading=?, location=?, time_of_day=?, characters=?, action=?, dialogue=?, narration=?, duration=?, updated_at=? WHERE id=? AND project_id=? AND episode_number=?`,
-      position, scene.heading, scene.location, scene.time_of_day, scene.characters, scene.action, scene.dialogue, scene.narration, scene.duration, timestamp, scene.source_scene_id, projectId, workflow.episode_number)
-    else run(`INSERT INTO script_scenes
-      (id, project_id, episode_number, position, heading, location, time_of_day, characters, action, dialogue, narration, duration, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, newId(), projectId, workflow.episode_number, position, scene.heading, scene.location, scene.time_of_day, scene.characters, scene.action, scene.dialogue, scene.narration, scene.duration, timestamp, timestamp)
+  const episode = workflow.episode_number
+  const all = [...current.scenes].sort((a, b) => a.position - b.position)
+  const existing = all.filter(scene => scene.episode_number === episode)
+  const others = all.filter(scene => scene.episode_number !== episode)
+  // Keep the target episode as one contiguous block, in draft order. New
+  // scenes must not be appended after later episodes (ep1, ep2, ep1).
+  const anchor = existing[0]?.position
+  const laterEpisode = others.findIndex(scene => scene.episode_number > episode)
+  const insertAt = anchor !== undefined ? others.filter(scene => scene.position < anchor).length
+    : laterEpisode >= 0 ? laterEpisode : others.length
+  const ids: string[] = []
+  for (const scene of workflow.scenes) {
+    if (scene.source_scene_id) {
+      run(`UPDATE script_scenes SET heading=?, location=?, time_of_day=?, characters=?, action=?, dialogue=?, narration=?, duration=?, updated_at=? WHERE id=? AND project_id=? AND episode_number=?`,
+        scene.heading, scene.location, scene.time_of_day, scene.characters, scene.action, scene.dialogue, scene.narration, scene.duration, timestamp, scene.source_scene_id, projectId, episode)
+      ids.push(scene.source_scene_id)
+    } else {
+      const id = newId()
+      run(`INSERT INTO script_scenes
+        (id, project_id, episode_number, position, heading, location, time_of_day, characters, action, dialogue, narration, duration, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, projectId, episode, 0, scene.heading, scene.location, scene.time_of_day, scene.characters, scene.action, scene.dialogue, scene.narration, scene.duration, timestamp, timestamp)
+      ids.push(id)
+    }
   }
+  const ordered = [...others.slice(0, insertAt).map(scene => scene.id), ...ids, ...others.slice(insertAt).map(scene => scene.id)]
+  ordered.forEach((id, position) => {
+    const previous = all.find(scene => scene.id === id)?.position
+    if (previous !== position) run('UPDATE script_scenes SET position=? WHERE id=? AND project_id=?', position, id, projectId)
+  })
 }
 export function documentStage(document: Pick<ToolDocument, 'artifact_type' | 'episode_number'>): { stage: WorkflowStage; episode_number: number } {
   const stage = scriptStageForArtifact(document.artifact_type) || 'outline'
@@ -1469,9 +1538,9 @@ export function documentTools(context: ToolsContext) {
           // rewrite it; keep the draft version and let the creator confirm it.
           const coverage = draft.workflow ? episodeDraftCoverage(draft.workflow) : null
           if (coverage?.status === 'review') {
-            authorConfirmation = { draft_id: draft.id, version: draft.version, message: coverage.message }
-            return { saved: false, author_confirmation_required: true, draft_id: draft.id, version: draft.version,
-              message: `${coverage.message}。请在草稿预览中核对全部分场后点击确认保存；草稿与版本已保留。` }
+            authorConfirmation = { draft_id: draft.id, version: draft.version,
+              message: `${coverage.message.replace(/[。.!！?？\s]+$/u, '')}。请在草稿预览中核对全部分场后点击确认保存；草稿与版本已保留。` }
+            return { saved: false, author_confirmation_required: true, draft_id: draft.id, version: draft.version, reason: coverage.message }
           }
           if (!await context.checkApproval(draft)) problem('创作者尚未明确批准保存当前草稿，请展示预览供确认')
           await reviewDialogueDraft(draft)
@@ -1759,7 +1828,7 @@ export async function runScriptTools(context: ToolsContext & {
   const interruption = progressFailure || transportFailure
   const authorConfirmation = result.author_confirmation as { draft_id: string; version: string; message: string } | undefined
   const execution_outcome = incomplete ? { kind: 'partial' as const, summary: revisionSummary(result.tool_draft!) + (interruption ? `\n本轮中断原因：${interruption}` : ''), draft_id: result.tool_draft!.id, draft_version: result.tool_draft!.version }
-    : authorConfirmation ? { kind: 'draft' as const, summary: `${authorConfirmation.message} 请在草稿预览中核对全部分场后点击确认保存；草稿与版本已保留。`, draft_id: authorConfirmation.draft_id, draft_version: authorConfirmation.version }
+    : authorConfirmation ? { kind: 'draft' as const, summary: authorConfirmation.message, draft_id: authorConfirmation.draft_id, draft_version: authorConfirmation.version }
     : progressFailure && !result.tool_draft ? { kind: 'failed' as const, summary: `本轮已停止：${progressFailure.replace(/并保留当前草稿。?$/, '。').replace(/已保留当前草稿。?$/, '。')}没有写入或保存任何文档；请换一种问法或指定要读取的范围后再试。` }
     : transportFailure || lastFailure ? { kind: result.tool_draft ? 'partial' as const : 'failed' as const, summary: `本轮未完整完成：${transportFailure || lastFailure!.message}。${result.tool_draft ? '已保留草稿，请检查后继续。' : '没有成功提交草稿。'}` }
     : undefined

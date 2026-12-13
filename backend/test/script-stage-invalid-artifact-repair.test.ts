@@ -185,30 +185,21 @@ test('a truncated episode still continues its missing scenes after accepting the
   assert.deepEqual(store.get().steps, {})
 })
 
-test('an illegal second source scene survives failure and cannot disappear after pending artifact repair on resume', async () => {
+test('an illegal second source scene is retained with its position instead of disappearing with an artifact repair', async () => {
   const store = workspace()
   const illegalScene = { ...episodeScenes[1], source_scene_id: 'BLOCKED_SECOND_SCENE_MUST_NOT_DISAPPEAR' }
   let calls = 0
-  await assert.rejects(generateStageDraftWithContinuation(episodeRequest, prompt, async (_text, _contract, onPartial) => {
+  const draft = await generateStageDraftWithContinuation(episodeRequest, prompt, async (_text, _contract, onPartial) => {
     calls++
     const raw = JSON.stringify({ artifacts: [invalidEpisodeArtifact], scenes: [episodeScenes[0], illegalScene] })
     onPartial?.(raw)
     return raw
-  }, { steps: store.runner() }), is422)
+  }, { steps: store.runner() })
   assert.equal(calls, 1)
-  const checkpoint = store.get()
-  const state = checkpoint.steps['draft:stream:state']!.value as { scenes: unknown[] }
-  assert.deepEqual(state.scenes, [episodeScenes[0]])
-  assert.match(JSON.stringify(checkpoint), /BLOCKED_SECOND_SCENE_MUST_NOT_DISAPPEAR/)
-  assert.equal(hasRetainedGenerationWork(checkpoint), true)
-
-  let resumedCalls = 0
-  await assert.rejects(generateStageDraftWithContinuation(episodeRequest, prompt, async () => {
-    resumedCalls++
-    return '{}'
-  }, { steps: store.runner() }), is422)
-  assert.equal(resumedCalls, 0, 'a blocked scene prevents repairing the artifact and accepting only the earlier scene prefix')
-  assert.match(JSON.stringify(store.get()), /BLOCKED_SECOND_SCENE_MUST_NOT_DISAPPEAR/)
+  assert.deepEqual(draft.scenes, [episodeScenes[0]])
+  assert.equal(draft.scene_issues?.[0]?.index, 1)
+  assert.match(JSON.stringify(draft.scene_issues), /BLOCKED_SECOND_SCENE_MUST_NOT_DISAPPEAR/)
+  assert.deepEqual(store.get().steps, {}, 'the preview carries the bad slot instead of leaving a partial accepted checkpoint')
 })
 
 for (const [reason, item] of [
@@ -276,10 +267,11 @@ test('a closed illegal scene in a partial episode stream blocks before a later t
   assert.equal(hasRetainedGenerationWork(checkpoint), true)
 
   let resumedCalls = 0
-  await assert.rejects(generateStageDraftWithContinuation(episodeRequest, prompt, async () => {
+  const resumed = await generateStageDraftWithContinuation(episodeRequest, prompt, async () => {
     resumedCalls++
     return '{}'
-  }, { steps: store.runner() }), is422)
-  assert.equal(resumedCalls, 0, 'a complete rejected scene cannot be forgotten merely because its enclosing response never closed')
-  assert.match(JSON.stringify(store.get()), /STREAMED_BLOCKED_SECOND_SCENE_ORIGINAL/)
+  }, { steps: store.runner() })
+  assert.equal(resumedCalls, 0, 'a complete retained scene is previewed without another dispatch')
+  assert.deepEqual(resumed.scenes, [episodeScenes[0]])
+  assert.match(JSON.stringify(resumed.scene_issues), /STREAMED_BLOCKED_SECOND_SCENE_ORIGINAL/)
 })

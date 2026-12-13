@@ -140,6 +140,20 @@ test('episode integrity / null, empty, extra-field and zero-duration slots rende
   }
 })
 
+test('activity result summary is not repeated when the assistant reply already displays it', async () => {
+  const { default: DirectorActivity } = await import('../src/features/script/DirectorActivity')
+  const execution = { title: '确认分场', request: '保存草稿', started_at: Date.now(), outcome: { kind: 'draft' as const, summary: '分场需要作者核对。' } }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  try {
+    const render = (suppressResultSummary: boolean) => root.render(<MantineProvider env="test"><DirectorActivity execution={execution}
+      suppressResultSummary={suppressResultSummary} /></MantineProvider>)
+    await act(() => render(false))
+    assert.match(container.textContent!, /分场需要作者核对/)
+    await act(() => render(true))
+    assert.doesNotMatch(container.textContent!, /分场需要作者核对/)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
 test('partial task restores progress and proposed decisions, resumes the same scope, then enables unified save', async t => {
   let pending: ScriptToolDraft | null = revisionDraft(), submitted: any, commits = 0
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {

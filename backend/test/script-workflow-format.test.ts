@@ -20,6 +20,21 @@ test('episode integrity / retain invalid first and last slots through candidate 
   assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
 })
 
+test('episode integrity / empty objects, missing fields and null slots keep repair positions', () => {
+  const request = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '第1场 门口\n第2场 院子\n第3场 里屋' }]
+  const scenes = [{}, { heading: '院子', duration: 10 }, null]
+  const draft = parseWorkflowDraft(JSON.stringify({ artifacts, scenes }), request)
+  assert.deepEqual(draft?.scenes.map(scene => scene.heading), ['院子'])
+  assert.deepEqual(draft?.scene_issues?.map(issue => issue.index), [0, 2])
+  assert.deepEqual(draft?.scene_issues?.[0]?.raw, {})
+  assert.equal(draft?.scene_issues?.[1]?.raw, null)
+  assert.equal(draft?.scene_issues?.[0]?.problems[0]?.field, 'heading')
+  assert.doesNotThrow(() => episodeSceneIssuesSchema.parse(draft?.scene_issues))
+  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request)
+  assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
+})
+
 test('episode integrity / oversized rejected scenes stay within the shared diagnostic bound', () => {
   const episode = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
   const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '第1场 门口' }]

@@ -7,7 +7,7 @@ import { scriptStageQualityGuidance } from '@video-studio/shared/script/script-q
 import { scriptSettingCompletenessGuidance } from '@video-studio/shared/script/script-setting-completeness'
 import { scriptTaskArtifactTypes, scriptTaskDeliverables, scriptTaskAcceptance } from '@video-studio/shared/script/script-task-contract'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
-import { episodeSceneIssueLimits, type EpisodeSceneIssue } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneIssueLimits } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssuesSchema as sceneIssues } from './script-scene-issues.js'
 
 const workflowRequestFields = z.object({
@@ -76,12 +76,12 @@ export const workflowScene = z.object({
 })
 
 // Only the server adds these diagnostics. Keep them out of model request schemas.
-const episodeSceneItems = z.array(z.unknown()).max(100)
+const episodeSceneItems = z.array(z.unknown()).max(episodeSceneIssueLimits.items)
 const generatedScene = workflowScene.strict()
 
 /** Preserve the rejected slot for in-place repair, but bound what is stored in
  * the public history. A third-party envelope can be far larger than a scene. */
-function boundedSceneRaw(raw: unknown) {
+export function boundedSceneIssueRaw(raw: unknown) {
   let serialized: string | undefined
   try { serialized = JSON.stringify(raw) } catch { serialized = undefined }
   const text = serialized ?? String(raw)
@@ -95,21 +95,38 @@ function boundedSceneRaw(raw: unknown) {
   return { truncated: true, preview }
 }
 
-export function parseEpisodeScenes(items: unknown[]) {
+export function sceneIssueProblems(error: z.ZodError) {
+  return error.issues.slice(0, episodeSceneIssueLimits.problems).map(issue => {
+    const field = issue.path.join('.').slice(0, episodeSceneIssueLimits.field_chars)
+    const message = (field === 'heading' ? '标题须为 1 至 120 个字符'
+      : field === 'duration' ? `时长须为 1 至 ${maxScriptSceneDuration} 的整数秒` : issue.message)
+      .slice(0, episodeSceneIssueLimits.message_chars)
+    return { field, message }
+  })
+}
+
+export type EpisodeSceneSlot = { success: true; data: z.infer<typeof workflowScene> } |
+  { success: false; problems: { field: string; message: string }[] }
+
+/** Parse every input position instead of keeping only a valid prefix. The
+ * caller supplies slot semantics (strict model contract, continuation null
+ * restoration, source-ID rules); positions and rejected content stay stable. */
+export function parseEpisodeSceneSlots(items: unknown[], parse: (raw: unknown, index: number) => EpisodeSceneSlot) {
   const scenes: z.infer<typeof workflowScene>[] = []
   const issues: NonNullable<z.infer<typeof sceneIssues>> = []
   episodeSceneItems.parse(items).forEach((raw, index) => {
-    const parsed = generatedScene.safeParse(raw)
-    if (parsed.success) scenes.push(parsed.data)
-    else issues.push({ index, raw: boundedSceneRaw(raw), problems: parsed.error.issues.slice(0, episodeSceneIssueLimits.problems).map(issue => {
-      const field = issue.path.join('.').slice(0, episodeSceneIssueLimits.field_chars)
-      const message = (field === 'heading' ? '标题须为 1 至 120 个字符'
-        : field === 'duration' ? `时长须为 1 至 ${maxScriptSceneDuration} 的整数秒` : issue.message)
-        .slice(0, episodeSceneIssueLimits.message_chars)
-      return { field, message }
-    }) })
+    const result = parse(raw, index)
+    if (result.success) scenes.push(result.data)
+    else issues.push({ index, raw: boundedSceneIssueRaw(raw), problems: result.problems })
   })
   return { scenes, ...(issues.length ? { scene_issues: issues } : {}) }
+}
+
+export function parseEpisodeScenes(items: unknown[]) {
+  return parseEpisodeSceneSlots(items, raw => {
+    const parsed = generatedScene.safeParse(raw)
+    return parsed.success ? { success: true, data: parsed.data } : { success: false, problems: sceneIssueProblems(parsed.error) }
+  })
 }
 
 export const scriptSceneDurationRepairInstructions = '候选来源 scene:N:duration 是该场完整表演的估计秒数，content 为纯整数；' +
@@ -134,7 +151,7 @@ export const workflowStages: WorkflowStage[] = ['outline', 'characters', 'locati
 export const workflowLabels = { outline: '全剧故事大纲', characters: '全剧人物设定', locations: '全剧场景设计', props: '全剧道具设计', episode: '分集剧本' }
 export const workflowDraftInput = workflowRequestFields.extend({
   artifacts: z.array(workflowArtifact).min(1).max(maxStageArtifacts),
-  scenes: z.array(workflowScene).max(100).default([]),
+  scenes: z.array(workflowScene).max(episodeSceneIssueLimits.items).default([]),
 }).strict().superRefine(validateScope).superRefine((draft, ctx) => {
   const allowed: readonly string[] = stageTypes[draft.stage]
   const types = draft.artifacts.map(artifact => artifact.artifact_type)
@@ -273,7 +290,7 @@ export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflow
   return parsed.data
 }
 
-export const workflowEnvelope = z.object({ artifacts: z.array(workflowArtifact).min(1).max(maxStageArtifacts), scenes: z.array(workflowScene).max(100).default([]) }).strict()
+export const workflowEnvelope = z.object({ artifacts: z.array(workflowArtifact).min(1).max(maxStageArtifacts), scenes: z.array(workflowScene).max(episodeSceneIssueLimits.items).default([]) }).strict()
 const episodeCandidateEnvelope = workflowEnvelope.extend({ scenes: episodeSceneItems, scene_issues: sceneIssues })
   .transform(value => value.scene_issues ? value : { artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) })
 
@@ -293,7 +310,7 @@ export function workflowStageEnvelope(stage: WorkflowStage, artifactTypes: Retur
     artifacts: z.array(workflowArtifact.extend({
       artifact_type: z.enum(artifactTypes as [typeof artifactTypes[number], ...typeof artifactTypes[number][]]).describe('必填文档类型；仅使用本任务列出的类型标识'),
     })).min(1).max(artifactTypes.length),
-    scenes: stage === 'episode' ? z.array(workflowScene).min(1, '分集正文必须包含至少一个对应场次').max(100)
+    scenes: stage === 'episode' ? z.array(workflowScene).min(1, '分集正文必须包含至少一个对应场次').max(episodeSceneIssueLimits.items)
       .describe('必填，按本集正文顺序提供至少一个完整场次并覆盖全部正文，不能省略或返回空数组')
       : z.array(z.object({}).strict()).max(0).default([])
       .describe('全剧资料没有分场，必须返回空数组'),

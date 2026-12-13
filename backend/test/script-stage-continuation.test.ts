@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
 import { TextOutputLimitError, TextProviderError } from '../src/infrastructure/providers/text-errors.js'
@@ -336,32 +337,37 @@ test('a malformed continuation with retained blocks resumes against those blocks
   assert.equal(draft.artifacts.at(-1)!.content, first.content + '\n\n第2集履行承诺，交还钥匙。')
 })
 
-test('a closed invalid scene cannot be dropped before an empty continuation marks the episode complete', async () => {
+test('a closed invalid scene is retained with its position instead of being dropped or adopted', async () => {
   const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 }), steps = createGenerationSteps()
   const script = { artifact_type: 'episode_script', title: '第1集', content: '场一承诺。场二归还。' }
   let calls = 0
-  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async (_prompt, _contract, onPartial) => {
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async (_prompt, _contract, onPartial) => {
     calls++
     if (calls > 1) return JSON.stringify({ blocks: [], complete: true })
     const raw = JSON.stringify({ artifacts: [script], scenes: [scene('场一'), { ...scene('场二'), duration: null }] })
     onPartial?.(raw); return raw
-  }, { steps }), (error: unknown) => (error as { code: string }).code === 'stage_continuation_invalid_unit')
-  assert.equal(calls, 1)
-  const retained = steps.checkpoint.steps['draft:stream:state']!.value as { scenes: Array<{ heading: string }> }
-  assert.deepEqual(retained.scenes.map(item => item.heading), ['场一'])
+  }, { steps })
+  assert.equal(calls, 1, 'the returned candidate is previewed instead of forcing a rewrite')
+  assert.deepEqual(draft.scenes.map(item => item.heading), ['场一'])
+  assert.equal(draft.scene_issues?.[0]?.index, 1)
+  assert.equal(draft.scene_issues?.[0]?.problems[0]?.field, 'duration')
+  assert.match(JSON.stringify(draft.scene_issues?.[0]?.raw), /场二/)
 })
 
-test('a source scene id forbidden by the operation cannot be discarded as malformed envelope metadata', async () => {
+test('a source scene id forbidden by the operation is retained as a scene issue, not discarded', async () => {
   const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
   const script = { artifact_type: 'episode_script', title: '第1集', content: '场一承诺。' }
   let calls = 0
-  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async (_prompt, _contract, onPartial) => {
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async (_prompt, _contract, onPartial) => {
     calls++
     if (calls > 1) return JSON.stringify({ blocks: [], complete: true })
     const raw = JSON.stringify({ artifacts: [script], scenes: [scene('场一', 'not-allowed')], unexpected: true })
     onPartial?.(raw); return raw
-  }), (error: unknown) => (error as { code: string }).code === 'stage_continuation_invalid_unit')
+  })
   assert.equal(calls, 1)
+  assert.deepEqual(draft.scenes, [])
+  assert.equal(draft.scene_issues?.[0]?.index, 0)
+  assert.equal(draft.scene_issues?.[0]?.problems[0]?.field, 'source_scene_id')
 })
 
 test('a malformed closed block after retained prose cannot be dropped before empty complete=true', async () => {
@@ -403,6 +409,29 @@ test('an invalid scene continuation cannot use previously received scenes to fin
     onPartial?.(raw); return raw
   }), (error: unknown) => (error as { code: string }).code === 'stage_continuation_invalid_unit')
   assert.equal(calls, 2)
+})
+
+test('an old checkpoint recovers the third scene from its retained response diagnostic without a new dispatch', async () => {
+  const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const script = { artifact_type: 'episode_script', title: '第1集', content: '场一承诺。场二归还。场三收尾。' }
+  const good1 = scene('场一'), bad = { ...scene('场二'), duration: 0 }, good3 = scene('场三')
+  const raw = JSON.stringify({ artifacts: [script], scenes: [good1, bad, good3] })
+  const input_hash = createHash('sha256').update(JSON.stringify({ strategy: 'stage-semantic-stream-v1', request: req, prompt: sourcePrompt })).digest('hex')
+  const state = stageContinuationStateSchema.parse({ version: 1, round: 1, initialEnded: false, artifacts: [script],
+    scenes: [good1], target: null, mode: 'document', blocks: [], noProgress: 0, blockedScenes: [{ candidate_id: 'scene:1', original: bad }] })
+  const checkpoint: GenerationCheckpoint = { steps: {
+    'draft:stream:state': { input_hash, value: state },
+    'draft:stream:diagnostic': { input_hash, value: { version: 1, phase: 'initial', complete_response: true,
+      raw_output: raw, raw_length: raw.length, truncated: false, error: '旧检查点' } },
+  } }
+  let calls = 0
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async () => {
+    calls++; throw new Error('must not dispatch after recovering old diagnostics')
+  }, { steps: createGenerationSteps({ checkpoint }) })
+  assert.equal(calls, 0)
+  assert.deepEqual(draft.scenes.map(item => item.heading), ['场一', '场三'])
+  assert.equal(draft.scene_issues?.[0]?.index, 1)
+  assert.match(JSON.stringify(draft.scene_issues?.[0]?.raw), /场二/)
 })
 
 test('a cutoff before any complete document switches to semantic units without repeating the failed whole response', async () => {
@@ -830,13 +859,25 @@ test('nullable required scene fields remain invalid and cannot produce a complet
   assert.equal((saved.pendingBlockResponse!.value.blocks as Array<{ scenes: Array<{ duration: null }> }>)[0]!.scenes[0]!.duration, null)
 })
 
-test('scene recovery never skips an invalid middle scene and keeps later scenes as a false contiguous prefix', async () => {
+test('an old checkpoint retains a middle invalid scene and the later scene, then resumes without resending any scene', async () => {
   const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 }), steps = createGenerationSteps()
+  const script = { artifact_type: 'episode_script', title: '第1集', content: '场一承诺。场二归还。场三收尾。' }
+  let calls = 0
   await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async (_prompt, _contract, onPartial) => {
-    const raw = '{"scenes":[' + [scene('场一'), { ...scene('场二'), duration: null }, scene('场三')].map(item => JSON.stringify(item)).join(',') + '],"artifacts":['
+    calls++
+    const raw = JSON.stringify({ artifacts: [script], scenes: [scene('场一'), { ...scene('场二'), duration: 0 }, scene('场三')] })
     onPartial?.(raw); throw new Error('connection lost')
-  }, { steps }), (error: unknown) => (error as { code: string }).code === 'stage_continuation_invalid_unit')
-  const state = steps.checkpoint.steps['draft:stream:state']!.value as { scenes: Array<{ heading: string }>; blockedScenes: unknown[] }
-  assert.deepEqual(state.scenes.map(item => item.heading), ['场一'])
-  assert.match(JSON.stringify(state.blockedScenes), /场二/, 'the closed invalid scene blocks recovery immediately, before transport can fail')
+  }, { steps }), /connection lost/)
+  const state = steps.checkpoint.steps['draft:stream:state']!.value as { scenes: Array<{ heading: string }>; sceneIssues: Array<{ index: number; raw: unknown }> }
+  assert.deepEqual(state.scenes.map(item => item.heading), ['场一', '场三'])
+  assert.equal(state.sceneIssues[0]!.index, 1)
+  assert.match(JSON.stringify(state.sceneIssues[0]!.raw), /场二/)
+  calls = 0
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async () => {
+    calls++; throw new Error('must not resend already received scenes')
+  }, { steps })
+  assert.equal(calls, 0, 'restart uses the retained preview instead of dispatching the received scenes again')
+  assert.deepEqual(draft.scenes.map(item => item.heading), ['场一', '场三'])
+  assert.equal(draft.scene_issues?.[0]?.index, 1)
+  assert.match(JSON.stringify(draft.scene_issues?.[0]?.raw), /场二/)
 })
