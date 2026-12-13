@@ -77,10 +77,11 @@ test('a 24-section overview that only spends reasoning is consumed once and neve
   assert.equal(sourceStoryProgress(state)?.pending[0]?.status, 'truncated')
   assert.deepEqual(sourceStoryProgress(state)?.pending[0]?.truncation,
     { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
-      gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } })
+      gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'], recovery: 'confirm',
+      expected_requests: { min: 3, max: 3 }, remaining_requests: 1 })
   assert.equal(sourceStoryResume(state)?.available, false)
   assert.equal(sourceStoryResume(state)?.action, 'blocked')
-  assert.match(String(sourceStoryResume(state)?.message), /没有留下可校验正文/)
+  assert.match(String(sourceStoryResume(state)?.message), /明确确认|可直接复用/)
 
   const restarted = structuredClone(state), checkpointBefore = structuredClone(overviewTask(restarted).output_candidate!.checkpoint),
     progressBefore = structuredClone(overviewTask(restarted).overview_progress)
@@ -261,7 +262,7 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
   const threads = pending.find(item => item.key === 'threads:0')!
   assert.equal(threads.status, 'truncated')
   assert.deepEqual(threads.truncation, { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
-    gaps: ['第一集', '第二集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } })
+    gaps: ['第一集', '第二集'], recovery: 'confirm', expected_requests: { min: 1, max: 3 }, remaining_requests: 1 })
 })
 
 test('historical missing-body and reasoning-only limits stay blocked without estimated calls', () => {
@@ -280,9 +281,10 @@ test('historical missing-body and reasoning-only limits stay blocked without est
   for (const key of ['overview', 'threads:0']) {
     const item = progress.pending.find(pending => pending.key === key)!
     assert.equal(item.status, 'truncated')
-    assert.equal(item.truncation?.recovery, 'blocked')
-    assert.deepEqual(item.truncation?.expected_requests, { min: 0, max: 0 })
+    assert.equal(item.truncation?.recovery, 'confirm')
+    assert.deepEqual(item.truncation?.expected_requests, key === 'overview' ? { min: 1, max: 3 } : { min: 1, max: 2 })
     assert.equal(item.truncation?.body, key === 'overview' ? 'missing' : 'empty')
+    assert.equal(item.truncation?.remaining_requests, key === 'overview' ? 1 : 0)
   }
   assert.equal(sourceStoryResume(state)?.action, 'blocked')
   assert.doesNotMatch(String(sourceStoryResume(state)?.message), /只请求缺失部分|1[–-]4 次/)
@@ -291,7 +293,7 @@ test('historical missing-body and reasoning-only limits stay blocked without est
   state.story_work!.tasks.push({ key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash,
     output_limit: true, raw: '{"timeline":[', truncation: { input_hash, reason: 'length', body: 'partial' } } } })
   const mixed = sourceStoryProgress(state)!
-  assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'available')
+  assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'confirm')
   assert.deepEqual(mixed.pending.find(item => item.key === 'overview')?.truncation?.expected_requests, { min: 1, max: 1 })
   assert.equal(mixed.pending.find(item => item.key === 'timeline:0')?.truncation?.recovery, 'available')
   assert.equal(sourceStoryResume(state)?.action, 'continue', 'an independent partial gap remains usable')
@@ -316,7 +318,7 @@ test('a locally reconciled missing-body limit cannot be forced to dispatch', asy
   delete task.overview_progress
   checkpoint.truncation = { ...checkpoint.truncation!, body: 'missing' }
   checkpoint.raw = ''
-  assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
+  assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'confirm')
   assert.equal(sourceStoryResume(state)?.action, 'blocked')
   overviewCalls = 0
   await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
@@ -360,7 +362,7 @@ test('an explicit round redoes a failed ending field with a new identity', async
     const retainedBefore = structuredClone(task.overview_progress?.retained)
     state.story_retry_by_task = true
     state.automatic_recovery_round = 1
-    task.gap_authorization = { round: 1, gaps: ['结局'] }
+    task.gap_authorization = { round: 1 }
     rounds.push([])
     const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
     assert.equal(endingCalls, 2, `${kind}: a new identity actually reaches the provider`)
@@ -371,6 +373,42 @@ test('an explicit round redoes a failed ending field with a new identity', async
     assert.deepEqual(story.settings?.map(item => item.description), ['钟声'], kind)
     assert.ok(task.retry_history?.some(item => item.message?.includes('新开请求')), kind)
   }
+})
+
+test('a second explicit round after repeated ending truncation uses a new round identity', async () => {
+  const held = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
+  const { state, source } = manuscript(4)
+  const targetedPrompts: string[] = []
+  let endingCalls = 0
+  const generate = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    const targeted = /仅返回 (\w+)/.exec(prompt)?.[1]
+    if (!targeted) throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    targetedPrompts.push(prompt)
+    assert.equal(targeted, 'ending')
+    endingCalls++
+    if (endingCalls < 3) throw new TextOutputLimitError('{"ending":', 'length')
+    return JSON.stringify({ ending: { summary: '众人回家。', section_ids: [3] } })
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  const task = overviewTask(state)
+  for (const round of [1, 2]) {
+    state.story_retry_by_task = true
+    state.automatic_recovery_round = round
+    task.gap_authorization = { round }
+    if (round === 1) await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+    else {
+      const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
+      assert.deepEqual(story.ending, { summary: '众人回家。', section_ids: [3] })
+    }
+  }
+  assert.equal(endingCalls, 3)
+  assert.equal(targetedPrompts.length, 3)
+  assert.doesNotMatch(targetedPrompts[0]!, /补缺轮次/)
+  assert.match(targetedPrompts[1]!, /补缺轮次 1/)
+  assert.match(targetedPrompts[2]!, /补缺轮次 2/)
+  assert.notEqual(targetedPrompts[1], targetedPrompts[2], 'each explicit round has a distinct wire identity')
 })
 
 test('four overview gaps stop at the existing three-attempt round budget', async () => {
@@ -417,7 +455,7 @@ test('an explicit recovery round can start a blocked list lane without repeating
   assert.equal(listCalls, 1)
   state.story_retry_by_task = true
   state.automatic_recovery_round = 1
-  state.story_work!.tasks.find(task => task.key === 'timeline:0')!.gap_authorization = { round: 1, gaps: [] }
+  state.story_work!.tasks.find(task => task.key === 'timeline:0')!.gap_authorization = { round: 1 }
   listCalls = overviewCalls = 0
   const story = await synthesizeSourceStory(state, async prompt => {
     const { part } = inputFrom(prompt)
@@ -449,7 +487,7 @@ test('an explicit recovery round starts bounded overview gap requests without re
     throw reasoningLimit()
   }, () => {}, signal(), undefined, 1000, source))
   assert.equal(unauthorized, 0, 'a generic retry flag alone cannot authorize a blocked gap')
-  overviewTask(state).gap_authorization = { round: 1, gaps: overviewTask(state).overview_progress?.gaps || [] }
+  overviewTask(state).gap_authorization = { round: 1 }
   const answers: Record<string, unknown> = {
     summary: { summary: '钟声引发调查。' },
     ending: { ending: { summary: '众人回家。', section_ids: [3] } },

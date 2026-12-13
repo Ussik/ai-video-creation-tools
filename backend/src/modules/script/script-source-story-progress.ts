@@ -152,20 +152,22 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
     (Object.keys(task.overview_progress?.retained || {}).length +
       (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
   const body = sourceStoryRetainedBody(limit)
-  const progressResumable = !!task.overview_progress?.new_attempt || retained_count > 0 && gaps.length > 0
-  const blocked = stopped || !usableSourceStoryBody(limit) && !progressResumable
-  const planned = blocked ? undefined
+  const gapKnown = retained_count > 0 || gaps.length > 0 && gaps[0] !== '剩余章节' ||
+    !!task.overview_progress?.new_attempt && gaps.length > 0
+  const automaticAvailable = !stopped && (usableSourceStoryBody(limit) || !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt)
+  const recovery = automaticAvailable ? 'available' as const : gapKnown ? 'confirm' as const : 'blocked' as const
+  const planned = recovery === 'blocked' ? undefined
     : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
       max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
       : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
   const requestBudget = state.execution_scope === 'restricted-step' || !state.execution_scope && state.analysis_mode !== 'extract'
     ? maxModelStepAttempts : Infinity
-  const expected_requests = blocked ? { min: 0, max: 0 } : planned ? {
+  const expected_requests = recovery === 'blocked' ? { min: 0, max: 0 } : planned ? {
     min: Math.min(planned.min, requestBudget), max: Math.min(planned.max, requestBudget),
   } : undefined
   const remaining_requests = planned ? Math.max(0, planned.max - requestBudget) : undefined
   return { reason: limit?.truncation?.reason, body, retained_count, gaps,
-    recovery: blocked ? 'blocked' as const : 'available' as const,
+    recovery,
     ...(expected_requests ? { expected_requests } : {}),
     ...(remaining_requests !== undefined ? { remaining_requests } : {}),
     ...(retainedItems.length ? { retained_items: retainedItems } : {}),
@@ -219,7 +221,7 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   if (pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '有请求已开始但尚无完整回答，请核对对应请求；其他子任务不能使用它的恢复许可。' }
   const truncated = progress.pending.filter(item => item.status === 'truncated')
-  if (truncated.some(item => item.truncation?.recovery !== 'blocked')) return {
+  if (truncated.some(item => item.truncation?.recovery === 'available')) return {
     available: true, action: 'continue',
     message: prefix + '已达到输出上限。继续会复用已校验内容，只请求缺失部分，可能产生用量。',
   }
@@ -227,7 +229,9 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     const independent = progress.pending.some(item => /^(timeline|threads|uncertainties):/.test(item.key) &&
       item.status !== 'truncated' && item.status !== 'unknown_response' && item.execution !== 'blocked')
     if (independent) return { available: true, action: 'continue',
-      message: prefix + '已阻断的输出上限项保持冻结；继续只处理其他独立可补项，可能产生用量。' }
+      message: prefix + '已阻断或待确认的输出上限项保持冻结；继续只处理其他独立可补项，可能产生用量。' }
+    if (truncated.some(item => item.truncation?.recovery === 'confirm')) return { available: false, action: 'blocked',
+      message: prefix + '已确认截断但当前没有可直接复用的正文；需由作者明确确认后，按已核对缺口启动新的补缺尝试，普通继续不会自动派发。' }
     const noBody = truncated.some(item => item.truncation?.body !== 'partial')
     return { available: false, action: 'blocked', message: prefix + (noBody
       ? '输出上限没有留下可校验正文，原单、交付结论与用量已保留，不能自动补发；请核对原单或明确开始新的请求。'

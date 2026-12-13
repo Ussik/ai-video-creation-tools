@@ -64,7 +64,7 @@ export type ScriptSourceStoryListProgress = {
   consumed?: string[]
   stopped?: 'identity' | 'empty'
   /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
-  new_attempt?: { round: number; input_hash: string; gaps: string[] }
+  new_attempt?: { round: number }
 }
 export type ScriptSourceQualityFinding = {
   kind: 'omission' | 'unsupported' | 'causality'; explanation: string; unit_ids: number[]
@@ -175,7 +175,7 @@ export type ScriptSourceAnalysis = {
       windows: Record<string, ScriptSourcePartOutputCheckpoint>
       stopped?: true
       /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
-      new_attempt?: { round: number; input_hash: string; gaps: string[] }
+      new_attempt?: { round: number }
     }
     legacy_timeline_result?: unknown
     fact_role_units?: Array<[string, number]>
@@ -193,7 +193,7 @@ export type ScriptSourceAnalysis = {
     context?: { strategy: 'whole-source-v1' | 'character-evidence-v1'; input_hash: string; fallback_from_hash?: string; reason?: string }
     failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue; rejected_response?: true }
     /** One explicit confirmation authorizes only this task's blocked gap round. */
-    gap_authorization?: { round: number; gaps: string[] } }> }
+    gap_authorization?: { round: number } }> }
   /** Private short-source candidate and bounded character repair; never published as story. */
   story_candidate?: { input_hash: string; result?: { covered_section_ids: number[]; story: ScriptSourceStory };
     output_checkpoint?: ScriptSourcePartOutputCheckpoint;
@@ -226,7 +226,7 @@ export type ScriptSourceAnalysis = {
     status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending' | 'truncated'; scope_label?: string; message?: string;
     truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[];
       /** Whether a continuation can still fill the recorded gap automatically. */
-      recovery?: 'available' | 'blocked'
+      recovery?: 'available' | 'confirm' | 'blocked'
       /** Bounded request estimate; absent means the exact count cannot be determined. */
       expected_requests?: { min: number; max: number }
       /** Upper bound still owed after this round's hard step budget. */

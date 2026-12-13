@@ -255,7 +255,7 @@ test('overview gap blocks a disconnected child and stops after a repeated output
     await assert.rejects(run())
     if (disconnected) assert.equal(sourceStoryResume(state)?.action, 'reconcile_request')
     else {
-      assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
+      assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'confirm')
       assert.equal(sourceStoryResume(state)?.action, 'continue', 'independent list lanes remain reachable')
     }
     assert.equal(!!state.story_work!.tasks[0]!.overview_progress?.windows.ending?.initial_started, disconnected)

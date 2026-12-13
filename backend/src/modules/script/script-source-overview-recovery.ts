@@ -78,7 +78,7 @@ export async function continueSourceOverview(options: {
   }
   const progress = task.overview_progress
   if (authorized) {
-    progress.new_attempt = { round: options.authorizedRound!, input_hash: cp.input_hash, gaps: [...progress.gaps] }
+    progress.new_attempt = { round: options.authorizedRound! }
     delete progress.stopped
     for (const field of keys) {
       if (progress.retained[field] !== undefined) continue
@@ -112,7 +112,8 @@ export async function continueSourceOverview(options: {
     const prefix = field === 'settings' ? progress.settings_prefix || [] : []
     const instruction = '【概览补缺】本次仅返回 ' + field + '（' + labels[field] + '），无需其他字段或扩读申请。' +
       (field === 'settings' ? '只补充以下已保存条目以外的设定，无新增时返回空数组。' + JSON.stringify(prefix) : '') +
-      '\n原请求标识 ' + cp.input_hash + '。'
+      '\n原请求标识 ' + cp.input_hash + '。' +
+      (progress.new_attempt ? '\n补缺轮次 ' + progress.new_attempt.round + '。' : '')
     const marker = '【全剧整合资料】\n'
     const at = prompt.lastIndexOf(marker)
     const targeted = at < 0 ? prompt + '\n' + instruction : prompt.slice(0, at) + instruction + '\n' + prompt.slice(at)

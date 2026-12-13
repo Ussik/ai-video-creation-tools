@@ -33,6 +33,7 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
   // Old payloads may not carry `recovery`; an empty or missing body is never
   // eligible for the automatic continuation those payloads describe.
   const blocked = truncation.recovery === 'blocked' || truncation.recovery === undefined && truncation.body !== 'partial'
+  const needsConfirmation = truncation.recovery === 'confirm'
   const estimate = truncation.expected_requests
     ? truncation.expected_requests.max === 0 ? '没有需要补读的缺口。'
       : `本轮预计最多 ${truncation.expected_requests.max} 次请求${truncation.expected_requests.min < truncation.expected_requests.max
@@ -43,7 +44,8 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
     <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
     <p>{blocked
       ? '不会自动补发；请核对原单或明确开始新的请求。'
-      : `可继续补缺；${estimate}`}</p>
+      : needsConfirmation ? `需明确确认后按已核对缺口补缺；${estimate}`
+        : `可继续补缺；${estimate}`}</p>
     {!!truncation.retained_items?.length && <List size="xs" spacing={2} className="sd-analysis-retained-items">
       {truncation.retained_items.map((item, index) => <List.Item key={`${item.label}:${index}`}>
         <strong>{item.label}：</strong>{item.preview}

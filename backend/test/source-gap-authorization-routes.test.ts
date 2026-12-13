@@ -15,12 +15,11 @@ const { scriptSourceVersion } = await import('../src/modules/script/script-sourc
 const { sourceAnalysisConfigurationHash } = await import('../src/modules/script/script-source-revision-reuse.js')
 const { sourceAnalysisPipelineVersion } = await import('../src/modules/script/script-source-map.js')
 const { synthesizeSourceStory } = await import('../src/modules/script/script-source-story.js')
+const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 initDb()
 const configuration = { fixture: 'gap-authorization-routes' }
 let calls: string[] = []
-const app = Fastify()
-app.setErrorHandler((issue: Error & { statusCode?: number }, _request, reply) => reply.code(issue.statusCode || 500).send({ detail: issue.message }))
-registerScriptSourceRoutes(app, { analysisConfiguration: () => configuration, generateText: async (_project: string, _model: string, prompt: string) => {
+const defaultProvider = async (prompt: string) => {
   const field = /仅返回 (\w+)/.exec(prompt)?.[1]
   if (!field) {
     const { part } = inputFrom(prompt)
@@ -35,7 +34,11 @@ registerScriptSourceRoutes(app, { analysisConfiguration: () => configuration, ge
     settings: { settings: [{ description: '钟声', section_ids: [0] }] },
   }
   return JSON.stringify(answers[field])
-} })
+}
+let provider = defaultProvider
+const app = Fastify()
+app.setErrorHandler((issue: Error & { statusCode?: number }, _request, reply) => reply.code(issue.statusCode || 500).send({ detail: issue.message }))
+registerScriptSourceRoutes(app, { analysisConfiguration: () => configuration, generateText: (_project, _model, prompt) => provider(prompt) })
 await app.ready()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
 
@@ -107,4 +110,76 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
   assert.equal(completed.status, 'ready')
   assert.equal(completed.story?.summary, '钟声引发调查。')
   assert.deepEqual(completed.story?.ending, { summary: '众人回家。', section_ids: [3] })
+})
+
+test('a second explicit confirmation after a re-truncated ending sends exactly one new ending', async () => {
+  const held = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
+  const id = newId(), stamp = now(), { sections, source } = manuscript()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, 'ending retry routes', stamp, stamp)
+  db.prepare('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)').run(id, source.filename, source.content, stamp)
+  const state: ScriptSourceAnalysis = { id: newId(), source_version: scriptSourceVersion(source), model_id: 'fixture',
+    configuration_hash: sourceAnalysisConfigurationHash(configuration), status: 'running', phase: 'synthesis', analysis_mode: 'extract',
+    completed_chunks: 1, total_chunks: 1, pipeline_version: sourceAnalysisPipelineVersion, error: null, updated_at: stamp,
+    sections, story_work: { input_hash: 'pending', tasks: [] } }
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    const field = /仅返回 (\w+)/.exec(prompt)?.[1]
+    if (!field) throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    assert.equal(field, 'ending')
+    throw new TextOutputLimitError('{"ending":', 'length')
+  }, () => {}, new AbortController().signal, undefined, 1000, source))
+  state.status = 'failed'; state.error = '概览 ending 再次截断'
+  state.automatic_recovery = { version: 1, max_requests: 3, max_task_requests: 1, max_reserved_chars: 1000, requests: [] }
+  db.prepare('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)')
+    .run(id, state.id, state.source_version, state.status, JSON.stringify(state), stamp)
+  const path = `/api/projects/${id}/script/source/analysis`
+  const prompts: string[] = []
+  let endingCalls = 0
+  provider = async prompt => {
+    const field = /仅返回 (\w+)/.exec(prompt)?.[1]
+    prompts.push(prompt)
+    assert.equal(field, 'ending')
+    endingCalls++
+    const requestId = `ending-route-${endingCalls}`
+    notifyTextRequest('dispatch', { request_id: requestId, delivery: 'unknown' })
+    notifyTextRequest('metrics', { request_id: requestId, delivery: 'completed' })
+    if (endingCalls === 1) throw new TextOutputLimitError('{"ending":', 'length', { output_tokens: 100 }, 100)
+    return JSON.stringify({ ending: { summary: '众人回家。', section_ids: [3] } })
+  }
+  const waitIdle = async () => {
+    for (let i = 0; i < 200; i++) {
+      const current = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+      if (!['queued', 'running'].includes(current.status)) return current
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('analysis did not settle')
+  }
+  const first = await app.inject({ method: 'POST', url: path, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
+  assert.equal(first.statusCode, 200, first.body)
+  const afterFirst = await waitIdle()
+  assert.equal(endingCalls, 1)
+  assert.equal(afterFirst.status, 'failed')
+  assert.notEqual(afterFirst.resume?.action, 'reconcile_request')
+  assert.ok(JSON.stringify(afterFirst.story_work).includes('新开请求'))
+  // A fresh Fastify instance over the same isolated DB simulates reopening the
+  // process; the old round must still not be authorized or replayed.
+  const restarted = Fastify()
+  restarted.setErrorHandler((issue: Error & { statusCode?: number }, _request, reply) => reply.code(issue.statusCode || 500).send({ detail: issue.message }))
+  registerScriptSourceRoutes(restarted, { analysisConfiguration: () => configuration, generateText: (_project, _model, prompt) => provider(prompt) })
+  await restarted.ready()
+  try {
+    const second = await restarted.inject({ method: 'POST', url: path, payload: {
+      model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
+    assert.equal(second.statusCode, 200, second.body)
+  } finally { await restarted.close() }
+  const afterSecond = await waitIdle()
+  assert.equal(endingCalls, 2, 'the second explicit confirmation sends one new ending request')
+  assert.equal(afterSecond.status, 'ready')
+  assert.deepEqual(afterSecond.story?.ending, { summary: '众人回家。', section_ids: [3] })
+  assert.match(prompts[0]!, /补缺轮次 \d+/)
+  assert.match(prompts[1]!, /补缺轮次 \d+/)
+  assert.notEqual(prompts[0], prompts[1], 'each explicit round has a distinct wire identity')
+  assert.deepEqual(afterSecond.story?.settings, [{ description: '钟声', section_ids: [0] }])
 })

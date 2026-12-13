@@ -1024,7 +1024,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               throw blockedBody ? noBodyStop() : emptyStop()
             }
             if (authorized) {
-              progress.new_attempt = { round: authorizedRound!, input_hash: held?.input_hash || '', gaps: [] }
+              progress.new_attempt = { round: authorizedRound! }
               delete progress.stopped
               for (const [key, window] of Object.entries(progress.windows || {})) {
                 saved.retry_history = [...(saved.retry_history || []), {
@@ -1055,6 +1055,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               }
               const narrowed: Task = { ...requestTask, section_ids: window }
               const prompt = `这一批只续写尚未提交的章节 ${window.join('、')}。已经闭合的 ${progress.items.length} 条不再输出。只写本窗口里新的闭合条目；游标从最后一条继续，输出被截断时已闭合的条目会提交。\n` +
+                (progress.new_attempt ? `补缺轮次 ${progress.new_attempt.round}。\n` : '') +
                 partPrompt(narrowed, source, materials, undefined, undefined, compact, evidenceInput(), taskPlanVersion >= 3 ? tasks : undefined, state.normalized_source)
               const schema = (kind === 'timeline' ? timelineSchema : kind === 'threads' ? threadsSchema : uncertaintiesSchema) as z.ZodType<Result>
               try {

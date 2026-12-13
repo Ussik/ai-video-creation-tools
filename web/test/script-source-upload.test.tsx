@@ -788,7 +788,7 @@ test('truncation details distinguish retained body, recovery availability and bo
         retained_count: 2, gaps: ['结局'], recovery: 'available', expected_requests: { min: 1, max: 1 }, remaining_requests: 1,
         retained_items: [{ label: '全剧摘要', preview: '钟声引发调查。' }] } },
       { key: 'timeline:0', label: '事件与因果', scope_label: '批次 1', status: 'truncated',
-        truncation: { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['第一集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } },
+        truncation: { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['第一集'], recovery: 'confirm', expected_requests: { min: 1, max: 2 } } },
       { key: 'characters:0', label: '人物与身份', scope_label: '批次 1', status: 'truncated',
         truncation: { body: 'partial', retained_count: 0, gaps: ['剩余章节'] } },
       { key: 'characters:1', label: '人物与身份', scope_label: '批次 2', status: 'truncated',
@@ -807,8 +807,7 @@ test('truncation details distinguish retained body, recovery availability and bo
     assert.match(overview.textContent!, /全剧摘要：钟声引发调查。/)
     const timeline = detail('事件与因果')
     assert.match(timeline.textContent!, /原始返回为空/)
-    assert.match(timeline.textContent!, /不会自动补发；请核对原单或明确开始新的请求/)
-    assert.doesNotMatch(timeline.textContent!, /预计新增/)
+    assert.match(timeline.textContent!, /需明确确认后按已核对缺口补缺；本轮预计最多 2 次请求/)
     const unknown = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('原始返回保留部分正文') && item.textContent?.includes('待补剩余章节'))!
     assert.match(unknown.textContent!, /未记录输出上限原因；原始返回保留部分正文，待补剩余章节/)
     assert.match(unknown.textContent!, /可继续补缺；预计新增请求次数暂无法确定/)

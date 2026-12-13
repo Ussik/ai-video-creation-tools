@@ -1451,8 +1451,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         if (selectedKeys || gapKeys.length) state.story_retry_by_task = true
         for (const task of state.story_work?.tasks || []) {
           if (task.result !== undefined || !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
-          const gaps = task.key === 'overview' ? task.overview_progress?.gaps || [] : []
-          task.gap_authorization = { round: state.automatic_recovery_round, gaps }
+          task.gap_authorization = { round: state.automatic_recovery_round }
         }
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
