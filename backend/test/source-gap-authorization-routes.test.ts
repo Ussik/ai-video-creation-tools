@@ -115,6 +115,11 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
     model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true } })
   assert.equal(missingConfirmation.statusCode, 409)
   assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)), [])
+  const tooMany = await app.inject({ method: 'POST', url: path, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true,
+    gap_confirmations: Array.from({ length: 33 }, (_, index) => ({ task_key: `fake:${index}`, token: 'a'.repeat(64), round: 2 })) } })
+  assert.equal(tooMany.statusCode, 422)
+  assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)), [])
   const started = await app.inject({ method: 'POST', url: path, payload: {
     model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: confirmations } })
   assert.equal(started.statusCode, 200, started.body)

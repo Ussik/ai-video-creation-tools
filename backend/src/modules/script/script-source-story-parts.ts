@@ -1026,6 +1026,15 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             if (authorized) {
               progress.new_attempt = { round: authorizedRound! }
               delete progress.stopped
+              const remainingSections = new Set(batch.slice(progress.cursor + 1))
+              // Keep only verified complete replies and history for sections
+              // already before the cursor. Empty/incomplete replies for the
+              // pending tail must not be reused as a new purchase.
+              progress.replies = progress.replies.filter(reply => reply.complete === true ||
+                !reply.section_ids.some(id => remainingSections.has(id)))
+              progress.consumed = (progress.consumed || []).filter(key => {
+                try { return !(JSON.parse(key) as number[]).some(id => remainingSections.has(id)) } catch { return true }
+              })
               for (const [key, window] of Object.entries(progress.windows || {})) {
                 saved.retry_history = [...(saved.retry_history || []), {
                   candidate: structuredClone(window), message: '明确授权按缺口新开请求', code: 'source_story_output_limit',

@@ -88,6 +88,10 @@ function SourceQualitySummary({ analysis }: { analysis: ScriptSourceAnalysis }) 
   </section>
 }
 
+type ConfirmationScope = { analysis_id?: string; source_updated_at: string; retry_analysis_id?: string
+  retry_items: Array<{ key: string; label: string; scope_label?: string }>
+  gap_items: Array<{ key: string; label: string; gaps: string[]; expected?: { min: number; max: number }; remaining?: number }>
+  gap_confirmations: Array<{ task_key: string; token: string; round: number }> }
 export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string
   gap_confirmations?: Array<{ task_key: string; token: string; round: number }> }
 export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, showPhasePrefix = true, starting, unavailable, pollError, hasPreviousFailure, onStart, onPause, onResolveRequest, onRevalidate, onRecover, onCancelRecovery, recovery, onRequestDetails, onRetry }: {
@@ -103,6 +107,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [confirmingGeneration, setConfirmingGeneration] = useState(false)
   const [confirmingBlockedContinuation, setConfirmingBlockedContinuation] = useState(false)
+  const [confirmationScope, setConfirmationScope] = useState<ConfirmationScope | null>(null)
   const confirmationSubmit = useRef(false)
   useEffect(() => { if (!starting) confirmationSubmit.current = false }, [starting, analysis?.id,
     qualitySummary?.confirmation_scope?.review_hash, qualitySummary?.confirmation_scope?.findings_hash])
@@ -110,7 +115,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   useEffect(() => { setConfirmingGeneration(false) }, [analysis?.id, analysis?.status, analysis?.local_validation?.checked_at, analysis?.resume?.action,
     analysis?.resume?.next?.phase, analysis?.resume?.next?.response, analysis?.resume?.next?.model_required, qualitySummary?.stop_reason, qualitySummary?.review, qualitySummary?.access,
     qualitySummary?.confirmation_required, qualitySummary?.confirmation_scope?.review_hash, qualitySummary?.confirmation_scope?.findings_hash, source.updated_at])
-  useEffect(() => { setConfirmingBlockedContinuation(false) }, [analysis?.id, analysis?.status, analysis?.resume?.action, analysis?.failure?.message, source.updated_at])
+  useEffect(() => { setConfirmingBlockedContinuation(false); setConfirmationScope(null) }, [analysis?.id, analysis?.status, analysis?.resume?.action, analysis?.failure?.message, source.updated_at])
   const revised = (source.revision || 0) > 0
   const recovering = recovery?.state === 'working'
   const pending = recovering || analysis?.status === 'queued' || analysis?.status === 'running'
@@ -205,7 +210,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const actionLabel = canRetry ? '继续未完成项' : extractionOnly && recovery?.state === 'risk_required' ? '继续未完成项' : extractionOnly && recovery?.state === 'stopped' && reconcile ? '重新检查未完成项' : controlledRecovery ? '恢复分析' : reconcile ? extractionOnly ? '处理未完成请求' : '检查并恢复' : semanticStop ? '查看待复核事项' : resumeBlocked ? '查看校验问题'
     : resume.action === 'revalidate' ? '重新校验保存回答' : newQualityRound ? '确认新一轮质量处理' : needsModelConfirmation ? '继续生成未完成项'
       : interrupted ? extractionOnly && resume.available ? analysis?.local_validation?.model_required && resume.action === 'continue' ? '继续生成未完成项' : '继续分析' : resume.available ? '继续未完成步骤' : '重试分析' : '开始分析'
-  const act = canRetry ? () => setConfirmingBlockedContinuation(true) : extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
+  const act = canRetry ? openConfirmation : extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
     : reconcile ? onResolveRequest : resume.action === 'revalidate' ? onRevalidate
       : needsModelConfirmation ? () => setConfirmingGeneration(true) : () => onStart()
   const actionUnavailable = !act || unavailable && !resumeBlocked && !semanticStop && !reconcile && resume.action !== 'revalidate'
@@ -217,6 +222,20 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const localRecoverable = (saved?.pending || []).filter(item => item.status === 'saved_response' ||
     item.status === 'truncated' && item.truncation?.recovery === 'available')
   const stillBlocked = (saved?.pending || []).filter(item => item.status === 'unknown_response' || item.truncation?.recovery === 'blocked')
+  function openConfirmation() {
+    const retryable = new Set(saved?.retryable_keys || [])
+    setConfirmationScope({
+      analysis_id: analysis?.id, source_updated_at: source.updated_at,
+      ...(canRetry && analysis?.id ? { retry_analysis_id: analysis.id } : {}),
+      retry_items: (saved?.pending || []).filter(item => retryable.has(item.key)).map(item => ({ key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}) })),
+      gap_items: confirmBatch.map(item => ({ key: item.key, label: item.label, gaps: item.truncation?.gaps || [],
+        ...(item.truncation?.expected_requests ? { expected: item.truncation.expected_requests } : {}),
+        ...(item.truncation?.remaining_requests !== undefined ? { remaining: item.truncation.remaining_requests } : {}) })),
+      gap_confirmations: confirmBatch.flatMap(item => item.truncation?.confirmation
+        ? [{ task_key: item.key, token: item.truncation.confirmation.token, round: item.truncation.confirmation.round }] : []),
+    })
+    setConfirmingBlockedContinuation(true)
+  }
   const unknownBatch = responseUnknown ? saved?.pending.find(item => item.status === 'unknown_response') : undefined
   const failedBatch = onRetry && interrupted ? unknownBatch || saved?.pending.find(item => item.execution === 'failed') : undefined
   const failureReason = onRetry && responseUnknown
@@ -308,11 +327,11 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       {needsManuscript && <Button variant="light" size="compact-xs" loading={starting} disabled={unavailable}
         onClick={() => onStart()}>生成统一稿</Button>}
       {onRetry && !pending && analysis?.status !== 'ready' && <Button variant="light" size="compact-xs" loading={starting}
-        disabled={unavailable && !interrupted} onClick={retryNeedsConfirmedStart ? () => setConfirmingBlockedContinuation(true) : interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : retryNeedsConfirmedStart ? '继续未完成项' : continuePage ? '继续这一页' : interrupted ? '重试' : '开始分析'}</Button>}
+        disabled={unavailable && !interrupted} onClick={retryNeedsConfirmedStart ? openConfirmation : interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : retryNeedsConfirmedStart ? '继续未完成项' : continuePage ? '继续这一页' : interrupted ? '重试' : '开始分析'}</Button>}
       {!onRetry && !pending && analysis?.status !== 'ready' && recovery?.state !== 'risk_required' && <Button variant="light" size="compact-xs" loading={starting}
         disabled={canRetry ? unavailable : actionUnavailable} leftSection={analysis?.status === 'failed' && !resumeBlocked ? <RotateCcw size={12} /> : undefined}
         onClick={act}>{actionLabel}</Button>}
-      {!onRetry && canContinueBlocked && !canRetry && <Button variant="subtle" size="compact-xs" disabled={starting} onClick={() => setConfirmingBlockedContinuation(true)}>继续未完成项</Button>}
+      {!onRetry && canContinueBlocked && !canRetry && <Button variant="subtle" size="compact-xs" disabled={starting} onClick={openConfirmation}>继续未完成项</Button>}
       {extractionOnly && !pending && reconcile && onRequestDetails && <Button variant="subtle" size="compact-xs" onClick={onRequestDetails}>请求详情</Button>}
       {pending && (recovering ? onCancelRecovery : onPause) && <Button className="sd-analysis-pause" variant="subtle" size="compact-xs" loading={starting}
         onClick={recovering ? onCancelRecovery : onPause} leftSection={<Pause size={12} />}>{recovering ? '取消等待' : '暂停分析'}</Button>}
@@ -384,23 +403,23 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         <SourceAnalysisField label="已保存">{analysis.story_progress.completed}/{analysis.story_progress.total} 项</SourceAnalysisField>
         <SourceAnalysisField label="待处理">{analysis.story_progress.pending.length} 项</SourceAnalysisField>
       </WorkspaceDisclosure>}
-      {canContinueBlocked && <div className="sd-analysis-detail-group" aria-label="本次确认范围">
+      {confirmationScope && <div className="sd-analysis-detail-group" aria-label="本次确认范围">
         <h4>本次确认范围</h4>
         {!!localRecoverable.length && <p>本地可恢复：{localRecoverable.map(item => item.label).join('、')}</p>}
-        {!!confirmBatch.length && <p>需要模型新请求：{confirmBatch.map(item => `${item.label}${item.truncation?.gaps.length ? `（补${item.truncation.gaps.join('、')}）` : ''}，预计 ${item.truncation?.expected_requests?.min === item.truncation?.expected_requests?.max
-          ? item.truncation?.expected_requests?.min : `${item.truncation?.expected_requests?.min}–${item.truncation?.expected_requests?.max}`} 次${item.truncation?.remaining_requests ? `，余 ${item.truncation.remaining_requests} 次需下次确认` : ''}`).join('；')}</p>}
+        {!!confirmationScope.retry_items.length && <p>普通重试：{confirmationScope.retry_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}</p>}
+        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}，预计 ${item.expected?.min === item.expected?.max
+          ? item.expected?.min : `${item.expected?.min}–${item.expected?.max}`} 次${item.remaining ? `，余 ${item.remaining} 次需下次确认` : ''}`).join('；')}</p>}
         {!!deferredConfirm.length && <p>本批后仍待确认：{deferredConfirm.length} 项（刷新后可确认下一批，不会自动继续）。</p>}
         {!!stillBlocked.length && <p>仍待核实或受阻：{stillBlocked.map(item => item.label).join('、')}（不自动重发）。</p>}
-        <p>本批只授权以上 {confirmBatch.length} 项缺口，最多 32 项；取消不会新增调用。</p>
+        <p>本批只授权以上 {confirmationScope.gap_items.length} 项缺口，最多 32 项；取消不会新增调用。</p>
       </div>}
       <div className="sd-source-dialog-actions">
         <Button variant="default" onClick={() => setConfirmingBlockedContinuation(false)}>暂不继续</Button>
-        <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry || retryNeedsConfirmedStart)} onClick={() => {
+        <Button disabled={starting || unavailable || !confirmationScope} onClick={() => {
+          if (!confirmationScope) return
           setConfirmingBlockedContinuation(false)
-          const gap_confirmations = confirmBatch.flatMap(item => item.truncation?.confirmation
-            ? [{ task_key: item.key, token: item.truncation.confirmation.token, round: item.truncation.confirmation.round }] : [])
-          onStart({ reset_extraction_recovery: true, ...(gap_confirmations.length ? { gap_confirmations } : {}),
-            ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
+          onStart({ reset_extraction_recovery: true, ...(confirmationScope.gap_confirmations.length ? { gap_confirmations: confirmationScope.gap_confirmations } : {}),
+            ...(confirmationScope.retry_analysis_id ? { retry_analysis_id: confirmationScope.retry_analysis_id } : {}) })
         }}>确认并继续</Button>
       </div>
     </Modal>

@@ -381,6 +381,36 @@ test('an explicit round redoes a failed ending field with a new identity', async
   }
 })
 
+test('an explicit list confirmation redoes an empty pending window instead of reusing consumed replies', async () => {
+  const { state, source } = manuscript(4)
+  let timelineCalls = 0
+  const partial = '{"timeline":[{"summary":"角色0听见钟声","section_ids":[0],"primary_section_id":0},{"summary":"cut'
+  const generate = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') {
+      if (part.kind !== 'timeline') return JSON.stringify(reply(part))
+      timelineCalls++
+      if (timelineCalls === 1) throw new TextOutputLimitError(partial, 'length')
+      if (timelineCalls === 2) throw new TextOutputLimitError('', 'length')
+      return JSON.stringify(reply(part))
+    }
+    return JSON.stringify(reply(part))
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  const task = state.story_work!.tasks.find(item => item.key === 'timeline:0')!
+  assert.equal(task.list_progress?.stopped, 'empty')
+  assert.ok(task.list_progress?.replies.some(item => item.raw === ''))
+  assert.equal(sourceStoryProgress(state)!.pending.find(item => item.key === 'timeline:0')?.truncation?.recovery, 'confirm')
+  state.story_retry_by_task = true
+  state.automatic_recovery_round = 1
+  task.gap_authorization = { round: 1 }
+  const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
+  assert.equal(timelineCalls, 3, 'the explicit confirmation sends a new pending-window request')
+  assert.equal(story.timeline.length, 4)
+  assert.ok(story.timeline.some(item => item.summary.includes('角色0')))
+  assert.equal(task.result === undefined, false)
+})
+
 test('one failed column does not stop the other independent overview gaps in the same round', async () => {
   const { state, source } = manuscript(4)
   const fields: string[] = []
