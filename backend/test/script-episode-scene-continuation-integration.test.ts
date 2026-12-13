@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -138,6 +139,42 @@ test('episode integrity / the ordinary draft version belongs to one new episode 
   assert.deepEqual(after.scenes.filter(s => s.episode_number === 1), before.scenes)
   assert.equal(after.scenes.filter(s => s.episode_number === 2).length, 3)
   assert.equal(new Set(after.scenes.map(s => s.id)).size, 6)
+})
+
+function legacySceneVersion(projectId: string, episode: number) {
+  // The pre-fix formula hashed SQLite rows in global position order.
+  const rows = all('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', projectId)
+    .filter((scene: any) => scene.episode_number === episode)
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex')
+}
+function rewriteToolSceneVersion(id: string, value: string) {
+  const row = db.prepare('SELECT payload FROM script_tool_drafts WHERE id=?').get(id) as { payload: string }
+  db.prepare('UPDATE script_tool_drafts SET payload=? WHERE id=?').run(JSON.stringify({ ...JSON.parse(row.payload), scene_version: value }), id)
+}
+async function savedSecondEpisode(f: Fixture) {
+  await adopt(f, { draft: legacyDraft() }, 200)
+  await adopt(f, { draft: { ...legacyDraft(), episode_number: 2,
+    artifacts: [{ ...artifacts[0]!, title: '第2集', content: episodeBody }] } }, 200)
+  return f.formal().scenes.filter((scene: any) => scene.episode_number === 2)
+}
+
+test('episode integrity / a pending tool draft from the pre-fix global scene version still commits', async t => {
+  const f = await fixture(), saved = await savedSecondEpisode(f)
+  mockScenes(t, threeScenes.map((s, i) => ({ ...s, source_scene_id: saved[i]!.id })), episodeBody, '第2集')
+  const result = await preview(f, true, 'regenerate', 2)
+  assert.ok(result.tool_draft)
+  rewriteToolSceneVersion(result.tool_draft.id, legacySceneVersion(f.project.id, 2))
+  await adopt(f, result, 200)
+  assert.equal(f.formal().scenes.filter((scene: any) => scene.episode_number === 2).length, 3)
+})
+
+test('episode integrity / the legacy scene version still rejects changed scenes', async t => {
+  const f = await fixture(), saved = await savedSecondEpisode(f)
+  mockScenes(t, threeScenes.map((s, i) => ({ ...s, source_scene_id: saved[i]!.id })), episodeBody, '第2集')
+  const result = await preview(f, true, 'regenerate', 2)
+  rewriteToolSceneVersion(result.tool_draft.id, legacySceneVersion(f.project.id, 2))
+  db.prepare('UPDATE script_scenes SET action=? WHERE id=?').run('另一页面新动作', saved[1]!.id)
+  await adopt(f, result, 409)
 })
 
 for (const conflict of ['none', 'document', 'scene'] as const) {

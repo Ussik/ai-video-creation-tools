@@ -242,6 +242,33 @@ test('restoring a missing first scene keeps an unrelated bad slot after it', asy
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
+test('multiple missing scenes restore in either click order using live anchors', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  for (const order of [['乙', '丁'], ['丁', '乙']]) {
+    let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 甲\n第2场 乙\n第3场 丙\n第4场 丁' }],
+      scenes: [scene('甲'), scene('丙')],
+      identity_review: [
+        { scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: 1, candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] },
+        { scene_index: null, message: '旧场「丁」尚未在草稿中保留', suggested_index: 2, candidates: [{ id: 'old-d', heading: '丁', action: '丁动作。', duration: 10 }] },
+      ] }
+    const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+    const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+      onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+    try {
+      await act(() => render(state))
+      for (const heading of order) {
+        const target = [...container.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes(`补回旧场「${heading}」`))!
+        assert.ok(target, `${order.join('→')} ${heading}`)
+        await act(() => target.click())
+      }
+      assert.deepEqual(state.scenes.map(item => item.heading), ['甲', '乙', '丙', '丁'], order.join('→'))
+    } finally { await act(() => root.unmount()); container.remove() }
+  }
+})
+
 test('a missing old scene without body evidence waits for an explicit position', async () => {
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']
@@ -257,6 +284,31 @@ test('a missing old scene without body evidence waits for an explicit position',
     await act(() => render(state))
     assert.ok(container.querySelector('input[aria-label="补回旧场「乙」的位置"]'), 'ambiguous insertion exposes a position choice')
     assert.equal(state.scenes.length, 1)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a bad scene row edits every field type, including characters arrays and non-objects', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'generate', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '正文' }], scenes: [],
+    scene_issues: [{ index: 0, raw: { heading: '院子', duration: 10, location: 12, characters: ['林舟'], action: { text: '走进' } },
+      problems: [{ field: 'location', message: '地点须为字符串' }, { field: 'characters', message: '人物须为字符串' }, { field: 'action', message: '动作须为字符串' }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    await act(() => button('查看分场').click())
+    await act(() => button('编辑').click())
+    assert.ok(container.querySelector('input[aria-label="第1场坏场地点"]'))
+    assert.ok(container.querySelector('input[aria-label="第1场坏场人物"]'))
+    assert.ok(container.querySelector('textarea[aria-label="第1场坏场动作"]'))
+    await act(() => button('补全此场').click())
+    assert.deepEqual(state.scenes[0], { heading: '院子', duration: 10, location: '', characters: '林舟', action: '', dialogue: '', narration: '', time_of_day: '', episode_number: 1, source_scene_id: undefined })
+    await act(() => render({ ...state, scene_issues: [{ index: 0, raw: null, problems: [{ field: '', message: '场次必须是对象' }] }], scenes: [] }))
+    assert.ok(container.querySelector('input[aria-label="第1场坏场标题"]'))
+    assert.equal(button('补全此场').disabled, true, 'an empty non-object slot stays editable and does not invent a scene')
   } finally { await act(() => root.unmount()); container.remove() }
 })
 

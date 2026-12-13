@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
 import { scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
-import { episodeSceneCoverage, episodeSceneSectionTitles } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneCoverage, episodeSceneSectionTitles, type SceneIdentityCandidate, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { all, one, run, db, newId, now, type Project, type ScriptArtifact, type ScriptScene, type Shot } from '../../infrastructure/database/db.js'
@@ -332,6 +332,12 @@ function episodeSceneVersion(script: ScriptSnapshot, episode: number) {
   return version(script.scenes.filter(scene => scene.episode_number === episode)
     .sort((a, b) => a.position - b.position).map((scene, index) => ({ ...scene, position: index })))
 }
+function legacyEpisodeSceneVersion(script: ScriptSnapshot, episode: number) {
+  // Pending tool drafts created before the episode-local hash stored the raw
+  // global positions. Accept that exact snapshot only; content, order, IDs or
+  // episode membership changes still produce a different hash.
+  return version(script.scenes.filter(scene => scene.episode_number === episode))
+}
 function editedWorkflow(workflow: WorkflowDraft, documents: ScriptToolDraft['documents'], scenes?: WorkflowDraft['scenes'], sceneIssues?: WorkflowDraft['scene_issues']) {
   const nextScenes = scenes ?? workflow.scenes
   // Only the author's explicit issue list may remove a bad slot. Adding a
@@ -385,8 +391,6 @@ function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: st
   }
 }
 
-export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[]; suggested_index?: number | null }
 function sourceCandidates(sources: ScriptScene[]): SceneIdentityCandidate[] {
   return sources.map(({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }) =>
     ({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }))
@@ -482,7 +486,8 @@ export function validateEpisodeCommit(projectId: string, current: ScriptSnapshot
   const episode = draft.episode_number
   if ('scene_version' in expected) {
     // Tool draft document versions are checked alongside all other documents.
-    if (episodeSceneVersion(current, episode) !== expected.scene_version) problem('本集场次已被修改，请重新生成草稿', 409)
+    const sceneVersion = episodeSceneVersion(current, episode)
+    if (expected.scene_version !== sceneVersion && expected.scene_version !== legacyEpisodeSceneVersion(current, episode)) problem('本集场次已被修改，请重新生成草稿', 409)
   } else {
     if (draft.operation === 'regenerate') problem('分集重新设计须从已预览的版本草稿确认保存')
     const occupied = current.artifacts?.some(doc => doc.artifact_type === 'episode_script' && doc.episode_number === episode) ||

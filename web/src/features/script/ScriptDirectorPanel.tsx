@@ -97,7 +97,8 @@ import { workflowRequestForStage, workflowRequestSnapshot, outlineGenerationIssu
 import { canAdoptReply, classificationBatch, classificationKey, followingMessages, replyRecognitionState, activeReplyChoice, replyChoices, replyDisplayText, replyClassificationVersion, contextualReplyTypes, type ReplyClassification } from './script-reply'
 import { regenerationSource } from './director-regeneration'
 import { directorChatContext } from './director-chat-context'
-import { documentTaskPrompt, scriptOperationSkillTask, toolDraftArtifacts, toolDraftScenes, toolDraftStage, toolDraftOutcome, editedToolDraft, type DocumentAction, type ScriptToolDraft, type SceneIdentityReview, type StoryDecision } from './script-tools'
+import { documentTaskPrompt, scriptOperationSkillTask, toolDraftArtifacts, toolDraftScenes, toolDraftStage, toolDraftOutcome, editedToolDraft, type DocumentAction, type ScriptToolDraft, type StoryDecision } from './script-tools'
+import type { SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import { useThemeVisuals } from './useThemeVisuals'
 import { isScriptThemeCategory, neutralThemeArtwork, scriptThemeArtwork, scriptThemeCategories } from '@video-studio/shared/script/script-theme-catalog'
@@ -2635,6 +2636,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
       if (generated.tool_draft) {
         const draft = await syncEditedToolDraft()
         if (draft?.identity_review?.length) setError('仍有分场身份待核对：请从本集旧场中认领，或更正标题和正文后重新核对。')
+        else if (draft?.workflow?.scene_issues?.length) setError(`仍有未修复的分场：${draft.workflow.scene_issues.map(issue => `第 ${issue.index + 1} 场`).join('、')}；请先逐项补全。`)
         else onNotice('分场身份已核对，可以确认保存')
         return
       }
@@ -2648,13 +2650,14 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         artifacts: generated.artifacts.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
         scenes: generated.scenes.map(({ episode_number: _episode, ...scene }) => scene),
       }
-      const result = await api<{ identity_review?: SceneIdentityReview[]; episode_version?: string; scenes?: GeneratedScene[] }>(`/projects/${detail.id}/script/director/draft/check`, json('POST', payload))
+      const result = await api<{ identity_review?: SceneIdentityReview[]; episode_version?: string; scenes?: GeneratedScene[]; coverage?: { status: 'complete' | 'blocked' | 'review'; message: string } }>(`/projects/${detail.id}/script/director/draft/check`, json('POST', payload))
       const review = result.identity_review || []
       setGenerated(current => current ? { ...current, identity_review: review,
         ...(result.episode_version ? { episode_version: result.episode_version } : {}),
         ...(result.scenes ? { scenes: result.scenes.map((scene, index) => ({ ...current.scenes[index], ...scene, episode_number: current.workflow?.episode_number })) } : {}) } : current)
       setPreviewOpen(true)
       if (review.length) setError('仍有分场身份待核对：请从本集旧场中认领，或更正标题和正文后重新核对。')
+      else if (result.coverage?.status === 'blocked') setError(`分场仍不完整：${result.coverage.message} 请补全后重新核对。`)
       else onNotice('分场身份已核对，可以确认保存')
     } catch (issue) {
       const review = (issue as ApiError).identity_review

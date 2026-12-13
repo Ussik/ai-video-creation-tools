@@ -4,6 +4,7 @@ import { artifactKey } from './script-workflow'
 import type { DraftImpact } from '@video-studio/shared/script/script-review-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
+import type { SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { ScriptExecution } from '@video-studio/shared/script/script-activity-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
 import { scriptStageForArtifact } from '@video-studio/shared/script/script-stage-content'
@@ -25,8 +26,6 @@ export function scriptOperationSkillTask(action: DocumentAction | null, workflow
   if (workflow) return { workflow_stage: workflow.stage, ...(workflow.intent === 'source_outline' ? { task_kind: 'source_analysis' } : {}) }
   return undefined
 }
-export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[]; suggested_index?: number | null }
 export type ScriptToolDraft = {
   source_update?: ScriptSourceUpdate;
   source_version?: string | null;

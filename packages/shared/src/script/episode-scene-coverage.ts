@@ -17,6 +17,13 @@ export type EpisodeSceneIssue = {
   problems: { field: string; message: string }[]
 }
 
+/** One saved scene proposed as the identity of a generated scene. */
+export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
+/** A generated scene that still needs an explicit saved-scene identity. A
+ * null scene_index marks an old scene missing from the draft; suggested_index
+ * is an index into the draft's valid scenes. */
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[]; suggested_index?: number | null }
+
 type Scene = { heading: string; action?: string; narration?: string; dialogue?: string; source_scene_id?: string }
 type Coverage = { status: 'complete' | 'blocked' | 'review'; message: string }
 const marker = /^(?:【|\[)?(?:第\s*[零〇一二两三四五六七八九十百\d]+\s*场|场[景次]?\s*[零〇一二两三四五六七八九十百\d]+|\d{1,3}[-－—]\d{1,3}|INT\/EXT|INT|EXT|SCENE\s+\d+)(?=[\s、.．：:｜|】\]*\-—]|$)/i

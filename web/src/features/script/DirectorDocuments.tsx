@@ -11,8 +11,7 @@ import type { WorkflowArtifact, WorkflowRequest, WorkflowScene } from './script-
 import type { ScriptToolDraft } from './script-tools'
 import { documentChangePreview, editedToolDraft } from './script-tools'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
-import { episodeSceneCoverage, type EpisodeSceneIssue } from '@video-studio/shared/script/episode-scene-coverage'
-import type { SceneIdentityReview } from './script-tools'
+import { episodeSceneCoverage, type EpisodeSceneIssue, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
@@ -36,14 +35,14 @@ export function DirectorDocumentBody({ text, title }: { text: string; title?: st
 function SceneProblem({ issue, onResolve, disabled }: {
   issue: EpisodeSceneIssue; onResolve?: (scene: WorkflowScene) => void; disabled: boolean
 }) {
-  const raw = (issue.raw && typeof issue.raw === 'object' && !Array.isArray(issue.raw) ? issue.raw : {}) as Partial<WorkflowScene>
-  const [heading, setHeading] = useState(typeof raw.heading === 'string' ? raw.heading : '')
+  const raw = (issue.raw && typeof issue.raw === 'object' && !Array.isArray(issue.raw) ? issue.raw : {}) as Record<string, unknown>
+  const text = (key: string) => { const value = raw[key]; return typeof value === 'string' ? value : Array.isArray(value) ? value.filter(item => typeof item === 'string').join('、') : '' }
+  const [values, setValues] = useState({ heading: text('heading'), location: text('location'), time_of_day: text('time_of_day'),
+    characters: text('characters'), action: text('action'), dialogue: text('dialogue'), narration: text('narration') })
   const [duration, setDuration] = useState<number | string>(typeof raw.duration === 'number' ? raw.duration : '')
   const [sourceId, setSourceId] = useState(typeof raw.source_scene_id === 'string' ? raw.source_scene_id : '')
-  // A null/empty slot has no field path. Treat it like an empty scene the
-  // author can fill in place; extra fields are ignored by the model contract.
-  const canEdit = onResolve && issue.problems.every(p => ['heading', 'duration', 'source_scene_id', ''].includes(p.field))
-  const valid = heading.trim().length > 0 && heading.trim().length <= 120 && Number.isInteger(duration)
+  const update = (key: keyof typeof values, value: string) => setValues(current => ({ ...current, [key]: value }))
+  const valid = values.heading.trim().length > 0 && values.heading.trim().length <= 120 && Number.isInteger(duration)
     && Number(duration) > 0 && Number(duration) <= maxScriptSceneDuration
   return <WorkspaceDisclosure className="sd-scene" initiallyOpen label={<>
     <span className="sd-scene-number">{String(issue.index + 1).padStart(2, '0')}</span>
@@ -51,14 +50,18 @@ function SceneProblem({ issue, onResolve, disabled }: {
   </>}>
     <div className="sd-scene-content">
       <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(issue.raw, null, 2)}</pre>
-      {canEdit && <div className="sd-scene-fields">
-        <TextInput label="场次标题" value={heading} disabled={disabled} onChange={event => setHeading(event.currentTarget.value)} />
+      {onResolve && <div className="sd-scene-fields">
+        <TextInput label="场次标题" aria-label={`第${issue.index + 1}场坏场标题`} value={values.heading} disabled={disabled} onChange={event => update('heading', event.currentTarget.value)} />
         <NumberInput label="时长（秒）" value={duration} disabled={disabled} min={1} max={maxScriptSceneDuration} onChange={setDuration} />
-        {issue.problems.some(problem => problem.field === 'source_scene_id') && <TextInput label="原场次ID" value={sourceId} disabled={disabled} onChange={event => setSourceId(event.currentTarget.value)} />}
+        {(['location', 'time_of_day', 'characters'] as const).map((key, index) => <TextInput key={key} label={['地点', '时间', '人物'][index]} aria-label={`第${issue.index + 1}场坏场${['地点', '时间', '人物'][index]}`} value={values[key]} disabled={disabled} onChange={event => update(key, event.currentTarget.value)} />)}
+        <TextInput label="原场次ID" aria-label={`第${issue.index + 1}场坏场原场次ID`} value={sourceId} disabled={disabled} onChange={event => setSourceId(event.currentTarget.value)} />
+        {(['action', 'dialogue', 'narration'] as const).map((key, index) => <label key={key}>{['画面与动作', '对白', '旁白'][index]}<Textarea aria-label={`第${issue.index + 1}场坏场${['动作', '对白', '旁白'][index]}`} value={values[key]} disabled={disabled} onChange={event => update(key, event.currentTarget.value)} /></label>)}
         <Button leftSection={<CheckCircle2 size={14} />} disabled={disabled || !valid} onClick={() => onResolve({
-          location: '', time_of_day: '', characters: '', action: '', dialogue: '', narration: '', ...raw,
-          source_scene_id: sourceId.trim() || undefined, heading: heading.trim(), duration: Number(duration),
-        })}>补全此场</Button>
+          ...raw,
+          source_scene_id: sourceId.trim() || undefined, heading: values.heading.trim(), duration: Number(duration),
+          location: values.location, time_of_day: values.time_of_day, characters: values.characters,
+          action: values.action, dialogue: values.dialogue, narration: values.narration,
+        } as WorkflowScene)}>补全此场</Button>
       </div>}
     </div>
   </WorkspaceDisclosure>
@@ -178,8 +181,16 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
           let slot = 0, validSeen = 0
           while (validSeen < at) { if (!(issues || []).some(item => item.index === slot)) validSeen++; slot++ }
           const shifted = (issues || []).map(item => item.index >= slot ? { ...item, index: item.index + 1 } : item)
+          // Remaining missing-scene suggestions are valid-scene indexes; move
+          // them after this insertion so clicking in any order keeps order.
+          const reviews = (draft.identity_review || []).map(item => ({
+            ...item,
+            ...(item.scene_index !== null && item.scene_index >= at ? { scene_index: item.scene_index + 1 } : {}),
+            ...(item.scene_index === null && typeof item.suggested_index === 'number' && item.suggested_index >= at
+              ? { suggested_index: item.suggested_index + 1 } : {}),
+          }))
           const scenes = [...draft.scenes]; scenes.splice(at, 0, scene)
-          onChange({ ...draft, scenes, scene_issues: shifted.length ? shifted : undefined })
+          onChange({ ...draft, scenes, scene_issues: shifted.length ? shifted : undefined, ...(reviews.length ? { identity_review: reviews } : {}) })
         }
         return review.suggested_index === null || review.suggested_index === undefined
           ? <Select key={candidate.id} aria-label={`补回旧场「${candidate.heading}」的位置`} placeholder="选择补回位置" disabled={busy || saved}
