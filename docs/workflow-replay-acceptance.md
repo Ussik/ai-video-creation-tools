@@ -184,7 +184,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs
 node --import tsx scripts/workflow-replay-correlation.mjs --strict
 ```
 
-临时组合：本 PR #27 验收文件 + PR #29 `4484f04dc3a382e548b39d87e4168cf18524d24b` + 追踪 `dabde14937465303cfd5a7bd26fc25ccaec9c14d`，仅本地、未改任何对方文件或分支。
+临时组合：本 PR #27 验收文件 + 新分镜 `2dcadd7b902c169ec9e777704acda890a5518000` + 追踪 `3b8c28644c44eeefbf647356b15aeb06177b6fcc`（旧分镜组合 `4484f04` 另行记录），仅本地、未改任何对方文件或分支。
 
 结果：
 
