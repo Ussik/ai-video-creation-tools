@@ -179,7 +179,9 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
       }
       if (active()) setError(handoffConflict(issue)
         ? `预检或确认凭据已失效，未加入画布。${issue instanceof Error ? issue.message : String(issue)}`
-        : `${imported.current ? '分镜已准备，打开画布失败：' : ''}${issue instanceof Error ? issue.message : String(issue)}`)
+        : imported.current
+          ? `分镜已确认，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`
+          : `${issue instanceof Error ? issue.message : String(issue)}`)
     } finally {
       if (active()) { operation.current = false; transition(null) }
     }
@@ -204,7 +206,9 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
         if (handoffConflict(issue)) {
           imported.current = null; setPaused(null)
           setError(`预检或确认凭据已失效，未加入画布。${issue instanceof Error ? issue.message : String(issue)}`)
-        } else setError(`${unverified ? '分镜目标未核验' : '分镜仍有未独立评审的内容'}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
+        } else if (imported.current) {
+          setError(`分镜已确认${unverified ? '（历史目标未核验）' : ''}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
+        } else setError(`确认分镜加入画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
       }
     } finally {
       if (mounted.current) { operation.current = false; transition(null) }

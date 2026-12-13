@@ -90,6 +90,7 @@ plan_acceptance?: {
 - `verified`：所选范围全部按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration`、`review_status` 可直接用于画布侧判断。`scene_ids`/`shot_ids` 是完整原目标，不一定等于本次交接镜头；`scene_judgments`、`verified_scene_ids` 只列本次实际选择的场次。
 - `legacy_unverified`：所选范围并非全部可复验。可能是纯历史分镜，也可能是新方案与历史场次混选；`verified_scene_ids` / `legacy_scene_ids` / `scene_judgments` 给出逐场结果。画布不得把这种结果改称“已复核通过”，也不得把混合状态显示成全体已验；前端提示逐场列出“已复验通过 / 成稿独立评审未进行 / 含未评审补加或手改 / 缺少原始目标验收记录”，不能把新验收场次也归成历史。
 - 每个场次按最新已保存世代及其验收证据判定：较新的保存版本缺少 acceptance 时，旧 acceptance 不能抵新，返回 409 `storyboard_production_acceptance_missing`；未保存预览不构成世代。多个场次分别保存时逐场选用各自最新验收；多份目标不同时 `credential_id`、`target_duration`、`review_status` 为 null。同一时刻存在多个无法唯一归属的已保存版本时返回 409 `storyboard_production_acceptance_ambiguous`。
+- 验收查询按选中场次走 `storyboard_plan_acceptance_scenes` 关联表，不再用项目级 `LIMIT 200` 截断。同项目其它场次新增 199/200/201 条较新验收不会遮掉目标场的有效记录；旧库记录在首次初始化时从 payload 一次性回填关联行。保存世代和凭据也按选中场次筛选，不扫描无关历史。新保存版本缺验收、改时长或丢镜仍按原规则拦截。
 - 共享总时长目标的验收在部分选场时仍核对全部场次、固定逐镜时长、丢镜和合计；独立逐场目标只核对所选场次，未选场次的时长/镜头时长/旧镜变化不阻塞当前部分制作。共享目标不能通过只选子集绕过。
 - 一次 update 保存可以沿用分属不同方案的旧镜；验收按场次绑定实际镜头所属方案，不把跨方案更新当成项目级歧义。显式或省略 `design_id` 交接时，都取该场最新保存版本及其对应方案。只有同一场次内部镜头归属互相冲突或证据缺失时，才对该场返回 409 `storyboard_production_acceptance_ambiguous`，其他场次仍可交接；重新保存该场次即可恢复。旧数据没有 `shot_designs` 时按仍可查到的镜头归属兼容；无法确证归属的旧记录只保守拒绝相关场次。
 - 保存后通过 `PATCH /api/shots/:id` 修改评审相关文本（标题、提示词、首尾状态、连续性等）时，当前镜头内容签名与验收不一致：该场 `review_status` 变为 null，`unreviewed_shot_ids` 列出被改镜头；同一验收内未改的场次仍保留原评审状态。不会自动发起新的付费评审。旧验收没有 `shot_content_signatures` 时无法追溯保存后的手改，保持历史兼容；重新保存该场次后开始记录。
@@ -108,6 +109,8 @@ plan_acceptance?: {
 制作确认弹窗先以 `preflight: true` 调用同一个 canvas 交接接口：完整执行目标、选场、丢镜、时长、评审和参考准备检查，但不创建待建方案画布、不写节点、不记录交接派发。响应携带 `handoff_signature`，绑定用户看到的实际版本：完整 `plan_acceptance`（含逐场评审状态、acceptance id、补加/手改镜头）、实际选场与镜头、逐镜内容签名、来源签名、设计范围和目标时长。`handoff_signature` 不包含画布创建结果，因此确认成功后的网络重试仍可幂等返回同一画布。
 
 用户取消、关闭、按 ESC 或点外只结束预检。明确继续时，新建画布、已有画布、update 以及暂停后继续都统一以 `preflight: false` + 原 `handoff_signature` 再调用一次。服务端在任何画布创建/更新和完成回调之前重新复验并比较签名；同内容重存产生新 acceptance、`audio_plan` 或评审相关文本变化、选场/目标/来源变化都会返回 409 `storyboard_production_handoff_changed`。缺少签名返回 409 `storyboard_production_confirmation_required`。发生冲突时不创建/更新画布、不写节点、不调用完成回调；客户端丢弃旧预检，要求重新查看后明确确认。直接调用可继续省略 `preflight` 字段；一旦显式发送 `preflight: false` 就必须带签名，不能凭无凭证的确认绕过。
+
+选场是集合语义：预检 `[A,B]`、确认 `[B,A]` 只要选场集合、镜头、目标和评审证据一致就允许；`scene_judgments`、`scene_ids`、目标时长映射在签名和响应前规范化。真实逐镜 `position` 顺序单独进入 `shot_order` 签名，音频/连续性等内容签名和源版本也保留，因此实际重排镜头仍会被拦截，不因参数顺序改变。上游统一稿版本变化会先使参考准备签名失效，交接返回 422 参考设定变化，不创建画布或节点；旧验收无该类新证据时保持既有兼容边界。
 
 ## 预览过期与重新打开
 

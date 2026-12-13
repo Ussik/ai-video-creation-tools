@@ -1284,8 +1284,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const handoffSignature = storyboardValueSignature({ version: 1, production,
         design_id: designScope, source_signature: state.signature,
         scene_ids: [...input.scene_ids].sort(), selected_shot_ids: input.shot_ids ? [...input.shot_ids].sort() : null,
+        shot_order: state.shots.map(shot => shot.id),
         shots: state.shots.map(shot => ({ id: shot.id, content: storyboardShotContentSignature(shot) })).sort((left, right) => left.id.localeCompare(right.id)),
-        scene_durations: Object.fromEntries(input.scene_ids.map(sceneId =>
+        scene_durations: Object.fromEntries([...input.scene_ids].sort().map(sceneId =>
           [sceneId, context.script(id).scenes.find(scene => scene.id === sceneId)?.duration ?? null])) })
       if (input.preflight === false) {
         if (!input.handoff_signature) {

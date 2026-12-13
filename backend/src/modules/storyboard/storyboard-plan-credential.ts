@@ -165,7 +165,22 @@ function initialize() {
     acceptance_key TEXT NOT NULL, design_id TEXT, payload TEXT NOT NULL, created_at TEXT NOT NULL,
     UNIQUE(project_id, acceptance_key));
   CREATE INDEX IF NOT EXISTS idx_storyboard_plan_acceptances_project
-    ON storyboard_plan_acceptances(project_id, created_at);`)
+    ON storyboard_plan_acceptances(project_id, created_at);
+  CREATE TABLE IF NOT EXISTS storyboard_plan_acceptance_scenes (
+    acceptance_id TEXT NOT NULL REFERENCES storyboard_plan_acceptances(acceptance_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    scene_id TEXT NOT NULL,
+    PRIMARY KEY (acceptance_id, scene_id));
+  CREATE INDEX IF NOT EXISTS idx_storyboard_plan_acceptance_scenes_lookup
+    ON storyboard_plan_acceptance_scenes(project_id, scene_id);
+  CREATE TABLE IF NOT EXISTS storyboard_plan_acceptance_scene_backfill (id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS storyboard_plan_credential_scenes (
+    credential_id TEXT NOT NULL REFERENCES storyboard_plan_credentials(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    scene_id TEXT NOT NULL,
+    PRIMARY KEY (credential_id, scene_id));
+  CREATE INDEX IF NOT EXISTS idx_storyboard_plan_credential_scenes_lookup
+    ON storyboard_plan_credential_scenes(project_id, scene_id);`)
   // Databases created by the first credential version have no model binding.
   // Add the hashed signature column; existing rows stay empty and are handled
   // as explicit legacy history on read.
@@ -175,6 +190,24 @@ function initialize() {
   }
   if (!columns.some(column => column.name === 'saved_request_id')) {
     db.exec("ALTER TABLE storyboard_plan_credentials ADD COLUMN saved_request_id TEXT NOT NULL DEFAULT ''")
+  }
+  // Old projects already store scene ids in the acceptance payload. Backfill
+  // the per-scene lookup once so selected-scene queries never need a global
+  // LIMIT; later saves write the lookup atomically.
+  if (!one("SELECT 1 FROM storyboard_plan_acceptance_scene_backfill WHERE id='v1'")) {
+    db.exec(`INSERT OR IGNORE INTO storyboard_plan_acceptance_scenes (acceptance_id, project_id, scene_id)
+      SELECT a.acceptance_id, a.project_id, j.value
+      FROM storyboard_plan_acceptances a, json_each(a.payload, '$.scene_ids') j
+      WHERE json_valid(a.payload)
+        AND NOT EXISTS (SELECT 1 FROM storyboard_plan_acceptance_scenes s WHERE s.acceptance_id=a.acceptance_id);
+      INSERT OR IGNORE INTO storyboard_plan_acceptance_scene_backfill (id) VALUES ('v1');`)
+  }
+  if (!one("SELECT 1 FROM storyboard_plan_acceptance_scene_backfill WHERE id='credential-v1'")) {
+    db.exec(`INSERT OR IGNORE INTO storyboard_plan_credential_scenes (credential_id, project_id, scene_id)
+      SELECT c.id, c.project_id, j.value
+      FROM storyboard_plan_credentials c, json_each(CASE WHEN json_valid(c.target) THEN c.target ELSE '{}' END, '$.scene_ids') j
+      WHERE NOT EXISTS (SELECT 1 FROM storyboard_plan_credential_scenes s WHERE s.credential_id=c.id);
+      INSERT OR IGNORE INTO storyboard_plan_acceptance_scene_backfill (id) VALUES ('credential-v1');`)
   }
 }
 function parseCredential(row: { id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
@@ -212,6 +245,8 @@ export function retainStoryboardCredential(input: {
     (id, project_id, candidate_signature, source_signature, target_signature, target, kind, status, report, model_id, model_signature, created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, input.projectId, contentSignature, input.target.source_signature,
   targetSignature, JSON.stringify(input.target), input.kind, input.status, JSON.stringify(input.report), input.modelId, modelSignature, createdAt)
+  for (const sceneId of input.target.scene_ids) run('INSERT OR IGNORE INTO storyboard_plan_credential_scenes (credential_id, project_id, scene_id) VALUES (?,?,?)',
+    id, input.projectId, sceneId)
   return { credential_id: id, project_id: input.projectId, candidate_signature: contentSignature,
     source_signature: input.target.source_signature, target_signature: targetSignature, target: input.target,
     kind: input.kind, status: input.status, report: input.report, model_id: input.modelId,
@@ -417,6 +452,16 @@ function requestSceneDesign(projectId: string, requestId: string, sceneId: strin
 function designAttributionProblem(sceneId: string): never {
   designConflict(`场次 ${sceneId} 的已保存验收无法唯一确定设计归属；请重新保存该场次后再加入画布，其他场次不受影响。`)
 }
+function acceptanceRowsForScenes(projectId: string, sceneIds: string[]): Array<{ payload: string }> {
+  const selected = sorted(sceneIds)
+  if (!selected.length) return []
+  const placeholders = selected.map(() => '?').join(',')
+  return all<{ payload: string }>(`SELECT DISTINCT a.acceptance_id, a.payload, a.created_at, a.rowid AS sequence
+    FROM storyboard_plan_acceptances a
+    JOIN storyboard_plan_acceptance_scenes s ON s.acceptance_id=a.acceptance_id AND s.project_id=a.project_id
+    WHERE a.project_id=? AND s.scene_id IN (${placeholders})
+    ORDER BY a.created_at DESC, a.rowid DESC`, projectId, ...selected)
+}
 
 /** Newest acceptance that covers each requested scene, independent of whether
  * one acceptance covers the whole selection. Design matching is per scene so a
@@ -425,7 +470,7 @@ export function findStoryboardPlanAcceptancesByScene(input: {
   projectId: string; sceneIds: string[]; designId: string | null
 }): Map<string, StoryboardPlanAcceptance> {
   initialize()
-  const rows = db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId) as Array<{ payload: string }>
+  const rows = acceptanceRowsForScenes(input.projectId, input.sceneIds)
   const acceptances: StoryboardPlanAcceptance[] = []
   for (const row of rows) {
     let parsed: unknown
@@ -470,16 +515,15 @@ export function composeStoryboardProduction(input: {
   // Latest saved generation per scene: every saved credential/acceptance is a
   // generation tied to a shot_plan_request. A newer generation without its
   // acceptance cannot be masked by an older accepted generation.
-  const requestRows = all<{ request_id: string; created_at: string; sequence: number }>(
-    'SELECT request_id,created_at,rowid AS sequence FROM shot_plan_requests WHERE project_id=?', input.projectId)
-  const requests = new Map(requestRows.map(row => [row.request_id, row]))
-  const requestShots = new Map(all<{ request_id: string; shot_ids: string }>(
-    'SELECT request_id,shot_ids FROM shot_plan_requests WHERE project_id=?', input.projectId).map(row => [row.request_id, row.shot_ids]))
+  const selectedPlaceholders = [...input.sceneIds].sort().map(() => '?').join(',')
   const credentials = all<{ id: string; target: string; saved_request_id: string }>(
-    "SELECT id,target,saved_request_id FROM storyboard_plan_credentials WHERE project_id=? AND saved_request_id != ''", input.projectId)
+    `SELECT DISTINCT c.id,c.target,c.saved_request_id FROM storyboard_plan_credentials c
+      JOIN storyboard_plan_credential_scenes s ON s.credential_id=c.id AND s.project_id=c.project_id
+      WHERE c.project_id=? AND c.saved_request_id != '' AND s.scene_id IN (${selectedPlaceholders})`,
+    input.projectId, ...[...input.sceneIds].sort())
   const credentialRequest = new Map(credentials.map(credential => [credential.id, credential.saved_request_id]))
   const wantedDesign = input.designId ?? null
-  const acceptanceRows = db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId) as Array<{ payload: string }>
+  const acceptanceRows = acceptanceRowsForScenes(input.projectId, input.sceneIds)
   const parsedAcceptances: StoryboardPlanAcceptance[] = []
   for (const row of acceptanceRows) {
     let parsed: unknown
@@ -492,6 +536,16 @@ export function composeStoryboardProduction(input: {
     const requestId = acceptance.saved_request_id || (acceptance.credential_id ? credentialRequest.get(acceptance.credential_id) : '') || ''
     if (requestId && !acceptanceByRequest.has(requestId)) acceptanceByRequest.set(requestId, acceptance)
   }
+  const requestIds = sorted([...credentials.map(credential => credential.saved_request_id), ...acceptanceByRequest.keys()])
+  const requestRows: Array<{ request_id: string; created_at: string; sequence: number; shot_ids: string }> = []
+  for (let index = 0; index < requestIds.length; index += 400) {
+    const chunk = requestIds.slice(index, index + 400)
+    requestRows.push(...all<{ request_id: string; created_at: string; sequence: number; shot_ids: string }>(
+      `SELECT request_id,created_at,rowid AS sequence,shot_ids FROM shot_plan_requests
+        WHERE project_id=? AND request_id IN (${chunk.map(() => '?').join(',')})`, input.projectId, ...chunk))
+  }
+  const requests = new Map(requestRows.map(row => [row.request_id, row]))
+  const requestShots = new Map(requestRows.map(row => [row.request_id, row.shot_ids]))
   type Generation = { requestId: string; createdAt: string; sequence: number; sceneIds: Set<string>; acceptance?: StoryboardPlanAcceptance }
   const generations = new Map<string, Generation>()
   const generation = (requestId: string): Generation | undefined => {
@@ -627,6 +681,10 @@ export function composeStoryboardProduction(input: {
       mode: null, duration_mode: null, target_duration: null,
       shot_ids: input.shots.filter(shot => shot.source_scene_id === sceneId).map(shot => shot.id) })
   }
+  // Selected scenes are a set. Keep the response stable when a client sends
+  // [A,B] for preflight and [B,A] for confirmation; actual shot order remains
+  // in shot_ids and is never reordered.
+  sceneJudgments.sort((left, right) => left.scene_id.localeCompare(right.scene_id) || left.status.localeCompare(right.status))
   const verifiedSceneIds = [...new Set(sceneJudgments.filter(judgment => judgment.status === 'verified').map(judgment => judgment.scene_id))].sort()
   const legacySceneIds = [...new Set(legacyScenes)].sort()
   const common = <T>(values: T[]): T | null => {
@@ -675,6 +733,8 @@ export function saveStoryboardPlanAcceptance(input: {
   initialize()
   const sceneIds = sorted(input.sceneIds), shotIds = sorted(input.shotIds)
   const acceptanceKey = storyboardValueSignature({ scene_ids: sceneIds, shot_ids: shotIds, design_id: input.designId })
+  const previous = one<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=? AND acceptance_key=?', input.projectId, acceptanceKey)
+  if (previous) run('DELETE FROM storyboard_plan_acceptance_scenes WHERE acceptance_id=?', previous.acceptance_id)
   const createdAt = now(), value: StoryboardPlanAcceptance = { acceptance_id: randomUUID(), project_id: input.projectId,
     scene_ids: sceneIds, shot_ids: shotIds, shot_scenes: input.shotScenes, design_id: input.designId, mode: input.mode, duration_mode: input.durationMode,
     target_duration: input.targetDuration, source_signature: input.sourceSignature, source_fingerprints: input.sourceFingerprints,
@@ -685,6 +745,8 @@ export function saveStoryboardPlanAcceptance(input: {
     VALUES (?,?,?,?,?,?) ON CONFLICT(project_id, acceptance_key) DO UPDATE SET
     acceptance_id=excluded.acceptance_id, design_id=excluded.design_id, payload=excluded.payload, created_at=excluded.created_at`,
   value.acceptance_id, input.projectId, acceptanceKey, input.designId, JSON.stringify(value), createdAt)
+  for (const sceneId of sceneIds) run('INSERT OR IGNORE INTO storyboard_plan_acceptance_scenes (acceptance_id, project_id, scene_id) VALUES (?,?,?)',
+    value.acceptance_id, input.projectId, sceneId)
   return value
 }
 

@@ -1334,6 +1334,7 @@ test('multiple designs on one scene stay isolated and conflicting evidence is ex
   corrupt.shot_durations = Object.fromEntries(eShots.map((shot, index) => [shot.id, index === 0 ? 3 : 5]))
   run('INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at) VALUES (?,?,?,?,?,?)',
     'corrupt-acceptance', f.project.id, 'corrupt-key', designD, JSON.stringify(corrupt), new Date().toISOString())
+  run('INSERT INTO storyboard_plan_acceptance_scenes (acceptance_id, project_id, scene_id) VALUES (?,?,?)', 'corrupt-acceptance', f.project.id, f.scene.id)
   assert.throws(() => composeStoryboardProduction({ projectId: f.project.id, sceneIds: [f.scene.id], designId: designD,
     shots: shotsFor(designD), sceneDurations }), (error: unknown) => (error as { code?: string }).code === 'storyboard_production_acceptance_ambiguous')
 })
@@ -1484,6 +1485,7 @@ test('an ambiguous old acceptance blocks only its own scene and a fresh save rec
   }
   run('INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at) VALUES (?,?,?,?,?,?)',
     'ambiguous-a', f.project.id, 'ambiguous-a', null, JSON.stringify(corrupt), new Date(Date.now() + 60_000).toISOString())
+  for (const sceneId of [f.scene.id, f.other.id]) run('INSERT INTO storyboard_plan_acceptance_scenes (acceptance_id, project_id, scene_id) VALUES (?,?,?)', 'ambiguous-a', f.project.id, sceneId)
   await f.prepareReferences([f.scene.id, third.id])
   const blocked = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: a.designId, mode: 'existing' }, 409)
   assert.equal(blocked.code, 'storyboard_production_acceptance_ambiguous')
@@ -1681,4 +1683,136 @@ test('a preflight signature still works after a service restart and remains idem
   assert.equal(retry.statusCode, 200, retry.body)
   assert.equal(retry.json().target_canvas_id, first.json().target_canvas_id)
   assert.equal(all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length, before)
+})
+
+test('a saved plan rejects an upstream manuscript version change that leaves the scene text unchanged', async t => {
+  const f = await setup(); t.after(() => f.close())
+  const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  const timestamp = new Date().toISOString(), filename = 'manuscript.txt'
+  const first = '第一版完整有效稿：人物走向出口。'
+  run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, filename, first, timestamp)
+  saveEffectiveManuscript({ project_id: f.project.id, filename, content: first, updated_at: timestamp, requires_normalization: 1 } as any,
+    { content: first, blocks: [] })
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '来源收束')] }] })
+  const plan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: 'redesign', instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string
+  await f.prepareReferences([f.scene.id])
+
+  const second = '第二版完整有效稿：人物仍在出口，但上游已经改写。', secondTime = new Date().toISOString()
+  run('UPDATE script_source_documents SET content=?, updated_at=? WHERE project_id=?', second, secondTime, f.project.id)
+  saveEffectiveManuscript({ project_id: f.project.id, filename, content: second, updated_at: secondTime, requires_normalization: 1 } as any,
+    { content: second, blocks: [] })
+  const before = {
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+  }
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing' }, 422)
+  assert.match(handoff.message, /参考设定|来源/)
+  assert.deepEqual({
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+  }, before)
+  assert.equal(one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending, 1)
+})
+
+test('preflight and confirmation accept the same selected scene set in a different order', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] },
+  ] })
+  const plan = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: plan.mode, instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], design_id: designId, mode: 'existing', preflight: true })
+  assert.deepEqual(preflight.plan_acceptance.scene_judgments.map((item: { scene_id: string }) => item.scene_id),
+    [f.scene.id, f.other.id].sort())
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.other.id, f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature })
+  assert.equal(confirmed.plan_acceptance.status, 'verified')
+  assert.deepEqual(confirmed.plan_acceptance.scene_judgments.map((item: { scene_id: string }) => item.scene_id),
+    [f.scene.id, f.other.id].sort())
+  assert.deepEqual([...confirmed.plan_acceptance.shot_ids].sort(), [...preflight.plan_acceptance.shot_ids].sort())
+})
+
+test('selected-scene acceptance lookup ignores 199/200/201 newer unrelated saved histories', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] },
+  ] })
+  const plan = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: plan.mode, instructions: plan.instructions, scenes: draftScenes(plan) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  let preflight: any
+  for (let index = 0; index < 201; index++) {
+    const createdAt = new Date(Date.now() + 60_000 + index).toISOString(), id = `noise-${index}`, scene = `unrelated-${index}`
+    const noise = { acceptance_id: id, project_id: f.project.id, scene_ids: [scene], shot_ids: [], shot_scenes: {},
+      design_id: null, mode: 'update', duration_mode: 'preserve', target_duration: null, source_signature: 'a'.repeat(64),
+      source_fingerprints: {}, scene_durations: {}, shot_durations: {}, shot_designs: {}, shot_content_signatures: {},
+      original_target: { version: 1, scene_ids: [scene], scene_durations: {}, source_fingerprints: {}, old_shots: [], mode: 'update',
+        duration_mode: 'preserve', target_duration: null, source_signature: 'a'.repeat(64) },
+      credential_id: null, credential_status: 'not_reviewed', saved_request_id: '', save_only: true, created_at: createdAt }
+    run('INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at) VALUES (?,?,?,?,?,?)',
+      id, f.project.id, id, null, JSON.stringify(noise), createdAt)
+    run('INSERT INTO storyboard_plan_acceptance_scenes (acceptance_id, project_id, scene_id) VALUES (?,?,?)', id, f.project.id, scene)
+    if ([199, 200, 201].includes(index + 1)) {
+      preflight = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing', preflight: true })
+      assert.equal(preflight.plan_acceptance.status, 'verified', `unrelated acceptance count ${index + 1}`)
+      assert.deepEqual(preflight.plan_acceptance.scene_judgments.map((item: { scene_id: string }) => item.scene_id),
+        [f.scene.id, f.other.id].sort())
+    }
+  }
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.other.id, f.scene.id], mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature })
+  assert.equal(confirmed.plan_acceptance.status, 'verified')
+  assert.equal(confirmed.plan_acceptance.scene_judgments.length, 2)
+})
+
+test('an old acceptance without normalized scene rows is backfilled for selected-scene lookup', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '旧库收束')] }] })
+  const plan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: 'redesign', instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string
+  await f.prepareReferences([f.scene.id])
+  run('DELETE FROM storyboard_plan_acceptance_scenes')
+  run('DELETE FROM storyboard_plan_acceptance_scene_backfill')
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing' })
+  assert.equal(handoff.plan_acceptance.status, 'verified')
+  assert.equal(all('SELECT 1 FROM storyboard_plan_acceptance_scenes WHERE project_id=? AND scene_id=?', f.project.id, f.scene.id).length, 1)
+})
+
+test('a real shot reorder after preflight is rejected even when scene set and content are unchanged', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '顺序收束')] }] })
+  const plan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: 'redesign', instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string, shotIds = saved.shots.map((item: { id: string }) => item.id)
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
+  run('UPDATE shots SET position=1 WHERE id=?', shotIds[0])
+  run('UPDATE shots SET position=0 WHERE id=?', shotIds[1])
+  const rejected = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature }, 422)
+  assert.match(rejected.message, /参考设定|来源/)
+  run('UPDATE shots SET position=0 WHERE id=?', shotIds[0])
+  run('UPDATE shots SET position=1 WHERE id=?', shotIds[1])
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature })
+  assert.deepEqual(confirmed.shots.map((item: { id: string }) => item.id), shotIds)
 })

@@ -934,3 +934,16 @@ test('a paused existing-canvas handoff revalidates the exact version before call
       [[true, undefined], [false, 'b'.repeat(64)]])
   } finally { await view.destroy() }
 })
+
+test('a canvas open failure after a confirmed handoff is not described as an unreviewed plan', async t => {
+  const requests = mockRequests(t)
+  const view = await mount({ complete: () => { throw new Error('画布暂时打不开') } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    const alert = document.querySelector('[role="alert"]')!.textContent!
+    assert.match(alert, /分镜已确认/)
+    assert.match(alert, /画布暂时打不开/)
+    assert.doesNotMatch(alert, /仍有未独立评审|目标未核验/)
+    assert.equal(requests.filter(request => request.path.endsWith('/storyboard/canvas')).length, 2)
+  } finally { await view.destroy() }
+})
