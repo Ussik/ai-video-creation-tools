@@ -1102,6 +1102,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // its original target; a changed candidate or target cannot reuse it.
       const credential = input.review_id ? findStoryboardCredential(id, input.review_id) : undefined
       let targetDuration: number | undefined, targetBound = false, recoveredCredentialIds: string[] = []
+      let legacyInconclusiveStatus: StoryboardCredentialStatus | null = null
       let originalTarget: ReturnType<typeof planningTarget>
       if (credential) {
         if ([...credential.target.scene_ids].sort().join(',') !== [...sceneIds].sort().join(',')) {
@@ -1123,8 +1124,13 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         targetDuration = recovered?.target.target_duration ?? undefined
         targetBound = !!recovered
         recoveredCredentialIds = recovered?.credentialIds || []
-        readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
+        const legacyEvidence = readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
           accepted: input.save_only ? ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] : true })
+        // Passed/warnings legacy evidence stays on the historical compatibility
+        // path, but a real inconclusive review must not be flattened to
+        // not_reviewed just because it has no modern target-bound credential.
+        legacyInconclusiveStatus = ['review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive']
+          .includes(legacyEvidence.status) ? legacyEvidence.status as StoryboardCredentialStatus : null
         originalTarget = recovered?.target || planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
           target_duration: targetDuration, instructions: input.instructions }, target?.signature)
       }
@@ -1226,7 +1232,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         shotDurations: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.duration])),
         shotDesigns: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.design_id || null])),
         shotContentSignatures: Object.fromEntries(committed.shots.map(shot => [shot.id, storyboardShotContentSignature(shot)])),
-        originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
+        originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? legacyInconclusiveStatus,
         requestId: input.request_id, saveOnly: input.save_only })
       const savedCredentialIds = [...(credential ? [credential.credential_id] : []), ...recoveredCredentialIds]
       if (savedCredentialIds.length) markStoryboardCredentialsSaved(id, savedCredentialIds, input.request_id)

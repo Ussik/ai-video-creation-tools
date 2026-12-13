@@ -37,12 +37,16 @@ export function operationCandidate(value: unknown): string {
   if (Array.isArray(row.shots)) return row.shots.map(shotCandidate).filter(Boolean).join('\n\n')
   return ''
 }
-function qualityLabel(value: unknown): string {
+export function operationQualityLabel(value: unknown): string {
   const row = object(value), quality = object(row?.quality) || object(row?.directing_review)
   const status = quality?.status
   return status === 'passed' ? '当前候选已通过复查' : status === 'warnings' ? '当前候选存在提示，请回原功能确认'
-    : status === 'needs_work' ? '完整候选已保留，仍需修改并复查' : status === 'inconclusive' ? '完整候选已保留，复查尚无结论'
-      : status === 'edited' || status === 'pending_review' ? '完整候选已保留，等待当前版本复查' : ''
+    : status === 'needs_work' ? '完整候选已保留，仍需修改并复查'
+      : status === 'not_reviewed' ? '完整候选已保留，成稿独立评审未进行'
+        : status === 'review_inconclusive_no_action' ? '完整候选已保留，复查无结论（无需进一步处理）'
+          : status === 'review_inconclusive_needs_user' ? '完整候选已保留，复查无结论，需作者核对'
+            : status === 'inconclusive' ? '完整候选已保留，复查无结论'
+              : status === 'edited' || status === 'pending_review' ? '完整候选已保留，等待当前版本复查' : ''
 }
 export default function AiOperationRecords({ projectId, refreshKey = 0, operationIds, excludedIds = [] }: { projectId: string; refreshKey?: number; operationIds?: string[]; excludedIds?: string[] }) {
   const [records, setRecords] = useState<AiOperationRecord[]>([]), [error, setError] = useState('')
@@ -81,7 +85,7 @@ export default function AiOperationRecords({ projectId, refreshKey = 0, operatio
     {error && <Alert color="red">{error}</Alert>}{notice && <Alert color="blue">{notice}</Alert>}
     <Accordion multiple value={expanded} onChange={setExpanded}>{visible.map(record => {
       const retained = record.result ?? record.candidate
-      const candidate = operationCandidate(retained), quality = qualityLabel(retained)
+      const candidate = operationCandidate(retained), quality = operationQualityLabel(retained)
       return <Accordion.Item key={record.id} value={record.id}>
         <Accordion.Control><Group justify="space-between"><Text size="sm">{operationLabel(record.route)} · {new Date(record.created_at).toLocaleString('zh-CN')}</Text><Badge color={record.state === 'completed' ? 'teal' : record.state === 'running' ? 'blue' : 'orange'}>{stateLabels[record.state]}</Badge></Group></Accordion.Control>
         <Accordion.Panel><Stack gap="xs">

@@ -1838,3 +1838,79 @@ test('a save-only inconclusive review persists and reaches handoff without becom
   assert.equal(confirmed.plan_acceptance.review_status, 'review_inconclusive_no_action')
   assert.notEqual(confirmed.plan_acceptance.review_status, 'passed')
 })
+
+test('commit rejects an old credential after the effective source version changes', async t => {
+  const f = await setup(); t.after(() => f.close())
+  const { saveEffectiveManuscript } = await import('../src/modules/script/script-effective-manuscript.js')
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  const first = '第一版有效稿：人物走向出口。', timestamp = new Date().toISOString(), filename = 'source.txt'
+  run('INSERT INTO script_source_documents (project_id,filename,content,updated_at,requires_normalization) VALUES (?,?,?,?,1)', f.project.id, filename, first, timestamp)
+  saveEffectiveManuscript({ project_id: f.project.id, filename, content: first, updated_at: timestamp, requires_normalization: 1 } as any, { content: first, blocks: [] })
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '来源提交')] }] })
+  const planned = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const second = '第二版有效稿：同一场次的上游已经改写。', secondTime = new Date().toISOString()
+  run('UPDATE script_source_documents SET content=?, updated_at=? WHERE project_id=?', second, secondTime, f.project.id)
+  saveEffectiveManuscript({ project_id: f.project.id, filename, content: second, updated_at: secondTime, requires_normalization: 1 } as any, { content: second, blocks: [] })
+  const replanned = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign', instructions: planned.instructions })
+  const before = { shots: all<{ id: string }>('SELECT id FROM shots WHERE project_id=?', f.project.id).length,
+    acceptances: all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length,
+    calls: f.calls.length }
+  for (const saveOnly of [true, false]) {
+    const rejected = await f.invoke('commit', { signature: replanned.signature, request_id: crypto.randomUUID(), save_only: saveOnly,
+      review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(replanned) }, 409)
+    assert.equal(rejected.code, 'storyboard_target_source_changed')
+  }
+  assert.deepEqual({ shots: all<{ id: string }>('SELECT id FROM shots WHERE project_id=?', f.project.id).length,
+    acceptances: all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length,
+    calls: f.calls.length }, before)
+})
+
+test('commit rejects an old credential after only the planning instructions change', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '要求提交')] }] })
+  const planned = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign', instructions: '原规划要求' })
+  const replanned = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign', instructions: '新的规划要求' })
+  const before = { shots: all<{ id: string }>('SELECT id FROM shots WHERE project_id=?', f.project.id).length,
+    acceptances: all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length,
+    calls: f.calls.length }
+  for (const saveOnly of [true, false]) {
+    const rejected = await f.invoke('commit', { signature: replanned.signature, request_id: crypto.randomUUID(), save_only: saveOnly,
+      review_id: planned.plan_credential_id, mode: planned.mode, instructions: '新的规划要求', scenes: draftScenes(replanned) }, 409)
+    assert.equal(rejected.code, 'storyboard_target_source_changed')
+  }
+  assert.deepEqual({ shots: all<{ id: string }>('SELECT id FROM shots WHERE project_id=?', f.project.id).length,
+    acceptances: all<{ acceptance_id: string }>('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length,
+    calls: f.calls.length }, before)
+})
+
+test('legacy inconclusive evidence survives save, restart and handoff without becoming not_reviewed', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '历史无结论')] }] })
+  const planned = await f.plan()
+  const evidence = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: draftScenes(planned),
+    source: planned.signature, modelId: 'mock-text', status: 'inconclusive', report: { issues: [] } })
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: evidence.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  const acceptance = JSON.parse(one<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)!.payload)
+  assert.equal(acceptance.credential_id, null, 'legacy evidence has no target-bound credential')
+  assert.equal(acceptance.credential_status, 'inconclusive')
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing', preflight: true })
+  assert.equal(preflight.plan_acceptance.status, 'verified')
+  assert.equal(preflight.plan_acceptance.review_status, 'inconclusive')
+  assert.equal(preflight.plan_acceptance.scene_judgments[0].review_status, 'inconclusive')
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature })
+  assert.equal(confirmed.plan_acceptance.review_status, 'inconclusive')
+
+  const restarted = Fastify(); t.after(() => restarted.close())
+  registerStoryboardPlanningRoutes(restarted, f.context)
+  registerScriptCanvasRoutes(restarted, f.context)
+  const afterRestart = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/canvas`,
+    payload: { scene_ids: [f.scene.id], mode: 'existing', preflight: true } })
+  assert.equal(afterRestart.statusCode, 200, afterRestart.body)
+  assert.equal(afterRestart.json().plan_acceptance.review_status, 'inconclusive')
+  assert.notEqual(afterRestart.json().plan_acceptance.review_status, 'not_reviewed')
+  assert.notEqual(afterRestart.json().plan_acceptance.review_status, 'passed')
+})

@@ -149,6 +149,12 @@ export function storyboardTargetDifference(stored: StoryboardPlanTarget, current
   if ((stored.target_video_model || '') !== (current.target_video_model || '')) {
     return { code: 'storyboard_target_model_changed', message: '原规划的目标视频模型已变化，请重新规划后保存。' }
   }
+  // Instructions and the effective source are part of the server-owned plan
+  // signature. A commit that recomputes the context for a new source or new
+  // instructions cannot keep writing under the old credential.
+  if ((stored.source_signature || '') !== (current.source_signature || '')) {
+    return { code: 'storyboard_target_source_changed', message: '来源版本、规划要求或有效稿已更新，请重新规划后保存。' }
+  }
   return null
 }
 

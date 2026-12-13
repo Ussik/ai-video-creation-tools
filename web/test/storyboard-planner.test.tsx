@@ -2083,3 +2083,27 @@ test('an expired credential restores the editable draft and requires explicit re
     assert.ok(notices.some(message => /复核凭据已过期/.test(message)))
   } finally { await view.destroy() }
 })
+
+test('canvas mode no-action inconclusive has a save-only path and blocks the doomed direct import', async t => {
+  const requests: Array<{ path: string; body: any }> = []
+  mockPlanningFetch(t, async (url, init) => {
+    const path = String(url), body = JSON.parse(String(init?.body)); requests.push({ path, body })
+    if (path.endsWith('/context')) return Response.json(context)
+    if (path.endsWith('/plan')) return Response.json({ ...draft, directing_review: { status: 'review_inconclusive_no_action', review_id: 'no-action-review', repaired: false, issues: [],
+      error: { code: 'review_unavailable', message: '复查连接中断' } } })
+    if (path.endsWith('/commit')) return Response.json({ scene_ids: ['scene'], shots: [], visual_profiles: [], shot_visual_bindings: [], created_profiles: 0, created_shots: 1 })
+    throw new Error(`Unexpected ${path}`)
+  })
+  const view = await mount({ intent: 'canvas' })
+  try {
+    await act(async () => button('开始规划').click())
+    assert.match(document.body.textContent!, /独立评审未得出结论（无结论），且没有待处理问题；可以保存草稿/)
+    assert.equal(button('加入画布').disabled, true)
+    assert.equal(button('保存草稿，稍后复核').disabled, false)
+    await act(async () => button('保存草稿，稍后复核').click())
+    const commit = requests.find(request => request.path.endsWith('/commit'))!
+    assert.equal(commit.body.save_only, true)
+    assert.equal(commit.body.directing_review, undefined)
+    assert.equal(requests.some(request => request.path.endsWith('/canvas')), false)
+  } finally { await view.destroy() }
+})

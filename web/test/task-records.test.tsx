@@ -297,6 +297,9 @@ test('AI operation history separates completed execution from candidate quality 
       { id: 'complete', project_id: 'project', route: '/api/projects/project/skills/refine-prompt', state: 'completed', status_code: 200,
         result: { prompt_body: '需要继续修改的完整草稿', quality: { status: 'needs_work' } }, created_at: timestamp, updated_at: timestamp },
       { id: 'running', project_id: 'project', route: '/api/projects/project/script/storyboard/review', state: 'running', created_at: timestamp, updated_at: timestamp },
+      { id: 'not-reviewed', project_id: 'project', route: '/api/projects/project/review/not-reviewed', state: 'completed', result: { quality: { status: 'not_reviewed' } }, created_at: timestamp, updated_at: timestamp },
+      { id: 'no-action', project_id: 'project', route: '/api/projects/project/review/no-action', state: 'completed', result: { quality: { status: 'review_inconclusive_no_action' } }, created_at: timestamp, updated_at: timestamp },
+      { id: 'needs-user', project_id: 'project', route: '/api/projects/project/review/needs-user', state: 'completed', result: { quality: { status: 'review_inconclusive_needs_user' } }, created_at: timestamp, updated_at: timestamp },
     ])
     return Response.json([])
   }
@@ -314,7 +317,11 @@ test('AI operation history separates completed execution from candidate quality 
       const trigger = [...history.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes(name))!
       assert.ok(trigger); await act(() => trigger.click())
     }
+    for (const trigger of [...history.querySelectorAll<HTMLButtonElement>('button')].filter(node => node.textContent?.includes('素材核对'))) await act(() => trigger.click())
     assert.match(history.textContent!, /处理完成/); assert.match(history.textContent!, /完整候选已保留，仍需修改并复查/)
+    assert.match(history.textContent!, /完整候选已保留，成稿独立评审未进行/)
+    assert.match(history.textContent!, /完整候选已保留，复查无结论（无需进一步处理）/)
+    assert.match(history.textContent!, /完整候选已保留，复查无结论，需作者核对/)
     assert.equal(history.querySelector<HTMLTextAreaElement>('textarea')!.value, '需要继续修改的完整草稿')
     await act(async () => button(history, '停止本地处理').click())
     assert.match(history.textContent!, /上游状态以提供商记录为准/)
@@ -346,7 +353,7 @@ test('interrupted clip operation history exposes retained shots for review witho
     const trigger = [...history.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('分镜规划与复查'))!
     assert.ok(trigger); await act(() => trigger.click())
     assert.match(history.textContent!, /结果待核对/)
-    assert.match(history.textContent!, /完整候选已保留，复查尚无结论/)
+    assert.match(history.textContent!, /完整候选已保留，复查无结论/)
     assert.match(history.textContent!, /完整草稿已保留，请回到原功能编辑与复查后应用/)
     const candidate = history.querySelector<HTMLTextAreaElement>('textarea')!
     assert.equal(candidate.readOnly, true)

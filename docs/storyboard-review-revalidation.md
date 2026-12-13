@@ -38,7 +38,7 @@
 - 目标视频模型签名。
 - 规划或复核文本模型与供应商配置的 SHA-256 签名（只存签名，不存原始配置或密钥）。
 
-提交与“只保存后加入画布”都按这个目标复验，而不是把候选自己的镜头时长总和当成目标。候选内容、来源、选场、旧镜或目标时长变化后，旧凭据失效，接口返回 409。
+提交与“只保存后加入画布”都按这个目标复验，而不是把候选自己的镜头时长总和当成目标。候选内容、来源、选场、旧镜或目标时长变化后，旧凭据失效，接口返回 409。提交和复核使用同一来源/规划要求校验：有效稿版本或仅 `instructions` 改变后，即使客户端用新上下文签名搭配旧 `review_id`，仅保存和直接提交也都会在写入前返回 409 `storyboard_target_source_changed`，不写镜头、验收或模型请求。正常同源保存、幂等重放和显式新规划不受影响。
 
 `needs_work` 永远不能通过 `save_only` 或以无结论状态旁路；手工修改后原凭据不再匹配。未保存的旧凭据在文本模型或供应商配置变化后失效，返回 `storyboard_model_changed`，草稿仍可编辑并重新复查；已保存分镜保留提交时的验收记录，后续模型配置变化不会把历史成果改判为未保存草稿。
 
@@ -100,6 +100,9 @@ plan_acceptance?: {
 - 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
 - 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
 - `review_inconclusive_no_action`、`review_inconclusive_needs_user` 和旧 `inconclusive` 都表示成稿独立评审没有结论，不表示通过；制作提示分别说明“无结论（无需进一步处理）”“无结论，需要作者核对”和“无结论”，并继续使用既有确认弹窗，不新增付费复查或硬门槛。`needs_work` 单独提示需修改；只有 `passed` 显示独立评审通过，`warnings` 显示有提醒。
+- `intent=canvas` 的嵌入规划页在 no_action、needs_user、旧 inconclusive 或 needs_work 时不直接提交会被拒绝的加入画布请求：显示“保存草稿，稍后复核”并禁用直接加入；保存使用 `save_only`，之后从已保存方案走现有预检/确认/取消。未明确点击保存不会静默写入。
+- 历史 `candidate_review_evidence` 为 `inconclusive`/两类无结论时，保存后 acceptance 仍记录该无结论状态（`credential_id` 仍为 null）；重启、按场复验和 handoff 都显示“无结论”，不会降级为 `not_reviewed` 或 `passed`。历史 passed/warnings 的兼容路径保持不变。
+- 操作记录复用同一状态映射，`not_reviewed` 显示“成稿独立评审未进行”，两类新无结论分别显示无需处理/需作者核对；其他追踪逻辑不在本 PR 范围。
 - 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
 - 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_confirmation_required`、`storyboard_production_handoff_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
