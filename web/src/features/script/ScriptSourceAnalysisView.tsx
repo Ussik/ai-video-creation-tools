@@ -34,12 +34,13 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
   // eligible for the automatic continuation those payloads describe.
   const blocked = truncation.recovery === 'blocked' || truncation.recovery === undefined && truncation.body !== 'partial'
   const needsConfirmation = truncation.recovery === 'confirm'
+  const expected = truncation.expected_requests
   return <>
     <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
     <p>{blocked
       ? '不会自动补发；请核对原单或明确开始新的请求。'
-      : needsConfirmation ? '需明确确认后按已核对缺口补缺。'
-        : '可继续补缺，已校验内容会复用。'}</p>
+      : needsConfirmation ? `需明确确认后按已核对缺口补缺${expected ? `；预计新增 ${expected.min === expected.max ? expected.min : `${expected.min}–${expected.max}`} 次请求${truncation.remaining_requests ? `，余 ${truncation.remaining_requests} 次需后续确认` : ''}` : ''}。`
+        : `可继续补缺，已校验内容会复用${expected ? `；本轮最多 ${expected.max} 次请求` : ''}。`}</p>
     {!!truncation.retained_items?.length && <List size="xs" spacing={2} className="sd-analysis-retained-items">
       {truncation.retained_items.map((item, index) => <List.Item key={`${item.label}:${index}`}>
         <strong>{item.label}：</strong>{item.preview}
@@ -405,7 +406,8 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         {!!localRecoverable.length && <p>本地可恢复（需刷新后单独校验，不在本次授权）：{localRecoverable.map(item => item.label).join('、')}</p>}
         {!!confirmationScope.retry_items.length && <p>普通重试：{confirmationScope.retry_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}</p>}
         {!!confirmationScope.deferred_items.length && <p>本次暂不执行：{confirmationScope.deferred_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}（刷新后可继续，不会随本次确认派发）。</p>}
-        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}`).join('；')}</p>}
+        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}${item.expected ? `，预计 ${item.expected.min === item.expected.max ? item.expected.min : `${item.expected.min}–${item.expected.max}`} 次${item.remaining ? `，余 ${item.remaining} 次` : ''}` : ''}`).join('；')}</p>}
+        {!!confirmationScope.gap_items.length && <p>本批共 {confirmationScope.gap_items.length} 个缺口项；缺口项数不等于模型请求数，实际按各栏缺口分次执行。</p>}
         {!!deferredConfirm.length && <p>本批后仍待确认：{deferredConfirm.length} 项（刷新后可确认下一批，不会自动继续）。</p>}
         {!!stillBlocked.length && <p>仍待核实或受阻：{stillBlocked.map(item => item.label).join('、')}（不自动重发）。</p>}
         <p>本批只授权以上 {confirmationScope.gap_items.length} 项缺口，最多 32 项；取消不会新增调用。</p>

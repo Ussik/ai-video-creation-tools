@@ -1584,6 +1584,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       const unique = distinctCharacters(cluster)
       if (unique.length === 1) { characters.push(unique[0]!); continue }
       const key = `characters_merge:${createHash('sha256').update(JSON.stringify(unique)).digest('hex')}`
+      const saved = checkpoint.tasks.find(item => item.key === key)?.result as z.infer<typeof charactersSchema> | undefined
+      if (saved?.characters) { characters.push(...saved.characters); continue }
       const task: Task = { key, kind: 'characters_merge', target_names: [...new Map(unique.flatMap(item => [item.name, ...item.aliases]).map(name => [nameKey(name), name])).values()], merge_candidates: unique }
       mergeTasks.push(task)
     }

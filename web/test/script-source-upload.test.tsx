@@ -803,11 +803,11 @@ test('truncation details distinguish retained body, recovery availability and bo
     const detail = (key: string) => [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes(key))!
     const overview = detail('全剧概览与结局')
     assert.match(overview.textContent!, /达到输出上限；原始返回保留部分正文，已保留 2 项已验证成果，待补结局/)
-    assert.match(overview.textContent!, /可继续补缺，已校验内容会复用。/)
+    assert.match(overview.textContent!, /可继续补缺，已校验内容会复用；本轮最多 1 次请求/)
     assert.match(overview.textContent!, /全剧摘要：钟声引发调查。/)
     const timeline = detail('事件与因果')
     assert.match(timeline.textContent!, /原始返回为空/)
-    assert.match(timeline.textContent!, /需明确确认后按已核对缺口补缺。/)
+    assert.match(timeline.textContent!, /需明确确认后按已核对缺口补缺；预计新增 1–2 次请求/)
     const unknown = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('原始返回保留部分正文') && item.textContent?.includes('待补剩余章节'))!
     assert.match(unknown.textContent!, /未记录输出上限原因；原始返回保留部分正文，待补剩余章节/)
     assert.match(unknown.textContent!, /可继续补缺，已校验内容会复用。/)
