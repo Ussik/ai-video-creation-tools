@@ -86,7 +86,8 @@ function SourceQualitySummary({ analysis }: { analysis: ScriptSourceAnalysis }) 
 type ConfirmationScope = { analysis_id?: string; source_updated_at: string; retry_analysis_id?: string
   retry_items: Array<{ key: string; label: string; scope_label?: string }>
   deferred_items: Array<{ key: string; label: string; scope_label?: string }>
-  gap_items: Array<{ key: string; label: string; gaps: string[]; expected?: { min: number; max: number }; remaining?: number }>
+  gap_items: Array<{ key: string; label: string; scope_label?: string; gaps: string[]; expected?: { min: number; max: number }; remaining?: number }>
+  expected_total?: { min: number; max: number }
   gap_confirmations: Array<{ task_key: string; token: string; round: number }> }
 export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string
   gap_confirmations?: Array<{ task_key: string; token: string; round: number }> }
@@ -201,18 +202,19 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const needsModelConfirmation = !extractionOnly && (newQualityRound || !!(next?.model_required ?? analysis?.local_validation?.model_required)) && interrupted && !reconcile && !resumeBlocked && !semanticStop && resume.action !== 'revalidate'
   const controlledRecovery = !!onRecover && interrupted && !semanticStop && (reconcile || resumeBlocked || resume.action === 'revalidate')
   const canContinueBlocked = extractionOnly && !!onStart && interrupted && resumeBlocked && !reconcile && !semanticStop && analysis?.failure?.stage !== 'recovery'
-  const retryNeedsConfirmedStart = !!onRetry && canContinueBlocked
+  const retryNeedsConfirmedStart = !!onRetry && canContinueBlocked && !!analysis?.story_progress?.pending.some(item => item.confirmation || item.truncation?.recovery === 'confirm')
   const canRetry = extractionOnly && interrupted && !reconcile && !!analysis?.story_progress?.can_retry
   const actionLabel = canRetry ? '继续未完成项' : extractionOnly && recovery?.state === 'risk_required' ? '继续未完成项' : extractionOnly && recovery?.state === 'stopped' && reconcile ? '重新检查未完成项' : controlledRecovery ? '恢复分析' : reconcile ? extractionOnly ? '处理未完成请求' : '检查并恢复' : semanticStop ? '查看待复核事项' : resumeBlocked ? '查看校验问题'
     : resume.action === 'revalidate' ? '重新校验保存回答' : newQualityRound ? '确认新一轮质量处理' : needsModelConfirmation ? '继续生成未完成项'
       : interrupted ? extractionOnly && resume.available ? analysis?.local_validation?.model_required && resume.action === 'continue' ? '继续生成未完成项' : '继续分析' : resume.available ? '继续未完成步骤' : '重试分析' : '开始分析'
-  const act = canRetry ? openConfirmation : extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
+  const act = canRetry ? (analysis?.story_progress?.pending.some(item => item.confirmation || item.truncation?.recovery === 'confirm') ? openConfirmation : onRetry || (() => onStart())) : extractionOnly && recovery?.state === 'risk_required' ? onResolveRequest : controlledRecovery ? onRecover : resumeBlocked || semanticStop ? () => { setDetailsOpen(true); setDiagnosticsOpen(true) }
     : reconcile ? onResolveRequest : resume.action === 'revalidate' ? onRevalidate
       : needsModelConfirmation ? () => setConfirmingGeneration(true) : () => onStart()
   const actionUnavailable = !act || unavailable && !resumeBlocked && !semanticStop && !reconcile && resume.action !== 'revalidate'
   const saved = analysis?.story_progress
-  const confirmable = (saved?.pending || []).filter(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation)
-    .sort((left, right) => Number(left.truncation?.confirmation?.attempted) - Number(right.truncation?.confirmation?.attempted))
+  const confirmationOf = (item: NonNullable<typeof saved>['pending'][number]) => item.truncation?.recovery === 'confirm' ? item.truncation.confirmation : item.confirmation
+  const confirmable = (saved?.pending || []).filter(item => !!confirmationOf(item))
+    .sort((left, right) => Number(confirmationOf(left)?.attempted) - Number(confirmationOf(right)?.attempted))
   const confirmBatch = confirmable.slice(0, 32)
   const deferredConfirm = confirmable.slice(32)
   const localRecoverable = (saved?.pending || []).filter(item => item.status === 'saved_response' ||
@@ -226,11 +228,20 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       retry_items: (saved?.pending || []).filter(item => retryable.has(item.key)).map(item => ({ key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}) })),
       deferred_items: (saved?.pending || []).filter(item => item.status === 'pending' && !retryable.has(item.key) &&
         !confirmBatch.some(batch => batch.key === item.key)).map(item => ({ key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}) })),
-      gap_items: confirmBatch.map(item => ({ key: item.key, label: item.label, gaps: item.truncation?.gaps || [],
-        ...(item.truncation?.expected_requests ? { expected: item.truncation.expected_requests } : {}),
-        ...(item.truncation?.remaining_requests !== undefined ? { remaining: item.truncation.remaining_requests } : {}) })),
-      gap_confirmations: confirmBatch.flatMap(item => item.truncation?.confirmation
-        ? [{ task_key: item.key, token: item.truncation.confirmation.token, round: item.truncation.confirmation.round }] : []),
+      gap_items: confirmBatch.map(item => {
+        const expected = item.truncation?.expected_requests || (item.confirmation ? { min: 1, max: 1 } : undefined)
+        return { key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}), gaps: item.truncation?.gaps || [],
+          ...(expected ? { expected } : {}),
+          ...(item.truncation?.remaining_requests !== undefined ? { remaining: item.truncation.remaining_requests } : {}) }
+      }),
+      expected_total: confirmBatch.reduce((total, item) => {
+        const expected = item.truncation?.expected_requests || (item.confirmation ? { min: 1, max: 1 } : null)
+        return expected ? { min: total.min + expected.min, max: total.max + expected.max } : total
+      }, { min: 0, max: 0 }),
+      gap_confirmations: confirmBatch.flatMap(item => {
+        const confirmation = confirmationOf(item)
+        return confirmation ? [{ task_key: item.key, token: confirmation.token, round: confirmation.round }] : []
+      }),
     })
     setConfirmingBlockedContinuation(true)
   }
@@ -406,8 +417,9 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         {!!localRecoverable.length && <p>本地可恢复（需刷新后单独校验，不在本次授权）：{localRecoverable.map(item => item.label).join('、')}</p>}
         {!!confirmationScope.retry_items.length && <p>普通重试：{confirmationScope.retry_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}</p>}
         {!!confirmationScope.deferred_items.length && <p>本次暂不执行：{confirmationScope.deferred_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}（刷新后可继续，不会随本次确认派发）。</p>}
-        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}${item.expected ? `，预计 ${item.expected.min === item.expected.max ? item.expected.min : `${item.expected.min}–${item.expected.max}`} 次${item.remaining ? `，余 ${item.remaining} 次` : ''}` : ''}`).join('；')}</p>}
-        {!!confirmationScope.gap_items.length && <p>本批共 {confirmationScope.gap_items.length} 个缺口项；缺口项数不等于模型请求数，实际按各栏缺口分次执行。</p>}
+        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}${item.expected ? `，预计 ${item.expected.min === item.expected.max ? item.expected.min : `${item.expected.min}–${item.expected.max}`} 次${item.remaining ? `，余 ${item.remaining} 次` : ''}` : ''}`).join('；')}</p>}
+        {!!confirmationScope.gap_items.length && <p>本批共 {confirmationScope.gap_items.length} 个工作项，合计预计新增 {confirmationScope.expected_total?.min === confirmationScope.expected_total?.max
+          ? confirmationScope.expected_total?.min : `${confirmationScope.expected_total?.min}–${confirmationScope.expected_total?.max}`} 次请求；工作项数不等于请求数。</p>}
         {!!deferredConfirm.length && <p>本批后仍待确认：{deferredConfirm.length} 项（刷新后可确认下一批，不会自动继续）。</p>}
         {!!stillBlocked.length && <p>仍待核实或受阻：{stillBlocked.map(item => item.label).join('、')}（不自动重发）。</p>}
         <p>本批只授权以上 {confirmationScope.gap_items.length} 项缺口，最多 32 项；取消不会新增调用。</p>

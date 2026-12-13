@@ -1312,8 +1312,8 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
     // the raw settled marker still looks unknown.
     if (compatiblePrevious) reconcileStoryLimits(projectId, compatiblePrevious)
     const confirmations = new Map((compatiblePrevious ? sourceStoryProgress(compatiblePrevious)?.pending || [] : [])
-      .filter(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation)
-      .map(item => [item.key, item.truncation!.confirmation!]))
+      .flatMap(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation ? [[item.key, item.truncation.confirmation] as const]
+        : item.confirmation ? [[item.key, item.confirmation] as const] : []))
     const gapAuthorizationKeys: string[] = []
     if (request.gapConfirmations?.length) {
       if (!request.resetExtractionRecovery || !request.extractionOnly) throw Object.assign(
@@ -1487,7 +1487,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
         // receives a new bounded correction request before dependent tasks run.
-        const scopedSelection = selectedKeys || gapKeys
+        const scopedSelection = selectedKeys?.length ? selectedKeys : gapKeys.length ? gapKeys : undefined
         for (const task of state.story_work?.tasks || []) {
           // Anything outside this confirmation's displayed scope stays exactly
           // as it was: no retry round, no cleared answer, no new allowance.

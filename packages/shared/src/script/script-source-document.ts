@@ -229,6 +229,8 @@ export type ScriptSourceAnalysis = {
   event_progress?: { confirmed: number; pending: number; unresolved: number; contradicted: number }
   story_progress?: { completed: number; total: number; can_retry?: boolean; retryable_keys?: string[]; protected_keys?: string[]; pending: Array<{ key: string; label: string;
     status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending' | 'truncated'; scope_label?: string; message?: string;
+    /** A visible dynamic work unit (e.g. character merge) requiring confirmation. */
+    confirmation?: { token: string; round: number; attempted?: boolean };
     truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[];
       /** Whether a continuation can still fill the recorded gap automatically. */
       recovery?: 'available' | 'confirm' | 'blocked'

@@ -81,8 +81,11 @@ export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAn
         tasks.some(parent => ['overview', 'characters:0'].includes(parent.key) && parent.result === undefined)
       const dependencyMessage = task.execution?.status === 'blocked' ? task.execution.message : dependencyBlocked
         ? '前置人物发现尚未完成，本批尚未派发；前置结果可用后继续处理' : undefined
+      const pendingConfirmation = task.result === undefined && task.execution?.status === 'blocked' &&
+        task.key.startsWith('characters_merge:') && !task.failure ? sourceGapConfirmation(state, task) : undefined
       return { key: task.key, label: labels[task.key.split(':')[0]!] || '全剧整合', status,
         ...(fact.truncated ? { truncation: truncationDetail(state, task) } : {}),
+        ...(pendingConfirmation ? { confirmation: pendingConfirmation } : {}),
         ...(batch ? { scope_label: `批次 ${Number(batch[1]) + 1}` } : {}),
         ...(task.execution?.status === 'running' ? { execution: 'running' as const }
           : task.execution?.status === 'failed' || task.failure ? { execution: 'failed' as const }
@@ -215,6 +218,8 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   const pending = state.story_work!.tasks.filter(task => task.result === undefined)
   const statusLabels = { truncated: '输出已截断', unknown_response: '请求结果未知', correction_exhausted: '完整纠正回答格式或引用未通过', saved_response: '完整回答待本地校验', pending: '尚未完成' }
   const prefix = `目录及 ${progress.completed}/${progress.total} 项全剧整合结果已保存；剩余：${progress.pending.map(item => `${item.label}（${item.key}：${statusLabels[item.status]}）`).join('、')}。`
+  if (progress.pending.some(item => item.confirmation)) return { available: false, action: 'blocked',
+    message: prefix + '存在需要确认的新增动态工作（如人物归并）；请核对范围后明确开始，普通继续不会自动派发。' }
   if (state.analysis_mode === 'extract' && retryableSourceStoryKeys(state).length) return {
     available: true, action: 'continue', message: '重试会重新请求失败批次，已完成结果直接复用。',
   }
