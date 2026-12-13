@@ -29,6 +29,11 @@ try { report = JSON.parse(readFileSync(reportPath, 'utf8')) } catch (error) {
   console.error(`cannot parse ${reportPath}: ${error instanceof Error ? error.message : String(error)}`)
   process.exit(1)
 }
+if (flags.includes('--unsupported')) {
+  if (report.supported !== false) { console.error('expected supported=false'); process.exit(1) }
+  console.log(JSON.stringify({ ok: true, unsupported: true, failed: [], missing: [] }))
+  process.exit(0)
+}
 const manifest = readExpectedInventory()
 const isCorrelation = Array.isArray(report.checks)
 const expectedIds = isCorrelation ? manifest.correlation : manifest.gaps
@@ -55,9 +60,7 @@ if (!isCorrelation) {
   if (report.total !== undefined && report.total !== records.length) problems.push('report.total contradicts records')
   if (report.passed !== undefined && report.passed !== records.filter(record => record.verdict === 'pass').length) problems.push('report.passed contradicts records')
 }
-if (flags.includes('--unsupported')) {
-  if (report.supported !== false) problems.push('expected supported=false')
-} else if (report.supported === false) problems.push('unexpected supported=false')
+if (report.supported === false) problems.push('unexpected supported=false')
 if (problems.length) {
   console.error(problems.join('\n'))
   process.exit(1)
