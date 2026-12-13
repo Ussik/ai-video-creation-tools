@@ -38,6 +38,7 @@ const requestCorrelations = new WeakMap<FastifyRequest, string>()
 const requestStartedAt = new WeakMap<FastifyRequest, number>()
 const requestStableKeys = new WeakMap<FastifyRequest, StableKeys>()
 const requestRejections = new WeakSet<FastifyRequest>()
+const canvasCommitCodes = new WeakMap<FastifyRequest, string>()
 type StableKeys = { signature?: string; designId?: string; shotIds?: string[] }
 const runtimeId = operationCorrelationRuntimeId
 export function operationCorrelationForRequest(request: FastifyRequest): string | undefined {
@@ -242,25 +243,43 @@ function legacyModelFacts(modelTaskIds: string[], correlated: Set<string>) {
   return { attempts, settled, count }
 }
 
+function operationLineage(resolved: OperationCorrelationRow): OperationCorrelationRow[] {
+  const rows: OperationCorrelationRow[] = []
+  const seen = new Set<string>()
+  let current: OperationCorrelationRow | undefined = resolved
+  while (current && !seen.has(current.id)) {
+    rows.push(current); seen.add(current.id)
+    current = current.parent_id ? row(current.parent_id) : undefined
+  }
+  return rows
+}
+function businessIdFor(domain: OperationDomain, rows: OperationCorrelationRow[], aliases: string[], operationResult: Record<string, unknown> | undefined, business: { domain_task_id: string | null } | undefined): string | undefined {
+  const prefix = `${domain}:`
+  const values = [...rows.map(item => item.id), ...aliases]
+  const candidates = values.map(value => value.startsWith(prefix) ? value.slice(prefix.length) : undefined)
+    .filter((value): value is string => !!value && !/:(?:recovery|subtask):/.test(value))
+  if (domain === 'source') candidates.push(safeOperationId((operationResult as { id?: unknown } | undefined)?.id) || '')
+  if (domain === 'storyboard' || domain === 'canvas') candidates.push(safeOperationId(business?.domain_task_id) || '')
+  return candidates.find(value => safeOperationId(value))
+}
+
 export function reconcileOperationCorrelation(value: string): OperationReconciliation | undefined {
   initOperationCorrelation()
   const resolved = resolveOperationCorrelation(value)
   if (!resolved) return undefined
-  const aliases = all<{ alias: string }>('SELECT alias FROM operation_correlation_aliases WHERE correlation_id=?', resolved.id).map(item => item.alias)
+  const lineage = operationLineage(resolved)
+  const aliases = [...new Set(lineage.flatMap(item => all<{ alias: string }>('SELECT alias FROM operation_correlation_aliases WHERE correlation_id=?', item.id).map(entry => entry.alias)))]
   const aliasOperationId = aliases.find(item => !!operationFacts(item))
-  const operationId = resolved.operation_id || aliasOperationId
+  const root = lineage.at(-1)!
+  const operationId = resolved.operation_id || root.operation_id || aliasOperationId
   const operation = operationFacts(operationId)
   const operationResult = safeJson(operation?.result)
-  const business = businessFacts(operationId || resolved.id, aliases)
+  const business = businessFacts(operationId || root.id, aliases)
   const businessModelIds = business ? (() => { try { const parsed = JSON.parse(business.model_task_ids) as unknown; return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [] } catch { return [] } })() : []
-  const sourceId = aliases.find(item => item.startsWith('source:') && !/:(?:recovery|subtask):/.test(item))?.slice(7) || (resolved.id.startsWith('source:') ? resolved.id.slice(7) : undefined)
-    || safeOperationId((operationResult as { id?: unknown } | undefined)?.id)
-  const directorId = aliases.find(item => item.startsWith('director:') && !/:(?:recovery|subtask):/.test(item))?.slice(9)
-    || (resolved.id.startsWith('director:') ? resolved.id.slice(9) : undefined)
-  const storyboardId = aliases.find(item => item.startsWith('storyboard:') && !/:(?:recovery|subtask):/.test(item))?.slice(11) || (resolved.id.startsWith('storyboard:') ? resolved.id.slice(11) : undefined)
-    || business?.domain_task_id || undefined
-  const canvasId = aliases.find(item => item.startsWith('canvas:') && !/:(?:recovery|subtask):/.test(item))?.slice(7) || (resolved.id.startsWith('canvas:') ? resolved.id.slice(7) : undefined)
-    || business?.domain_task_id || undefined
+  const sourceId = businessIdFor('source', lineage, aliases, operationResult, business)
+  const directorId = businessIdFor('director', lineage, aliases, operationResult, business)
+  const storyboardId = businessIdFor('storyboard', lineage, aliases, operationResult, business)
+  const canvasId = businessIdFor('canvas', lineage, aliases, operationResult, business)
   const domainFacts = resolved.domain === 'source' ? sourceFacts({ analysisId: sourceId, operationId: resolved.operation_id || undefined, operationResult })
     : resolved.domain === 'director' ? directorFacts({ taskId: directorId, operationResult })
       : resolved.domain === 'storyboard' ? storyboardFacts({ taskId: storyboardId, requestIds: aliases.filter(item => item.startsWith('request:')).map(item => item.slice(8)), operationResult })
@@ -268,13 +287,13 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
           : undefined
   const correlated = counts(resolved.id)
   const correlatedIds = new Set(correlated.attempts.map(item => item.request_id))
-  const modelTaskIds = [...new Set([resolved.model_task_id, operation?.model_task_id, ...(domainFacts?.modelTaskIds || []), ...businessModelIds].filter((item): item is string => !!item))]
+  const modelTaskIds = [...new Set([resolved.model_task_id, root.model_task_id, operation?.model_task_id, ...(domainFacts?.modelTaskIds || []), ...businessModelIds].filter((item): item is string => !!item))]
   const legacy = legacyModelFacts(modelTaskIds, correlatedIds)
   const usesDomainAttempts = domainFacts?.attemptCount !== undefined
   const allAttempts = [...correlated.attempts.map(attemptView), ...(usesDomainAttempts ? [] : legacy.attempts)]
   let terminal = resolved.terminal_state, terminalSource: OperationReconciliation['terminal']['source'] = 'correlation'
   if (resolved.persistence_state === 'failed' || resolved.confirmation_state === 'failed') { terminal = 'failed'; terminalSource = 'correlation' }
-  else if (terminal === 'running' || terminal === 'unknown') {
+  else if (terminal === 'running' || terminal === 'unknown' && resolved.terminal_at === 0) {
     if (domainFacts?.terminal) { terminal = domainFacts.terminal; terminalSource = 'domain' }
     else if (operation) {
       terminal = operation.state === 'completed' ? operation.status_code && operation.status_code >= 400 ? 'failed' : 'succeeded'
@@ -286,9 +305,14 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (terminal === 'running' && resolved.runtime_id !== runtimeId) { terminal = 'interrupted'; terminalSource = 'runtime' }
   const termination = operationTerminations.includes(resolved.termination) && resolved.termination !== 'unknown'
     ? resolved.termination : terminal === 'running' ? 'unknown' : operationTerminalMap[terminal as Exclude<OperationTerminalState, 'running'>] || 'unknown'
-  const trace = resolved.trace_id ? { name: 'ai_operation', state: 'present' as const, ...(resolved.trace_reason ? { reason: resolved.trace_reason } : {}), trace_id: resolved.trace_id, ...(resolved.root_span_id ? { root_span_id: resolved.root_span_id } : {}) }
+  const trace = resolved.trace_id || root.trace_id ? {
+    name: 'ai_operation', state: 'present' as const,
+    ...(resolved.trace_reason || root.trace_reason ? { reason: resolved.trace_reason || root.trace_reason || undefined } : {}),
+    trace_id: resolved.trace_id || root.trace_id || undefined,
+    ...(resolved.root_span_id || root.root_span_id ? { root_span_id: resolved.root_span_id || root.root_span_id || undefined } : {}) }
     : domainFacts?.trace?.trace_id ? { name: 'ai_operation', ...domainFacts.trace }
-      : { name: 'ai_operation', state: resolved.trace_state === 'unknown' ? 'unknown' as const : resolved.trace_state, ...(resolved.trace_reason ? { reason: resolved.trace_reason } : {}) }
+      : { name: 'ai_operation', state: resolved.trace_state === 'unknown' ? 'unknown' as const : resolved.trace_state,
+        ...(resolved.trace_reason || root.trace_reason ? { reason: resolved.trace_reason || root.trace_reason || undefined } : {}) }
   const unknown = mergeOperationFacts(resolved.unknown_facts, domainFacts?.unknown, [])
   if (trace.state === 'unknown' || trace.state === 'absent') unknown.push('trace_correlation_unknown')
   if (!resolved.contract_version && !domainFacts?.contractVersion) unknown.push('contract_version_unknown')
@@ -429,7 +453,7 @@ function idsFromPayload(domain: OperationDomain, payload: Record<string, unknown
 
 type RouteSemantics = {
   terminal: boolean; propagate: boolean; allowTerminalChange: boolean; prepare: boolean;
-  directorTask: boolean; stream: boolean; discard: boolean
+  directorTask: boolean; stream: boolean; discard: boolean; proposal?: boolean
 }
 
 /** Route semantics are code-owned. A generic POST prefix must never turn an
@@ -453,6 +477,8 @@ function routeSemantics(route: string): RouteSemantics | undefined {
   }
   if (/\/script\/canvas\/(?:recovery|discard|cancel)$/.test(path)) return { ...base, terminal: false, propagate: false }
   if (/\/script\/canvas\/prepare$/.test(path)) return { ...base, allowTerminalChange: true }
+  if (/\/visual-profiles\/analyze$/.test(path)) return { ...base, allowTerminalChange: true }
+  if (/\/canvases\/[^/]+\/node-proposals$/.test(path)) return { ...base, allowTerminalChange: true, proposal: true }
   if (/\/ai-operations\/[^/]+\/stop$/.test(path)) return { ...base, terminal: false, propagate: false }
   return undefined
 }
@@ -649,6 +675,15 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       requestStableKeys.set(request, stableKeysFrom((request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : undefined) as Record<string, unknown> | undefined))
       requestStartedAt.set(request, Date.now())
       try { reconcileOperationCorrelation(correlation.id) } catch { /* Persist only authoritative facts. */ }
+      if (/\/script\/canvas\/prepare$/.test(route)) {
+        const lost = () => { try {
+          const latest = resolveOperationCorrelation(correlation.id)
+          if (latest?.terminal_state !== 'running' || reply.raw.writableEnded && !request.raw.aborted) return
+          recordOperationOutcome(correlation.id, { terminalState: 'unknown', termination: 'unknown', observedAt: requestStartedAt.get(request),
+            propagate: false, unknownFacts: ['unknown_delivery', 'response_lost'] })
+        } catch { /* A lost response still leaves the business path untouched. */ } }
+        request.raw.once('aborted', lost); reply.raw.once('close', lost)
+      }
       return withOperationCorrelation({ id: correlation.id, projectId, domain, stage: stageForRoute(domain, route), operationId: headerId,
         roundKind: correlation.round_kind, parentId: correlation.parent_id || undefined }, done)
     } catch { return done() }
@@ -686,9 +721,13 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         }
         const outcome = terminalFromPayload(reply.statusCode, parsed, request.raw.aborted, semantics)
           || (writeReceipt && reply.statusCode < 400 ? { terminal: 'succeeded' as const, termination: 'completed' as const } : undefined)
+          || (semantics.proposal && reply.statusCode < 400 ? { terminal: 'succeeded' as const, termination: 'completed' as const,
+            unknownFacts: ['candidate_proposal', 'proposal_not_written'] } : undefined)
         if (outcome) {
           const writeFailure = writeReceipt && reply.statusCode >= 500
-          const candidateOnly = !writeReceipt && /\/script\/storyboard\/(?:tasks|plan|review|repair)$/.test(request.routeOptions.url || request.url)
+          const candidateOnly = !writeReceipt && (/\/script\/storyboard\/(?:tasks|plan|review|repair)$/.test(request.routeOptions.url || request.url)
+            || /\/visual-profiles\/analyze$/.test(request.routeOptions.url || request.url)
+            || /\/canvases\/[^/]+\/node-proposals$/.test(request.routeOptions.url || request.url))
           const confirmation = writeReceipt ? (reply.statusCode < 400 ? 'confirmed' : 'failed')
             : parsed.saved === true || parsed.committed === true ? 'confirmed'
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.confirmation_state
@@ -709,6 +748,27 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         }
       }
     })
+    done(null, payload)
+  })
+  app.addHook('onRequestAbort', (request, done) => {
+    safe(() => {
+      const id = requestCorrelations.get(request), target = id ? resolveOperationCorrelation(id) : undefined
+      if (!target || target.terminal_state !== 'running') return
+      const route = request.routeOptions.url || request.url
+      if (!/\/script\/canvas\/prepare$/.test(route)) return
+      // The request was accepted but the response (and possibly its run id)
+      // was lost. Keep the delivery unknown; do not claim a cancellation.
+      recordOperationOutcome(target.id, { terminalState: 'unknown', termination: 'unknown', observedAt: requestStartedAt.get(request),
+        propagate: false, unknownFacts: ['unknown_delivery', 'response_lost'] })
+    })
+    done()
+  })
+  app.addHook('onSend', (request, reply, payload, done) => {
+    if (request.method === 'POST' && request.routeOptions.url === '/api/projects/:id/script/canvas/commit'
+      && typeof payload === 'string' && String(reply.getHeader('content-type') || '').includes('application/json')) {
+      try { const value: unknown = JSON.parse(payload); const code = value && typeof value === 'object' && !Array.isArray(value)
+        ? safeOperationCode((value as Record<string, unknown>).code) : undefined; if (code) canvasCommitCodes.set(request, code) } catch { /* status still classifies the action. */ }
+    }
     done(null, payload)
   })
   app.addHook('onResponse', (request, reply, done) => {
@@ -757,16 +817,30 @@ export function registerOperationCorrelation(app: FastifyInstance) {
     })
     done()
   })
-  // Explicit confirmation/save of a prepared canvas run reuses the run alias,
-  // so the same business operation owns its persistence result.
+  // A commit is its own action receipt. It may observe the prepared run, but
+  // a pre-write 409/422 must never rewrite an already successful preparation.
   app.addHook('onResponse', (request, reply, done) => {
     safe(() => {
       if (request.method !== 'POST' || request.routeOptions.url !== '/api/projects/:id/script/canvas/commit') return
       const body = bodyValue(request), runId = safeOperationId(body.run_id)
       const target = runId ? resolveOperationCorrelation(`canvas:${runId}`) : undefined
       if (!target) return
-      recordOperationOutcome(target.id, { confirmation: reply.statusCode < 400 ? 'confirmed' : 'failed',
-        persistence: reply.statusCode < 400 ? 'saved' : 'failed', observedAt: requestStartedAt.get(request) })
+      const signature = safeOperationId(body.signature) || runId || 'unknown'
+      const action = beginOperationRound(target.id, { id: `${target.id}:canvas-commit:${signature}`, domain: 'canvas',
+        roundKind: 'recovery', roundKey: 'canvas_commit', projectId: target.project_id, stage: 'canvas_confirmation',
+        quotaSource: 'task', httpAccepted: true, unknownFacts: ['commit_action'] })
+      if (!action) return
+      if (reply.statusCode >= 400 && reply.statusCode < 500) {
+        recordOperationOutcome(action.id, { terminalState: 'unknown', termination: 'unknown', observedAt: Date.now(),
+          propagate: false, unknownFacts: ['commit_rejected', canvasCommitCodes.get(request) || 'commit_rejected'] })
+      } else if (reply.statusCode >= 500) {
+        recordOperationOutcome(action.id, { terminalState: 'failed', termination: 'failed', confirmation: 'failed',
+          persistence: 'failed', observedAt: Date.now(), propagate: false })
+      } else {
+        recordOperationOutcome(action.id, { terminalState: 'succeeded', termination: 'completed', confirmation: 'confirmed',
+          persistence: 'saved', observedAt: Date.now(), propagate: false, allowTerminalChange: true,
+          ...(safeOperationCount(body.result_count) !== undefined ? { resultCount: body.result_count } : {}) })
+      }
     })
     done()
   })
@@ -775,5 +849,5 @@ export function registerOperationCorrelation(app: FastifyInstance) {
 export { operationCorrelationRuntimeId }
 export {
   beginBusinessOperation, beginOperationRound, correlationIdForModelTask, linkOperationAlias,
-  operationCorrelationsByKey, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace, resolveOperationCorrelation,
+  operationCorrelationsByKey, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationSignal, recordOperationTrace, resolveOperationCorrelation,
 } from '../../infrastructure/observability/operation-correlation-store.js'

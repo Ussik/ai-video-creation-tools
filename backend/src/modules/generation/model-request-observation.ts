@@ -6,7 +6,7 @@ import { all, db, now, required, type Project } from '../../infrastructure/datab
 import { createScriptRequestUsage, withTextRequestUsage, type ScriptRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext, type ModelTaskPolicy, type ModelUnitProgress } from './model-task-policy.js'
 import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
-import { correlationIdForModelTask, onOperationTerminal, operationCorrelationHttpAccepted, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from '../../infrastructure/observability/operation-correlation-store.js'
+import { correlationIdForModelTask, onOperationTerminal, operationCorrelationHttpAccepted, recordOperationDispatch, recordOperationSettlement, recordOperationSignal, recordOperationTrace } from '../../infrastructure/observability/operation-correlation-store.js'
 import { operationCorrelationMetadataForTrace } from '../observability/operation-correlation.js'
 
 type Owner = 'request' | 'job' | 'director'
@@ -232,6 +232,7 @@ export function createModelRequestObservation(options: ObservationOptions, trace
           if (!canObserve()) return
           const event = safeModelResult(value); if (!event) return
           results.push(event); if (results.length > 128) results.shift()
+          safelyCorrelation(() => recordOperationSignal(correlationId, event.phase + '_' + event.status))
           recorded = true; safely(persist); quietTrace(() => { trace?.result?.(event); persistTrace() })
         }, taskId: id, policy: options.policy || modelTaskPolicies.text, signal: options.signal,
         onProgress: value => { if (canObserve()) safely(() => { progress.delete(value.phase_id); progress.set(value.phase_id, value); recorded = true; persist() }) },

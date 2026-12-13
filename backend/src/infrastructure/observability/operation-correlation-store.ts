@@ -287,6 +287,16 @@ export function recordOperationSettlement(correlationId: string | undefined, inp
   updateRootModelTask(resolved.id, input.modelTaskId)
 }
 
+export function recordOperationSignal(correlationId: string | undefined, codeValue: unknown): void {
+  initOperationCorrelation()
+  if (!tablesAvailable) return
+  const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
+  const code = safeOperationCode(codeValue)
+  if (!resolved || !code) return
+  db.prepare('UPDATE operation_correlations SET unknown_facts=?,updated_at=? WHERE id=?')
+    .run(JSON.stringify(mergeOperationFacts(resolved.unknown_facts, [code])), now(), resolved.id)
+}
+
 export function recordOperationTrace(correlationId: string | undefined, value: Partial<OperationCorrelationMetadata> | undefined): void {
   initOperationCorrelation()
   if (!tablesAvailable) return

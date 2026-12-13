@@ -664,3 +664,149 @@ test('a real canvas accepted-then-interrupted run stays unknown in view, DB and 
   db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root.id)
   assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'unknown')
 })
+
+test('recovery child rounds resolve their own domain identity instead of the parent id suffix', () => {
+  const p = project(), stamp = now()
+  // Source domain: a ready analysis run identified through the parent alias.
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('child-source-revision', p, '{}', '正文', 'c'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run('child-source-run', p, 'child-source-revision', '{}', 'cfg', 'v1', 'p-v1', 's-v1', 'v-v1', stamp, stamp)
+  const sourceRoot = beginBusinessOperation({ id: 'source:child-source-run', projectId: p, domain: 'source' })!
+  const sourceChild = beginOperationRound(sourceRoot.id, { domain: 'source', roundKind: 'recovery', projectId: p })!
+  // Director domain: the durable task id lives in the root.
+  directorTask(p, 'child-director-task', 'succeeded')
+  const directorRoot = beginBusinessOperation({ id: 'director:child-director-task', projectId: p, domain: 'director' })!
+  const directorChild = beginOperationRound(directorRoot.id, { domain: 'director', roundKind: 'recovery', projectId: p })!
+  // Storyboard domain: the checkpoint is keyed by the root request id.
+  db.prepare('INSERT INTO script_step_checkpoints (project_id,namespace,cache_key,payload,updated_at) VALUES (?,?,?,?,?)')
+    .run(p, 'storyboard-planning-task:child-storyboard', 'key', JSON.stringify({ snapshot: { id: 'child-storyboard', project_id: p, status: 'succeeded' } }), stamp)
+  const storyboardRoot = beginBusinessOperation({ id: 'storyboard:child-storyboard', projectId: p, domain: 'storyboard' })!
+  const storyboardChild = beginOperationRound(storyboardRoot.id, { domain: 'storyboard', roundKind: 'recovery', projectId: p })!
+  // Canvas domain: the run lives in the parent alias.
+  db.exec(`CREATE TABLE IF NOT EXISTS model_unit_checkpoints (
+    project_id TEXT NOT NULL, namespace TEXT NOT NULL, identity_hash TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id,namespace,identity_hash))`)
+  db.prepare('INSERT OR REPLACE INTO model_unit_checkpoints(project_id,namespace,identity_hash,payload,updated_at) VALUES(?,?,?,?,?)')
+    .run(p, 'canvas-preparation-runs:child', 'hash', JSON.stringify({ steps: { manifest: { value: { runs: [{ id: 'child-canvas', state: 'complete' }] } } } }), stamp)
+  const canvasRoot = beginBusinessOperation({ id: 'canvas:child-canvas', projectId: p, domain: 'canvas' })!
+  const canvasChild = beginOperationRound(canvasRoot.id, { domain: 'canvas', roundKind: 'recovery', projectId: p })!
+  for (const child of [sourceChild, directorChild, storyboardChild, canvasChild]) {
+    recordOperationOutcome(child.id, { terminalState: 'running', termination: 'unknown' })
+    const view = reconcileOperationCorrelation(child.id)!
+    assert.equal(view.terminal.state, 'succeeded', child.id)
+    assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get(child.id) as { terminal_state: string }).terminal_state, 'succeeded')
+    assert.equal(operationCorrelationMetadataForTrace(child.id)!.terminal_state, 'succeeded')
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', child.id)
+    assert.equal(reconcileOperationCorrelation(child.id)!.terminal.state, 'succeeded')
+  }
+  // A later uncertain round does not borrow the parent's older success.
+  recordOperationOutcome(directorRoot.id, { terminalState: 'succeeded', observedAt: 10 })
+  const uncertain = beginOperationRound(directorRoot.id, { domain: 'director', roundKind: 'recovery', projectId: p })!
+  recordOperationOutcome(uncertain.id, { terminalState: 'unknown', termination: 'unknown', observedAt: 20 })
+  assert.equal(reconcileOperationCorrelation(uncertain.id)!.terminal.state, 'unknown')
+  assert.equal(reconcileOperationCorrelation(directorRoot.id)!.terminal.state, 'succeeded')
+})
+
+test('canvas commit action receipts separate pre-write rejection, true write failure and repeated success from the prepared run', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/canvas/commit', async (request, reply) => {
+    const fail = (request.body as { fail?: string } | undefined)?.fail
+    if (fail === '409') return reply.code(409).send({ code: 'canvas_preparation_adoption_blocked' })
+    if (fail === '422') return reply.code(422).send({ code: 'validation_failed' })
+    if (fail === '500') return reply.code(500).send({ code: 'storage_failed' })
+    return { shots: [{ id: 'shot-commit' }], visual_profiles: [] }
+  })
+  const p = project(), signature = 'a'.repeat(64)
+  const prepared = beginBusinessOperation({ id: 'canvas:commit-run', projectId: p, domain: 'canvas' })!
+  recordOperationOutcome(prepared.id, { terminalState: 'succeeded' })
+  const action = () => {
+    const rows = listOperationCorrelations(p).filter(item => item.parent_id === prepared.id && item.id.includes(':canvas-commit:'))
+    return rows[0]
+  }
+  try {
+    for (const [fail, expected] of [['409', 'unknown'], ['422', 'unknown'], ['500', 'failed']] as const) {
+      await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/commit`, payload: { run_id: 'commit-run', signature, fail } })
+      const view = action()!
+      assert.equal(view.terminal.state, expected)
+      if (fail === '409') assert.ok(view.unknown_facts.includes('canvas_preparation_adoption_blocked'))
+      if (fail === '500') { assert.equal(view.persistence, 'failed'); assert.equal(view.confirmation, 'failed') }
+      assert.equal(reconcileOperationCorrelation(prepared.id)!.terminal.state, 'succeeded')
+    }
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/commit`, payload: { run_id: 'commit-run', signature } })
+    assert.equal(action()!.terminal.state, 'succeeded')
+    assert.equal(action()!.confirmation, 'confirmed')
+    assert.equal(action()!.persistence, 'saved')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/commit`, payload: { run_id: 'commit-run', signature, fail: '409' } })
+    assert.equal(action()!.terminal.state, 'succeeded')
+    assert.equal(reconcileOperationCorrelation(prepared.id)!.terminal.state, 'succeeded')
+  } finally { await app.close() }
+})
+
+test('real visual analyze and node proposal routes record candidates without claiming canvas node writes', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/visual-profiles/analyze', async () => ({ status: 'complete', profiles: [] }))
+  app.post('/api/projects/:id/canvases/:canvasId/node-proposals', async () => ({ id: 'proposal-1', created_node_id: 'node-1', prompt: '候选', changes: [] }))
+  const p = project()
+  try {
+    const analyzed = await app.inject({ method: 'POST', url: `/api/projects/${p}/visual-profiles/analyze`, headers: { 'x-ai-operation-id': 'visual-analyze-op' }, payload: { model_id: 'model', scene_ids: ['scene'] } })
+    assert.equal(analyzed.statusCode, 200)
+    const analysisView = reconcileOperationCorrelation('visual-analyze-op')!
+    assert.equal(analysisView.terminal.state, 'succeeded')
+    assert.equal(analysisView.confirmation, 'not_requested')
+    assert.equal(analysisView.persistence, 'not_requested')
+    const proposed = await app.inject({ method: 'POST', url: `/api/projects/${p}/canvases/canvas/node-proposals`, headers: { 'x-ai-operation-id': 'node-proposal-op' }, payload: { text_model_id: 'model' } })
+    assert.equal(proposed.statusCode, 200)
+    const proposalView = reconcileOperationCorrelation('node-proposal-op')!
+    assert.equal(proposalView.terminal.state, 'succeeded')
+    assert.equal(proposalView.confirmation, 'not_requested')
+    assert.equal(proposalView.persistence, 'not_requested')
+    assert.ok(proposalView.unknown_facts.includes('candidate_proposal'))
+    assert.ok(proposalView.unknown_facts.includes('proposal_not_written'))
+  } finally { await app.close() }
+})
+
+test('validation failures and later success are recorded automatically without replacing the final stop reason', async () => {
+  const app = Fastify(); registerOperationCorrelation(app); registerModelRequestObservation(app)
+  app.post('/api/projects/:id/script/source/analysis', async () => {
+    const context = currentModelRequestContext()!
+    context.onResult?.({ phase: 'structure', status: 'invalid_contract' })
+    context.onResult?.({ phase: 'structure', status: 'valid' })
+    context.onResult?.({ phase: 'quality', status: 'passed' })
+    return { status: 'ready' }
+  })
+  const p = project()
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'validation-chain-op' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    const view = reconcileOperationCorrelation('validation-chain-op')!
+    assert.equal(view.terminal.state, 'succeeded')
+    assert.ok(view.unknown_facts.includes('structure_invalid_contract'))
+    assert.ok(view.unknown_facts.includes('structure_valid'))
+    assert.ok(view.unknown_facts.includes('quality_passed'))
+  } finally { await app.close() }
+})
+
+test('real HTTP canvas prepare aborted before a run id keeps unknown delivery and survives restart', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  let started!: () => void
+  const entered = new Promise<void>(resolve => { started = resolve })
+  app.post('/api/projects/:id/script/canvas/prepare', async () => { started(); await new Promise(() => {}); return { preparation: { run_id: 'never-returned' } } })
+  const p = project()
+  const address = await app.listen({ host: '127.0.0.1', port: 0 })
+  try {
+    const controller = new AbortController()
+    const pending = fetch(address + `/api/projects/${p}/script/canvas/prepare`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ request_id: 'lost-response-run' }), signal: controller.signal }).catch(() => undefined)
+    await entered; controller.abort(); await pending
+    for (let i = 0; i < 100; i++) { const row = db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get('canvas:lost-response-run') as { terminal_state: string } | undefined; if (row && row.terminal_state !== 'running') break; await new Promise(r => setImmediate(r)) }
+    const root = 'canvas:lost-response-run'
+    const view = reconcileOperationCorrelation(root)!
+    assert.equal(view.terminal.state, 'unknown'); assert.equal(view.terminal.business_success, false)
+    assert.ok(view.unknown_facts.includes('unknown_delivery')); assert.ok(view.unknown_facts.includes('response_lost'))
+    assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get(root) as { terminal_state: string }).terminal_state, 'unknown')
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', root)
+    assert.equal(reconcileOperationCorrelation(root)!.terminal.state, 'unknown')
+    assert.equal(operationCorrelationMetadataForTrace(root)!.terminal_state, 'unknown')
+  } finally { await app.close() }
+})
