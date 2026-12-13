@@ -28,6 +28,7 @@
     "explicit-delete-confirmation",
     "duplicate-submit-barrier",
     "references-ready-zero-dispatch",
+    "handoff-preflight-signature",
     "visual-profile-first-write-rollback-replay",
     "canvas-transaction-failure",
     "canvas-receipt-loss-replay",

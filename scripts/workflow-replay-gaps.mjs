@@ -12,7 +12,7 @@
  *   node --import tsx scripts/workflow-replay-gaps.mjs --strict
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,6 +37,11 @@ if (credentialModuleExists) {
   catch (error) { throw new Error('credential module exists but failed to load; refusing to treat it as legacy', { cause: error }) }
 } else credentialApi = undefined
 const hasCredentialContract = !!credentialApi
+const handoffPreflightCapability = (() => {
+  try {
+    return readFileSync(new URL('../backend/src/modules/storyboard/storyboard-planning.ts', import.meta.url), 'utf8').includes('handoff_signature')
+  } catch { return false }
+})()
 
 
 const app = buildApp()
@@ -194,6 +199,9 @@ function visualProfilePayload(check, sceneValue, shot) {
 }
 function record(id, title, expected, actual, pass, details = {}) {
   records.push({ id, title, expected, actual, verdict: pass ? 'pass' : 'fail', details })
+}
+function recordMissing(id, title, reason, details = {}) {
+  records.push({ id, title, expected: 'executed and asserted', actual: { missingCapability: reason }, verdict: 'missing', details })
 }
 async function scenario(id, title, runScenario) {
   try {
@@ -803,35 +811,36 @@ try {
     const fullCandidate = workflowReplayStoryboardCandidate(fullContext.scenes)
     const subsetContext = await context(projectValue.id, [first.id])
     const subsetCandidate = workflowReplayStoryboardCandidate(subsetContext.scenes)
-    let evidence
-    if (hasCredentialContract) {
-      const full = credentialEvidence(projectValue, fullContext, fullCandidate)
-      evidence = credentialApi.retainStoryboardCredential({ projectId: projectValue.id, candidate: subsetCandidate, target: full.target,
-        kind: 'draft', status: 'not_reviewed', report: { issues: [] }, modelId: model.id })
-    } else {
-      // No credential contract in the known baseline: use the full-scope legacy
-      // evidence against a one-scene candidate and require rejection too.
-      evidence = retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate: fullCandidate,
-        source: fullContext.signature, modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } })
+    if (!hasCredentialContract) {
+      recordMissing('two-scenes-credential-resign-one', '拿两场规划凭据重签一场必须被专用目标/选场错误拒绝',
+        'credential contract absent: the specific target/scene rejection cannot be observed', {
+          originalSceneIds: fullContext.scenes.map(sceneValue => sceneValue.id), selectedSceneId: first.id })
+      return
     }
+    const full = credentialEvidence(projectValue, fullContext, fullCandidate)
+    const evidence = credentialApi.retainStoryboardCredential({ projectId: projectValue.id, candidate: subsetCandidate, target: full.target,
+      kind: 'draft', status: 'not_reviewed', report: { issues: [] }, modelId: model.id })
     const before = stateSnapshot(projectValue.id), dispatchedBefore = dispatchSnapshot()
     const result = await commit(projectValue.id, subsetContext, subsetCandidate, { review_id: evidence.credential_id || evidence.review_id })
     const after = stateSnapshot(projectValue.id), dispatchedAfter = dispatchSnapshot()
     const body = summarizeBody(result), detail = body?.detail || '', code = body?.code
     const specific = ['storyboard_target_scenes_changed', 'storyboard_candidate_scope_shrunk'].includes(code)
       || /原规划选场|部分场次|所选场次|范围/.test(detail)
-    return { expected: hasCredentialContract
-        ? '409 with storyboard_target_scenes_changed or explicit scene-scope detail; no write/dispatch'
-        : 'legacy contract rejects the mismatched full-scope evidence; no write/dispatch (not billed as a specific new-contract result)',
-      actual: { status: result.statusCode, code, detail, contract: hasCredentialContract ? 'credential-v1' : 'legacy', specific,
+    return { expected: '409/422 with storyboard_target_scenes_changed or explicit scene-scope detail; no write/dispatch',
+      actual: { status: result.statusCode, code, detail, contract: 'credential-v1', specific,
         stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
-      pass: [409, 422].includes(result.statusCode) && (!hasCredentialContract || specific)
+      pass: [409, 422].includes(result.statusCode) && specific
         && JSON.stringify(before) === JSON.stringify(after) && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
       details: { originalSceneIds: fullContext.scenes.map(sceneValue => sceneValue.id), selectedSceneId: first.id,
         originalSignature: fullContext.signature, subsetSignature: subsetContext.signature } }
   })
 
   await scenario('two-scenes-subset-new-single-request', '同一两场任务改用重算子集签名后，用户真正发起的单场新请求仍可用', async () => {
+    if (!hasCredentialContract) {
+      recordMissing('two-scenes-subset-new-single-request', '同一两场任务改用重算子集签名后，用户真正发起的单场新请求仍可用',
+        'credential contract absent: the single-scene target/acceptance assertion cannot be observed')
+      return
+    }
     const projectValue = await project('单场新请求')
     const first = await scene(projectValue.id, '第一场', 8)
     const second = await scene(projectValue.id, '第二场', 8)
@@ -848,7 +857,7 @@ try {
     const snapshot = stateSnapshot(projectValue.id)
     const credentialTarget = snapshot.credentials[0]?.target
     const acceptance = snapshot.acceptances[0]?.payload
-    const scopedCorrectly = !hasCredentialContract || credentialTarget && JSON.stringify(credentialTarget.scene_ids) === JSON.stringify([first.id])
+    const scopedCorrectly = credentialTarget && JSON.stringify(credentialTarget.scene_ids) === JSON.stringify([first.id])
       && acceptance && JSON.stringify(acceptance.scene_ids) === JSON.stringify([first.id])
       && acceptance.original_target && JSON.stringify(acceptance.original_target.scene_ids) === JSON.stringify([first.id])
     return { expected: '200, only the explicitly selected single scene gets shots; credential/acceptance target only that scene', actual: { status: result.statusCode, shots, secondShots,
@@ -1054,6 +1063,11 @@ try {
   })
 
   await scenario('references-ready-zero-dispatch', '参考已齐后的复查和交接不新增文本、图像或视频派发', async () => {
+    if (!hasCredentialContract) {
+      recordMissing('references-ready-zero-dispatch', '参考已齐后的复查和交接不新增文本、图像或视频派发',
+        'credential contract absent: verified plan acceptance cannot be observed')
+      return
+    }
     const projectValue = await project('参考已齐')
     const sceneValue = await scene(projectValue.id, '参考已齐场次', 8)
     const contextValue = await context(projectValue.id, [sceneValue.id])
@@ -1073,8 +1087,8 @@ try {
     const stateAfter = stateSnapshot(projectValue.id)
     const handoffBody = handoff.statusCode === 200 ? handoff.json() : null
     const acceptance = handoffBody?.plan_acceptance
-    const acceptanceOk = !hasCredentialContract || (acceptance && acceptance.status === 'verified'
-      && acceptance.duration_mode === 'preserve' && acceptance.credential_id)
+    const acceptanceOk = acceptance && acceptance.status === 'verified'
+      && acceptance.duration_mode === 'preserve' && acceptance.credential_id
     return { expected: 'needs_analysis empty, no text/image/video/job increase, verified plan acceptance on new contract', actual: {
       needsAnalysis: ready.needs_analysis, dispatchedBefore, dispatchedAfter, jobsBefore, jobsAfter, stateStable: JSON.stringify(stateBefore) === JSON.stringify(stateAfter),
       handoffStatus: handoff.statusCode, acceptance: acceptance ? { status: acceptance.status, duration_mode: acceptance.duration_mode, credential_id: acceptance.credential_id } : null },
@@ -1082,6 +1096,56 @@ try {
         && handoff.statusCode === 200 && JSON.stringify(stateBefore) === JSON.stringify(stateAfter) && acceptanceOk,
       details: { sceneId: sceneValue.id, contract: hasCredentialContract ? 'credential-v1' : 'legacy' } }
   })
+  await scenario('handoff-preflight-signature', '新式交接先预检取 handoff_signature，缺失/旧签名被拒且零副作用', async () => {
+    if (!hasCredentialContract || !handoffPreflightCapability) {
+      recordMissing('handoff-preflight-signature', '新式交接先预检取 handoff_signature，缺失/旧签名被拒且零副作用',
+        'handoff_signature capability absent: preflight/formal confirmation cannot be observed')
+      return
+    }
+    const projectValue = await project('预检签名交接')
+    const sceneValue = await scene(projectValue.id, '预检签名场', 8)
+    const seed = await planAndSave(projectValue.id, sceneValue, 8, [replayShot(4), replayShot(4, '收束')])
+    if (seed.saved?.statusCode !== 200) return { expected: 'saved plan', actual: { plan: seed.planned?.statusCode, saved: seed.saved?.statusCode }, pass: false, details: {} }
+    const shots = seed.saved.json().shots
+    const check = await canvasCheck(projectValue.id, [sceneValue.id])
+    const prepared = await canvasCommit(projectValue.id, [sceneValue.id], canvasPayload(check, shots))
+    const beforePreflight = stateSnapshot(projectValue.id)
+    const preflight = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: true })
+    const preflightBody = preflight.statusCode === 200 ? preflight.json() : null
+    const signature = preflightBody?.handoff_signature
+    const afterPreflight = stateSnapshot(projectValue.id)
+    if (preflight.statusCode !== 200 || typeof signature !== 'string' || !/^[a-f0-9]{64}$/.test(signature)) {
+      return { expected: 'preflight returns a 64-hex handoff_signature without creating a canvas',
+        actual: { status: preflight.statusCode, signature: signature ?? null, body: summarizeBody(preflight),
+          stateStable: JSON.stringify(beforePreflight) === JSON.stringify(afterPreflight) }, pass: false,
+        details: { missingCapability: true, sceneId: sceneValue.id } }
+    }
+    const missing = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false })
+    const missingBody = summarizeBody(missing)
+    const stale = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false, handoff_signature: '0'.repeat(64) })
+    const staleBody = summarizeBody(stale)
+    const afterRejected = stateSnapshot(projectValue.id)
+    const confirm = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], mode: 'existing', preflight: false, handoff_signature: signature })
+    const confirmBody = confirm.statusCode === 200 ? confirm.json() : null
+    const afterConfirm = stateSnapshot(projectValue.id)
+    const missingExact = missing.statusCode === 409 && missingBody?.code === 'storyboard_production_confirmation_required'
+    const staleExact = stale.statusCode === 409 && staleBody?.code === 'storyboard_production_handoff_changed'
+    const preflightSideEffectFree = JSON.stringify(beforePreflight.designs) === JSON.stringify(afterPreflight.designs)
+      && JSON.stringify(beforePreflight.canvases) === JSON.stringify(afterPreflight.canvases)
+      && JSON.stringify(beforePreflight.canvasNodes) === JSON.stringify(afterPreflight.canvasNodes)
+    const rejectionsSideEffectFree = JSON.stringify(afterPreflight.designs) === JSON.stringify(afterRejected.designs)
+      && JSON.stringify(afterPreflight.canvases) === JSON.stringify(afterRejected.canvases)
+      && JSON.stringify(afterPreflight.canvasNodes) === JSON.stringify(afterRejected.canvasNodes)
+    const confirmWrote = JSON.stringify(afterConfirm.canvases) !== JSON.stringify(afterRejected.canvases)
+    return { expected: 'preflight returns 64-hex signature without canvas side effects; missing/stale signature 409 with specific codes and no canvas/write; correct signature 200 verified and creates the pending canvas',
+      actual: { preflightStatus: preflight.statusCode, signature, preflightSideEffectFree, missingStatus: missing.statusCode,
+        missingCode: missingBody?.code, staleStatus: stale.statusCode, staleCode: staleBody?.code, rejectionsSideEffectFree,
+        confirmStatus: confirm.statusCode, confirmAcceptance: confirmBody?.plan_acceptance?.status, confirmWrote, preparedStatus: prepared.statusCode },
+      pass: missingExact && staleExact && preflightSideEffectFree && rejectionsSideEffectFree
+        && confirm.statusCode === 200 && confirmBody?.plan_acceptance?.status === 'verified' && confirmWrote,
+      details: { sceneId: sceneValue.id } }
+  })
+
   const harnessPolicy = { allowed: new Set(['storyboard_snapshot_unknown']), required: ['storyboard_snapshot_unknown'] }
   const inventoryMissing = inventoryDiff(expectedScenarios, expectedScenarios.filter(id => id !== 'fixed-duration-review'))
   const inventoryDuplicate = inventoryDiff(expectedScenarios, [...expectedScenarios, 'fixed-duration-review'])

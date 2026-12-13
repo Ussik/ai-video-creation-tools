@@ -153,21 +153,32 @@ try {
 
   const retryProject = await setup()
   const retryOp = `page-commit-retry-${randomUUID()}`
-  const retryResponse = await inject('POST', `/api/projects/${retryProject.project.id}/script/storyboard/commit`, retryProject.body, { 'x-ai-operation-id': retryOp })
-  const retryView = view(retryOp)
-  const retryResponse2 = await inject('POST', `/api/projects/${retryProject.project.id}/script/storyboard/commit`, retryProject.body, { 'x-ai-operation-id': retryOp })
-  const retryView2 = view(retryOp)
-  record('same-operation-retry', { first: 200, second: 200, replayed: true, sameCorrelation: true, noDuplicate: true },
+  const retryBefore = writeSnapshot(retryProject.project.id)
+  let retryAfterFirst
+  const retryRun = await withProviderCounter(async () => {
+    const first = await inject('POST', `/api/projects/${retryProject.project.id}/script/storyboard/commit`, retryProject.body, { 'x-ai-operation-id': retryOp })
+    const firstView = view(retryOp)
+    retryAfterFirst = writeSnapshot(retryProject.project.id)
+    const second = await inject('POST', `/api/projects/${retryProject.project.id}/script/storyboard/commit`, retryProject.body, { 'x-ai-operation-id': retryOp })
+    const secondView = view(retryOp)
+    return { first, firstView, second, secondView }
+  })
+  const retryResponse = retryRun.result.first, retryView = retryRun.result.firstView
+  const retryResponse2 = retryRun.result.second, retryView2 = retryRun.result.secondView
+  const retryProviderCalls = retryRun.calls
+  const retryAfterSecond = writeSnapshot(retryProject.project.id)
+  record('same-operation-retry', { first: 200, second: 200, replayed: true, sameCorrelation: true, noDuplicate: true, providerCalls: 0 },
   { first: retryResponse.statusCode, second: retryResponse2.statusCode, replayed: retryResponse2.statusCode === 200 ? retryResponse2.json().replayed : null,
     sameCorrelation: retryView.resolved?.id === retryView2.resolved?.id, sameOperation: retryView.resolved?.operation_id === retryView2.resolved?.operation_id,
-    requests: one('SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', retryProject.project.id).total,
-    shots: one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total,
+    writeBefore: retryBefore, writeAfterFirst: retryAfterFirst, writeAfterSecond: retryAfterSecond, providerCalls: retryProviderCalls,
     terminal: retryView2.reconciled?.terminal?.state, confirmation: retryView2.reconciled?.confirmation, persistence: retryView2.reconciled?.persistence,
     ok: retryResponse.statusCode === 200 && retryResponse2.statusCode === 200 && retryResponse2.json().replayed === true
       && sameOperation(retryView.resolved?.id, retryView2.resolved?.id)
       && sameOperation(retryView.resolved?.operation_id, retryOp) && sameOperation(retryView2.resolved?.operation_id, retryOp)
-      && countMatches(one('SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', retryProject.project.id).total, 1)
-      && countMatches(one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total, 2) })
+      && countMatches(retryProviderCalls, 0)
+      && JSON.stringify(retryBefore) === JSON.stringify({ plans: 0, shots: 0, acceptances: 0 })
+      && countMatches(retryAfterFirst?.plans, 1) && countMatches(retryAfterFirst?.shots, 2) && countMatches(retryAfterFirst?.acceptances, 1)
+      && JSON.stringify(retryAfterFirst) === JSON.stringify(retryAfterSecond) })
 
   const failed = await setup()
   const failedOp = `page-commit-fail-${randomUUID()}`
