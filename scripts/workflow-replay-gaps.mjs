@@ -17,6 +17,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readExpectedInventory, inventoryDiff, unknownPolicyOk, businessCodeMatches } from './workflow-replay-assertions.mjs'
 
 const strict = process.argv.includes('--strict')
 const dataDir = await mkdtemp(join(tmpdir(), 'workflow-replay-contract-'))
@@ -138,39 +139,7 @@ const records = []
 // Fixed expected inventory: every scenario must either run and assert or be
 // reported as an explicit missing/not-executed record. Strict mode treats any
 // non-pass verdict, including missing, as failure.
-const expectedScenarios = [
-  'fixed-duration-review', 'fixed-duration-commit-save-only', 'fixed-duration-commit-production',
-  'fixed-duration-unrelated-error-control', 'negative-control-unrelated-422', 'negative-control-review-evidence-write',
-  'negative-control-content-overwrite', 'target-duration-credential-40', 'target-duration-credential-omitted-red',
-  'target-duration-preview-only-keeps-saved', 'no-history-legal-30', 'no-history-legal-40',
-  'saved-fixed-duration-shot-edit-production', 'reestimated-shot-duration-legal-handoff',
-  'lost-old-shot-update-and-production', 'two-scenes-missing-acceptance-409',
-  'two-separately-saved-plans-combined', 'update-candidate-omits-existing-shot', 'physically-deleted-old-shot-production',
-  'two-scenes-subset-old-signature', 'two-scenes-credential-resign-one', 'two-scenes-subset-new-single-request',
-  'reversed-scene-id-alignment', 'stale-page-confirmation', 'expired-canvas-confirmation',
-  'explicit-delete-confirmation', 'duplicate-submit-barrier', 'references-ready-zero-dispatch',
-  'visual-profile-first-write-rollback-replay', 'canvas-transaction-failure', 'canvas-receipt-loss-replay',
-  'harness-negative-controls',
-]
-function inventoryDiff(expected, actualIds) {
-  const counts = new Map()
-  for (const id of actualIds) counts.set(id, (counts.get(id) || 0) + 1)
-  return { missing: expected.filter(id => !counts.has(id)),
-    duplicates: [...counts].filter(([, count]) => count > 1).map(([id]) => id),
-    extra: [...counts.keys()].filter(id => !expected.includes(id)) }
-}
-function unknownViolations(facts, policy) {
-  const list = Array.isArray(facts) ? facts : []
-  return { unexpected: list.filter(fact => !policy.allowed.has(fact)), missing: policy.required.filter(fact => !list.includes(fact)) }
-}
-function unknownPolicyOk(facts, policy) {
-  const violations = unknownViolations(facts, policy)
-  return violations.unexpected.length === 0 && violations.missing.length === 0
-}
-function businessCodePredicate(actual, expected) {
-  return !!actual && actual.statusCode === expected.statusCode && actual.code === expected.code
-}
-
+const expectedScenarios = readExpectedInventory().gaps
 async function project(name) {
   return ok('POST', '/api/projects', { name })
 }
@@ -346,7 +315,6 @@ try {
       pass: JSON.stringify(before) !== JSON.stringify(after), details: { sceneId: sceneValue.id } }
   })
 
-  const durationPlanFixture = (sceneValue, duration) => withStoryboardDirecting({ scenes: workflowReplayStoryboardCandidate([{ ...sceneValue, duration }]) })
 
   if (hasCredentialContract) {
     await scenario('target-duration-credential-40', '携原 40 秒规划凭据时正常保存并保留目标', async () => {
@@ -811,15 +779,18 @@ try {
     const fullContext = await context(projectValue.id, [first.id, second.id])
     const fullCandidate = workflowReplayStoryboardCandidate(fullContext.scenes)
     const subset = fullCandidate.slice(0, 1)
+    const subsetContext = await context(projectValue.id, [first.id, second.id])
+    const subsetMismatch = fullCandidate.length === 2 && subset.length === 1
+    const signatureUnchanged = subsetContext.signature === fullContext.signature
     const before = stateSnapshot(projectValue.id), dispatchedBefore = dispatchSnapshot()
     const result = await commit(projectValue.id, fullContext, subset)
     const after = stateSnapshot(projectValue.id), dispatchedAfter = dispatchSnapshot()
     const body = summarizeBody(result), detail = body?.detail || '', code = body?.code
-    return { expected: '409/422 with a recognized stale-scope/missing-scene code or detail, zero persistent writes and zero dispatch; original two-scene request retained in this report',
-      actual: { status: result.statusCode, code, detail, stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
-      pass: [409, 422].includes(result.statusCode) && ['ai_source_conflict', 'storyboard_target_scenes_changed', 'ai_output_contract'].includes(code)
-        && /已更新|重新规划|缺少场次|范围|target_scenes/.test(detail) && JSON.stringify(before) === JSON.stringify(after)
-        && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
+    return { expected: '409 ai_source_conflict for a one-scene subset of a two-scene request: subsetMismatch true, signature unchanged, zero persistent writes and zero dispatch',
+      actual: { status: result.statusCode, code, detail, subsetMismatch, signatureUnchanged,
+        stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
+      pass: result.statusCode === 409 && code === 'ai_source_conflict' && subsetMismatch && signatureUnchanged
+        && JSON.stringify(before) === JSON.stringify(after) && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
       details: { originalSceneIds: fullContext.scenes.map(sceneValue => sceneValue.id), originalCandidateScenes: fullCandidate.length,
         originalSignature: fullContext.signature, subsetSceneIds: subset.map(sceneValue => sceneValue.scene_id) } }
   })
@@ -940,15 +911,18 @@ try {
     const candidate = workflowReplayStoryboardCandidate(contextValue.scenes)
     const review = seedReview(projectValue, contextValue, candidate)
     await ok('PATCH', `/api/script-scenes/${first.id}`, { action: '旧页面确认期间的并发编辑' })
+    const editedContext = await context(projectValue.id, [first.id, second.id])
+    const signatureChanged = editedContext.signature !== contextValue.signature
+    const editedSceneAction = one('SELECT action FROM script_scenes WHERE id=?', first.id)?.action === '旧页面确认期间的并发编辑'
     const before = stateSnapshot(projectValue.id), dispatchedBefore = dispatchSnapshot()
     const result = await commit(projectValue.id, contextValue, candidate, { review_id: review.reviewId })
     const after = stateSnapshot(projectValue.id), dispatchedAfter = dispatchSnapshot()
     const body = summarizeBody(result), detail = body?.detail || '', code = body?.code
-    return { expected: '409/422 with a recognized stale-page code or detail and zero persistent writes', actual: { status: result.statusCode, code, detail,
-      stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
-      pass: [409, 422].includes(result.statusCode) && ['ai_source_conflict', 'storyboard_target_source_changed', 'storyboard_candidate_changed'].includes(code)
-        && /更新|重新规划|过期|已修改/.test(detail) && JSON.stringify(before) === JSON.stringify(after)
-        && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
+    return { expected: '409 ai_source_conflict after a real scene edit: signature changed, edited action persisted, zero persistent writes',
+      actual: { status: result.statusCode, code, detail, signatureChanged, editedSceneAction,
+        stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
+      pass: result.statusCode === 409 && code === 'ai_source_conflict' && signatureChanged && editedSceneAction
+        && JSON.stringify(before) === JSON.stringify(after) && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
       details: { editedSceneId: first.id, contract: review.contract } }
   })
 
@@ -1118,9 +1092,9 @@ try {
     extraScenarioDetected: inventoryExtra.extra.includes('extra-scenario'),
     foreignUnknownRejected: !unknownPolicyOk(['storyboard_snapshot_unknown', 'provider_rejected'], harnessPolicy)
       && unknownPolicyOk(['storyboard_snapshot_unknown'], harnessPolicy),
-    wrongBusinessCodeRejected: !businessCodePredicate({ statusCode: 422, code: 'ai_source_conflict' },
+    wrongBusinessCodeRejected: !businessCodeMatches({ statusCode: 422, code: 'ai_source_conflict' },
       { statusCode: 422, code: 'storyboard_production_shot_duration_changed' }),
-    rightBusinessCodeAccepted: businessCodePredicate({ statusCode: 422, code: 'storyboard_production_shot_duration_changed' },
+    rightBusinessCodeAccepted: businessCodeMatches({ statusCode: 422, code: 'storyboard_production_shot_duration_changed' },
       { statusCode: 422, code: 'storyboard_production_shot_duration_changed' }),
   }
   record('harness-negative-controls', '测试口径自检', 'missing/duplicate/extra/foreign unknown/wrong business code are rejected by the same predicates',

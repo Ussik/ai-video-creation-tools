@@ -15,6 +15,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readExpectedInventory, inventoryDiff, unknownViolations, unknownPolicyOk, forbiddenFacts, businessCodeMatches } from './workflow-replay-assertions.mjs'
 
 const strict = process.argv.includes('--strict')
 const correlationPath = fileURLToPath(new URL('../backend/src/modules/observability/operation-correlation.ts', import.meta.url))
@@ -55,41 +56,23 @@ const ok = async (method, url, payload, headers, label) => {
 const checks = []
 // Independent fixed inventory. Strict compares this list with the actual
 // records; it is never derived from what happened to run.
-const expectedChecks = [
-  'success-receipt', 'canvas-handoff-link', 'same-operation-retry', 'failed-receipt', 'negative-controls',
-  'unknown-delivery', 'recovery-child-terminal', 'parent-success-commit-409', 'cancel-control',
-  'plan-commit-link', 'candidate-not-dispatch', 'source-delivery-classification', 'stop-operation-stage',
-  'real-plan-commit-handoff', 'source-recovery-422-real',
-]
+const expectedChecks = readExpectedInventory().correlation
 const record = (id, expected, actual) => checks.push({ id, expected, actual, verdict: actual.ok ? 'pass' : 'fail' })
 const sameOperation = (left, right) => typeof left === 'string' && left.length > 0 && left === right
-function inventoryDiff(expected, actualIds) {
-  const counts = new Map()
-  for (const id of actualIds) counts.set(id, (counts.get(id) || 0) + 1)
-  return { missing: expected.filter(id => !counts.has(id)),
-    duplicates: [...counts].filter(([, count]) => count > 1).map(([id]) => id),
-    extra: [...counts.keys()].filter(id => !expected.includes(id)) }
-}
-function unknownViolations(facts, policy) {
-  const list = Array.isArray(facts) ? facts : []
-  return { unexpected: list.filter(fact => !policy.allowed.has(fact)), missing: policy.required.filter(fact => !list.includes(fact)) }
-}
-function unknownPolicyOk(facts, policy) {
-  const violations = unknownViolations(facts, policy)
-  return violations.unexpected.length === 0 && violations.missing.length === 0
-}
-function businessCodeMatches(actual, expected) {
-  return !!actual && actual.statusCode === expected.statusCode && actual.code === expected.code
-}
 const successUnknownPolicy = {
   allowed: new Set(['structure_valid', 'storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown',
-    'environment_unknown', 'build_version_unknown', 'zero_dispatch_success']),
+    'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'trace_correlation_unknown']),
   required: ['storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown', 'environment_unknown', 'build_version_unknown'],
 }
-const failedUnknownPolicy = {
-  allowed: new Set([...successUnknownPolicy.allowed, 'request_rejected', 'write_not_committed', 'ai_source_conflict', 'trace_correlation_unknown']),
+// 7d5492c moves rejection reasons to the view's history_facts (persisted in the
+// historical_facts column). Current unknown_facts must not carry them.
+const rejectionHistoryPolicy = {
+  allowed: new Set(['request_rejected', 'ai_source_conflict', 'write_not_committed', 'cancel_confirmed', 'cancel_unconfirmed',
+    'unknown_delivery', 'provider_rejected', 'canvas_preparation_adoption_blocked', 'commit_rejected', 'late_terminal_ignored', 'ai_output_contract']),
   required: ['request_rejected', 'ai_source_conflict', 'write_not_committed'],
 }
+const forbiddenCurrent = new Set(['request_rejected', 'ai_source_conflict', 'write_not_committed', 'cancel_confirmed', 'unknown_delivery',
+  'provider_rejected', 'canvas_preparation_adoption_blocked', 'commit_rejected'])
 
 async function project(name) {
   return ok('POST', '/api/projects', { name })
@@ -108,12 +91,15 @@ async function setup() {
 function view(operationId) {
   const resolved = correlation.resolveOperationCorrelation(operationId)
   return { resolved: resolved ? { id: resolved.id, operation_id: resolved.operation_id, terminal: resolved.terminal_state, confirmation: resolved.confirmation_state,
-    persistence: resolved.persistence_state, model_dispatch: resolved.model_dispatch_count, unknown: resolved.unknown_facts } : null,
+    persistence: resolved.persistence_state, model_dispatch: resolved.model_dispatch_count, unknown: resolved.unknown_facts,
+    historical: resolved.historical_facts } : null,
     reconciled: resolved ? correlation.reconcileOperationCorrelation(resolved.id) : null }
 }
 const receipt = value => value.reconciled ? { state: value.reconciled.terminal.state, termination: value.reconciled.terminal.termination,
   confirmation: value.reconciled.confirmation, persistence: value.reconciled.persistence, model_dispatch: value.reconciled.model.dispatch_count,
-  unknown: value.reconciled.unknown_facts } : null
+  unknown: value.reconciled.unknown_facts, history: value.reconciled.history_facts } : null
+const hasTable = name => !!one("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?", name)
+const tableCount = (name, sql, ...params) => hasTable(name) ? one(sql, ...params).total : 0
 
 try {
   const success = await setup()
@@ -121,13 +107,17 @@ try {
   const successResponse = await ok('POST', `/api/projects/${success.project.id}/script/storyboard/commit`, success.body, { 'x-ai-operation-id': successOp })
   const successView = view(successOp)
   const successUnknown = unknownViolations(successView.reconciled?.unknown_facts, successUnknownPolicy)
-  record('success-receipt', { terminal: 'succeeded', termination: 'completed', confirmation: 'confirmed', persistence: 'saved', modelDispatch: 0, unknownPolicy: 'success' },
+  const successForbidden = forbiddenFacts(successView.reconciled?.unknown_facts, forbiddenCurrent)
+  const successHistoryForbidden = forbiddenFacts(successView.reconciled?.history_facts, forbiddenCurrent)
+  record('success-receipt', { terminal: 'succeeded', termination: 'completed', confirmation: 'confirmed', persistence: 'saved', modelDispatch: 0, unknownPolicy: 'success', currentForbidden: [] },
   { ok: successView.reconciled?.terminal?.state === 'succeeded' && successView.reconciled?.terminal?.termination === 'completed'
       && successView.reconciled?.confirmation === 'confirmed' && successView.reconciled?.persistence === 'saved'
       && successView.reconciled?.model?.dispatch_count === 0 && sameOperation(successView.resolved?.operation_id, successOp)
-      && successUnknown.unexpected.length === 0 && successUnknown.missing.length === 0,
+      && successUnknown.unexpected.length === 0 && successUnknown.missing.length === 0
+      && successForbidden.length === 0 && successHistoryForbidden.length === 0,
     ...receipt(successView), operation_id: successView.resolved?.operation_id, expectedOperationId: successOp,
-    unknownPolicy: successUnknown, responseShots: successResponse.shots?.length })
+    unknownPolicy: successUnknown, currentForbidden: successForbidden, historyForbidden: successHistoryForbidden,
+    responseShots: successResponse.shots?.length })
 
   const handoffOp = `page-canvas-handoff-${randomUUID()}`
   const shots = successResponse.shots || []
@@ -170,21 +160,30 @@ try {
   const failed = await setup()
   const failedOp = `page-commit-fail-${randomUUID()}`
   const failedResponse = await inject('POST', `/api/projects/${failed.project.id}/script/storyboard/commit`, { ...failed.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': failedOp })
+  const failedBody = failedResponse.statusCode === 409 ? failedResponse.json() : null
   const failedView = view(failedOp)
-  const failedUnknown = unknownViolations(failedView.reconciled?.unknown_facts, failedUnknownPolicy)
-  const failedCode = businessCodeMatches({ statusCode: failedResponse.statusCode, code: failedView.reconciled?.unknown_facts?.includes('ai_source_conflict') ? 'ai_source_conflict' : undefined },
-    { statusCode: failedResponse.statusCode, code: 'ai_source_conflict' })
-  record('failed-receipt', { status: [409, 422], terminal: 'running', termination: 'unknown', confirmation: 'unknown', persistence: 'unknown',
-    rejectedFacts: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], sameAlias: true },
-  { status: failedResponse.statusCode, ...receipt(failedView), alias: failedView.resolved?.operation_id,
-    sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), unknownPolicy: failedUnknown, businessCode: failedCode,
-    shots: one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total,
-    ok: [409, 422].includes(failedResponse.statusCode) && sameOperation(failedView.resolved?.operation_id, failedOp)
+  const failedHistory = unknownViolations(failedView.reconciled?.history_facts, rejectionHistoryPolicy)
+  const failedCurrentForbidden = forbiddenFacts(failedView.reconciled?.unknown_facts, forbiddenCurrent)
+  const failedBusinessCode = businessCodeMatches({ statusCode: failedResponse.statusCode, code: failedBody?.code },
+    { statusCode: 409, code: 'ai_source_conflict' })
+  const failedShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id)
+  const failedPlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', failed.project.id)
+  const failedAcceptances = tableCount('storyboard_plan_acceptances', 'SELECT COUNT(*) AS total FROM storyboard_plan_acceptances WHERE project_id=?', failed.project.id)
+  record('failed-receipt', { status: 409, code: 'ai_source_conflict', terminal: 'running', termination: 'unknown', confirmation: 'unknown', persistence: 'unknown',
+    rejectedHistory: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], dispatch: 0, officialWrites: 0, sameAlias: true },
+  { status: failedResponse.statusCode, bodyCode: failedBody?.code, ...receipt(failedView), alias: failedView.resolved?.operation_id,
+    sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), historyPolicy: failedHistory,
+    currentForbidden: failedCurrentForbidden, businessCode: failedBusinessCode,
+    shots: failedShots, planRequests: failedPlans, acceptances: failedAcceptances,
+    ok: failedResponse.statusCode === 409 && failedBody?.code === 'ai_source_conflict'
+      && sameOperation(failedView.resolved?.operation_id, failedOp)
       && failedView.reconciled?.terminal?.state === 'running' && failedView.reconciled?.terminal?.termination === 'unknown'
       && failedView.reconciled?.terminal?.business_success === false
       && failedView.reconciled?.confirmation === 'unknown' && failedView.reconciled?.persistence === 'unknown'
-      && failedUnknown.unexpected.length === 0 && failedUnknown.missing.length === 0
-      && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total === 0 })
+      && failedView.reconciled?.model?.dispatch_count === 0
+      && failedHistory.unexpected.length === 0 && failedHistory.missing.length === 0
+      && failedCurrentForbidden.length === 0
+      && failedShots === 0 && failedPlans === 0 && failedAcceptances === 0 })
 
   const inventoryMissing = inventoryDiff(expectedChecks, expectedChecks.filter(id => id !== 'unknown-delivery'))
   const inventoryDuplicate = inventoryDiff(expectedChecks, [...expectedChecks, 'unknown-delivery'])
@@ -307,7 +306,10 @@ try {
     const rejected = await inject('POST', `/api/projects/${ready.id}/script/source/analysis/request-recovery/prepare`,
       { analysis_id: ready.analysisId, cas_token: 'bad', client_action_id: `action-${ready.id}`, decision: 'reconcile_local' },
       { 'x-ai-operation-id': `rejected-${ready.id}` })
+    const rejectedBody = rejected.statusCode === 422 ? rejected.json() : null
     const readyChild = correlation.listOperationCorrelations(ready.id).find(item => item.parent_id === readyParent.id)
+    const childHistory = unknownViolations(readyChild?.history_facts, { allowed: rejectionHistoryPolicy.allowed, required: ['request_rejected', rejectedBody?.code || 'request_rejected'] })
+    const childCurrentForbidden = forbiddenFacts(readyChild?.unknown_facts, forbiddenCurrent)
     const readyParentView = correlation.reconcileOperationCorrelation(readyParent.id)
     const readyMeta = correlation.operationCorrelationMetadataForTrace(readyParent.id)
     db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', readyParent.id)
@@ -319,19 +321,25 @@ try {
     const rejectedRunning = await inject('POST', `/api/projects/${running.id}/script/source/analysis/request-recovery/prepare`,
       { analysis_id: running.analysisId, cas_token: 'bad', client_action_id: `action-${running.id}`, decision: 'reconcile_local' },
       { 'x-ai-operation-id': `rejected-running-${running.id}` })
+    const rejectedRunningBody = rejectedRunning.statusCode === 422 ? rejectedRunning.json() : null
     const runningBefore = correlation.reconcileOperationCorrelation(runningParent.id)
     db.prepare("UPDATE analysis_runs SET status='ready' WHERE id=?").run(running.analysisId)
     const runningAfter = correlation.reconcileOperationCorrelation(runningParent.id)
     record('source-recovery-422-real', { rejected: 422, child: 'failed', parentBefore: 'succeeded', parentRestart: 'succeeded', runningBefore: 'running', runningAfter: 'succeeded' },
     { ok: rejected.statusCode === 422 && rejectedRunning.statusCode === 422
+        && rejectedBody?.code === 'ai_output_contract' && rejectedRunningBody?.code === 'ai_output_contract'
         && readyChild?.terminal?.state === 'failed' && readyChild?.terminal?.business_success === false
-        && readyParentView?.terminal?.state === 'succeeded' && readyMeta?.terminal_state === 'succeeded'
-        && readyRestart?.terminal?.state === 'succeeded'
+        && childHistory.missing.length === 0 && childHistory.unexpected.length === 0 && childCurrentForbidden.length === 0
+        && readyParentView?.terminal?.state === 'succeeded' && forbiddenFacts(readyParentView?.unknown_facts, forbiddenCurrent).length === 0
+        && readyMeta?.terminal_state === 'succeeded' && readyRestart?.terminal?.state === 'succeeded'
         && runningBefore?.terminal?.state === 'running' && runningAfter?.terminal?.state === 'succeeded'
         && runningAfter?.terminal?.business_success === true,
-      rejected: rejected.statusCode, rejectedRunning: rejectedRunning.statusCode,
+      rejected: rejected.statusCode, rejectedBodyCode: rejectedBody?.code, rejectedRunning: rejectedRunning.statusCode,
+      rejectedRunningBodyCode: rejectedRunningBody?.code,
       child: readyChild?.terminal?.state, childSuccess: readyChild?.terminal?.business_success,
-      parentBefore: readyParentView?.terminal?.state, parentExport: readyMeta?.terminal_state, parentRestart: readyRestart?.terminal?.state,
+      childHistory, childCurrentForbidden,
+      parentBefore: readyParentView?.terminal?.state, parentCurrentForbidden: forbiddenFacts(readyParentView?.unknown_facts, forbiddenCurrent),
+      parentExport: readyMeta?.terminal_state, parentRestart: readyRestart?.terminal?.state,
       runningBefore: runningBefore?.terminal?.state, runningAfter: runningAfter?.terminal?.state,
       runningSuccess: runningAfter?.terminal?.business_success })
   }
@@ -452,21 +460,35 @@ try {
     correlation.recordOperationOutcome(preparedOp.id, { terminalState: 'succeeded' })
     const action = () => correlation.listOperationCorrelations(commitProject)
       .filter(item => item.parent_id === preparedOp.id && item.id.includes(':canvas-commit:'))[0]
+    const actionHistoryPolicy = { allowed: new Set([...rejectionHistoryPolicy.allowed, 'commit_action']), required: ['commit_rejected', 'canvas_preparation_adoption_blocked'] }
     try {
-      await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature, fail: '409' } })
+      const blockedResponse = await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature, fail: '409' } })
+      const blockedBody = blockedResponse.json()
       const blocked = action(), parentBlocked = correlation.reconcileOperationCorrelation(preparedOp.id)
-      await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature } })
+      const blockedHistory = unknownViolations(blocked?.history_facts, actionHistoryPolicy)
+      const blockedCurrentForbidden = forbiddenFacts(blocked?.unknown_facts, forbiddenCurrent)
+      const confirmedResponse = await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature } })
       const confirmed = action()
-      await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature, fail: '409' } })
+      const confirmedCurrentForbidden = forbiddenFacts(confirmed?.unknown_facts, forbiddenCurrent)
+      const repeatResponse = await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature, fail: '409' } })
       const afterRepeat = action(), parentAfter = correlation.reconcileOperationCorrelation(preparedOp.id)
-      record('parent-success-commit-409', { blocked: 'unknown', blockedFact: 'canvas_preparation_adoption_blocked', parentBefore: 'succeeded', confirmed: 'succeeded', confirmedWrite: 'saved', repeat: 'succeeded', parentAfter: 'succeeded' },
-      { ok: blocked?.terminal?.state === 'unknown' && (blocked?.unknown_facts || []).includes('canvas_preparation_adoption_blocked')
-          && parentBlocked?.terminal?.state === 'succeeded' && confirmed?.terminal?.state === 'succeeded'
-          && confirmed?.confirmation === 'confirmed' && confirmed?.persistence === 'saved'
-          && afterRepeat?.terminal?.state === 'succeeded' && parentAfter?.terminal?.state === 'succeeded',
-        blocked: blocked?.terminal?.state, blockedFact: (blocked?.unknown_facts || []).includes('canvas_preparation_adoption_blocked'),
-        parentBefore: parentBlocked?.terminal?.state, confirmed: confirmed?.terminal?.state, confirmedWrite: confirmed?.persistence,
-        repeat: afterRepeat?.terminal?.state, parentAfter: parentAfter?.terminal?.state })
+      const repeatCurrentForbidden = forbiddenFacts(afterRepeat?.unknown_facts, forbiddenCurrent)
+      record('parent-success-commit-409', { blockedStatus: 409, blockedCode: 'canvas_preparation_adoption_blocked', blockedTerminal: 'unknown',
+        history: ['commit_rejected', 'canvas_preparation_adoption_blocked'], currentForbidden: [], parent: 'succeeded',
+        successStatus: 200, confirmed: 'succeeded', confirmedWrite: 'saved', repeat: 'succeeded' },
+      { ok: blockedResponse.statusCode === 409 && blockedBody?.code === 'canvas_preparation_adoption_blocked'
+          && blocked?.terminal?.state === 'unknown' && blockedHistory.missing.length === 0 && blockedHistory.unexpected.length === 0
+          && blockedCurrentForbidden.length === 0 && parentBlocked?.terminal?.state === 'succeeded'
+          && confirmedResponse.statusCode === 200 && confirmed?.terminal?.state === 'succeeded'
+          && confirmed?.confirmation === 'confirmed' && confirmed?.persistence === 'saved' && confirmedCurrentForbidden.length === 0
+          && repeatResponse.statusCode === 409 && afterRepeat?.terminal?.state === 'succeeded'
+          && afterRepeat?.confirmation === 'confirmed' && afterRepeat?.persistence === 'saved'
+          && repeatCurrentForbidden.length === 0 && parentAfter?.terminal?.state === 'succeeded',
+        blockedStatus: blockedResponse.statusCode, blockedCode: blockedBody?.code, blocked: blocked?.terminal?.state,
+        blockedHistory, blockedCurrentForbidden, parentBefore: parentBlocked?.terminal?.state,
+        confirmed: confirmed?.terminal?.state, confirmedWrite: confirmed?.persistence, confirmedCurrentForbidden,
+        repeatStatus: repeatResponse.statusCode, repeat: afterRepeat?.terminal?.state, repeatWrite: afterRepeat?.persistence,
+        repeatCurrentForbidden, parentAfter: parentAfter?.terminal?.state })
     } finally { await commitApp.close() }
 
     // 4. Cancel controls: a confirmed cancel is cancelled and not successful;
