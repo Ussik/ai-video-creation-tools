@@ -1525,7 +1525,12 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       }
       stage.sort((a, b) => priority(b) - priority(a))
     }
-    const settled = await settleBounded(stage, reconciling ? 1 : concurrency, signal,
+    const scope = state.story_run_scope
+    const runnable = scope ? stage.filter(task => {
+      const saved = checkpoint.tasks.find(item => item.key === task.key)
+      return saved?.result !== undefined || scope.keys.includes(task.key)
+    }) : stage
+    const settled = await settleBounded(runnable, reconciling ? 1 : concurrency, signal,
       task => completeTask(task, tasks.findIndex(item => item.key === task.key)), continueAfterFailure)
     // Do not close the parent budget while a dispatched sibling is still
     // saving its result. Undispatched tasks remain untouched for continuation.
@@ -1535,10 +1540,12 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     if (failed && state.analysis_mode !== 'extract') throw failed.reason
     if (failed) extractGap = extractGap ?? failed.reason
     // Scheduling order may differ in a local replay; merge in contract order.
+    const settledByKey = new Map(runnable.map((task, index) => [task.key, settled[index]]))
     for (const task of tasks.slice(start, end)) {
-      const result = settled[stage.findIndex(item => item.key === task.key)]
+      const result = settledByKey.get(task.key)
       if (result?.status === 'fulfilled') results.push(result.value)
-      else if (extractGap) results.push(undefined as unknown as Result)
+      else if (result?.status === 'rejected' && extractGap) results.push(undefined as unknown as Result)
+      else results.push(undefined as unknown as Result)
     }
   }
   // Overview and the first full-source discovery do not depend on each other.
@@ -1559,7 +1566,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
         }
       }
       persist()
-      const independent = tasks.slice(2).filter(task => ['timeline', 'threads', 'uncertainties'].includes(task.kind))
+      const independent = tasks.slice(2).filter(task => ['timeline', 'threads', 'uncertainties'].includes(task.kind) &&
+        (!state.story_run_scope || state.story_run_scope.keys.includes(task.key)))
       await settleBounded(independent, concurrency, signal,
         task => completeTask(task, tasks.findIndex(item => item.key === task.key)), continueAfterFailure)
     }

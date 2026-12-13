@@ -34,18 +34,12 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
   // eligible for the automatic continuation those payloads describe.
   const blocked = truncation.recovery === 'blocked' || truncation.recovery === undefined && truncation.body !== 'partial'
   const needsConfirmation = truncation.recovery === 'confirm'
-  const estimate = truncation.expected_requests
-    ? truncation.expected_requests.max === 0 ? '没有需要补读的缺口。'
-      : `本轮预计最多 ${truncation.expected_requests.max} 次请求${truncation.expected_requests.min < truncation.expected_requests.max
-        ? `（下限 ${truncation.expected_requests.min} 次）` : ''}${truncation.remaining_requests
-        ? `；完成后仍有约 ${truncation.remaining_requests} 次补读需再次继续` : ''}`
-    : '预计新增请求次数暂无法确定。'
   return <>
     <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
     <p>{blocked
       ? '不会自动补发；请核对原单或明确开始新的请求。'
-      : needsConfirmation ? `需明确确认后按已核对缺口补缺；${estimate}`
-        : `可继续补缺；${estimate}`}</p>
+      : needsConfirmation ? '需明确确认后按已核对缺口补缺。'
+        : '可继续补缺，已校验内容会复用。'}</p>
     {!!truncation.retained_items?.length && <List size="xs" spacing={2} className="sd-analysis-retained-items">
       {truncation.retained_items.map((item, index) => <List.Item key={`${item.label}:${index}`}>
         <strong>{item.label}：</strong>{item.preview}
@@ -90,6 +84,7 @@ function SourceQualitySummary({ analysis }: { analysis: ScriptSourceAnalysis }) 
 
 type ConfirmationScope = { analysis_id?: string; source_updated_at: string; retry_analysis_id?: string
   retry_items: Array<{ key: string; label: string; scope_label?: string }>
+  deferred_items: Array<{ key: string; label: string; scope_label?: string }>
   gap_items: Array<{ key: string; label: string; gaps: string[]; expected?: { min: number; max: number }; remaining?: number }>
   gap_confirmations: Array<{ task_key: string; token: string; round: number }> }
 export type SourceQualityRoundStart = { quality_scope?: NonNullable<NonNullable<ScriptSourceAnalysis['quality_summary']>['confirmation_scope']>; confirm_new_quality_round?: true; reset_extraction_recovery?: true; retry_analysis_id?: string
@@ -228,6 +223,8 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       analysis_id: analysis?.id, source_updated_at: source.updated_at,
       ...(canRetry && analysis?.id ? { retry_analysis_id: analysis.id } : {}),
       retry_items: (saved?.pending || []).filter(item => retryable.has(item.key)).map(item => ({ key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}) })),
+      deferred_items: (saved?.pending || []).filter(item => item.status === 'pending' && !retryable.has(item.key) &&
+        !confirmBatch.some(batch => batch.key === item.key)).map(item => ({ key: item.key, label: item.label, ...(item.scope_label ? { scope_label: item.scope_label } : {}) })),
       gap_items: confirmBatch.map(item => ({ key: item.key, label: item.label, gaps: item.truncation?.gaps || [],
         ...(item.truncation?.expected_requests ? { expected: item.truncation.expected_requests } : {}),
         ...(item.truncation?.remaining_requests !== undefined ? { remaining: item.truncation.remaining_requests } : {}) })),
@@ -407,8 +404,8 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         <h4>本次确认范围</h4>
         {!!localRecoverable.length && <p>本地可恢复：{localRecoverable.map(item => item.label).join('、')}</p>}
         {!!confirmationScope.retry_items.length && <p>普通重试：{confirmationScope.retry_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}</p>}
-        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}，预计 ${item.expected?.min === item.expected?.max
-          ? item.expected?.min : `${item.expected?.min}–${item.expected?.max}`} 次${item.remaining ? `，余 ${item.remaining} 次需下次确认` : ''}`).join('；')}</p>}
+        {!!confirmationScope.deferred_items.length && <p>本次暂不执行：{confirmationScope.deferred_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}（刷新后可继续，不会随本次确认派发）。</p>}
+        {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}`).join('；')}</p>}
         {!!deferredConfirm.length && <p>本批后仍待确认：{deferredConfirm.length} 项（刷新后可确认下一批，不会自动继续）。</p>}
         {!!stillBlocked.length && <p>仍待核实或受阻：{stillBlocked.map(item => item.label).join('、')}（不自动重发）。</p>}
         <p>本批只授权以上 {confirmationScope.gap_items.length} 项缺口，最多 32 项；取消不会新增调用。</p>

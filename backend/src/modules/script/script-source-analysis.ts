@@ -1411,6 +1411,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         total_chunks: compatiblePrevious?.total_chunks || 0,
         sections: compatiblePrevious?.sections || [], error: null, failure: undefined, updated_at: now() }
     delete state.execution_scope
+    if (!request.resetExtractionRecovery && !request.checkpointRetryId) delete state.story_run_scope
     state.analysis_generation = analysisGeneration
     if (selection) state.text_generation_options = selection
     else delete state.text_generation_options
@@ -1482,17 +1483,21 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
         // receives a new bounded correction request before dependent tasks run.
+        const scopedSelection = selectedKeys || gapKeys
         for (const task of state.story_work?.tasks || []) {
-          // A gap-only confirmation must not disturb other work units that
-          // already have a saved answer awaiting local validation.
-          if (gapOnly && !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
-          if (state.story_retry_by_task && !previous.story_retry_by_task) task.retry_round = previous.automatic_recovery_round
+          // Anything outside this confirmation's displayed scope stays exactly
+          // as it was: no retry round, no cleared answer, no new allowance.
+          if (scopedSelection && !selectedKeys?.includes(task.key) && !gapKeys.includes(task.key)) {
+            delete task.gap_authorization; continue
+          }
+          const retrySelected = !!selectedKeys?.includes(task.key)
+          if (state.story_retry_by_task && !previous.story_retry_by_task && retrySelected) task.retry_round = previous.automatic_recovery_round
           if (task.result !== undefined) continue
           const fact = sourceStoryTaskResponseFact(task)
           if (fact.truncated || fact.response === 'unknown_response') continue
           if (task.key.startsWith('fact_') && !selectedKeys) continue
           if (selectedKeys && !selectedKeys.includes(task.key)) continue
-          if (state.story_retry_by_task) task.retry_round = state.automatic_recovery_round
+          if (state.story_retry_by_task && retrySelected) task.retry_round = state.automatic_recovery_round
           if (selectedKeys && /^(threads|uncertainties):/.test(task.key)) task.scoped_retry = true
           if (selectedKeys) task.evidence_selection_retry = sourceEvidenceSelectionRetry(state, task) ?? task.evidence_selection_retry
           task.retry_history = [...(task.retry_history || []), {
@@ -1505,6 +1510,8 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
           delete task.recovery
           delete task.execution
         }
+        if (scopedSelection) state.story_run_scope = { keys: [...new Set([...(selectedKeys || []), ...gapKeys])], round: state.automatic_recovery_round }
+        else delete state.story_run_scope
       } else state.automatic_recovery = structuredClone(previous.automatic_recovery)
     }
     if (request.extractionOnly) { state.analysis_mode = 'extract'; state.position_index = sourcePositionIndex(document.content)

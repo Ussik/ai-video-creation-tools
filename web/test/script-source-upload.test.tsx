@@ -803,14 +803,14 @@ test('truncation details distinguish retained body, recovery availability and bo
     const detail = (key: string) => [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes(key))!
     const overview = detail('全剧概览与结局')
     assert.match(overview.textContent!, /达到输出上限；原始返回保留部分正文，已保留 2 项已验证成果，待补结局/)
-    assert.match(overview.textContent!, /可继续补缺；本轮预计最多 1 次请求；完成后仍有约 1 次补读需再次继续/)
+    assert.match(overview.textContent!, /可继续补缺，已校验内容会复用。/)
     assert.match(overview.textContent!, /全剧摘要：钟声引发调查。/)
     const timeline = detail('事件与因果')
     assert.match(timeline.textContent!, /原始返回为空/)
-    assert.match(timeline.textContent!, /需明确确认后按已核对缺口补缺；本轮预计最多 2 次请求/)
+    assert.match(timeline.textContent!, /需明确确认后按已核对缺口补缺。/)
     const unknown = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('原始返回保留部分正文') && item.textContent?.includes('待补剩余章节'))!
     assert.match(unknown.textContent!, /未记录输出上限原因；原始返回保留部分正文，待补剩余章节/)
-    assert.match(unknown.textContent!, /可继续补缺；预计新增请求次数暂无法确定/)
+    assert.match(unknown.textContent!, /可继续补缺，已校验内容会复用。/)
     const missing = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('原始返回正文未保存'))!
     assert.match(missing.textContent!, /不会自动补发/)
     const threads = detail('伏笔与回收')
@@ -850,13 +850,15 @@ test('a mixed retryable lane and pending gap shows and sends the same combined s
         { key: 'timeline:0', label: '事件与因果', status: 'pending', execution: 'failed', failure_code: 'model_json_syntax' },
         { key: 'overview', label: '全剧概览与结局', status: 'truncated', truncation: { reason: 'max_output_tokens', body: 'empty',
           retained_count: 0, gaps: ['结局'], recovery: 'confirm', expected_requests: { min: 1, max: 1 }, confirmation: { token: 'a'.repeat(64), round: 2 } } },
+        { key: 'threads:0', label: '伏笔与回收', status: 'pending' },
       ] } }
   try {
     await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
       starting={false} unavailable={false} pollError={false} onStart={value => { starts++; payload = value }} /></MantineProvider>))
     await act(() => button('继续未完成项').click())
     assert.match(container.textContent!, /普通重试：事件与因果/)
-    assert.match(container.textContent!, /全剧概览与结局（补结局），预计 1 次/)
+    assert.match(container.textContent!, /全剧概览与结局（补结局）/)
+    assert.match(container.textContent!, /本次暂不执行：伏笔与回收/)
     await act(() => button('暂不继续').click())
     assert.equal(starts, 0)
     await act(() => button('继续未完成项').click())

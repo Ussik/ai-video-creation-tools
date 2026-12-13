@@ -134,9 +134,9 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
   assert.equal(publicRead.statusCode, 200)
   assert.equal('execution_scope' in publicRead.json(), false, 'internal execution policy stays private')
   const completed = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
-  assert.equal(completed.status, 'ready')
-  assert.equal(completed.story?.summary, '钟声引发调查。')
-  assert.deepEqual(completed.story?.ending, { summary: '众人回家。', section_ids: [3] })
+  const completedOverview = completed.story_work?.tasks?.find((task: { key: string }) => task.key === 'overview')
+  assert.equal(completedOverview?.result?.summary, '钟声引发调查。')
+  assert.deepEqual(completedOverview?.result?.ending, { summary: '众人回家。', section_ids: [3] })
 })
 
 test('a second explicit confirmation after a re-truncated ending sends exactly one new ending', async () => {
@@ -283,6 +283,7 @@ test('a gap-only confirmation preserves a saved sibling answer for local validat
   }, new AbortController().signal, undefined, 1000, source)))
   assert.ok(crashed)
   crashed.status = 'failed'; crashed.error = 'saved timeline awaiting local validation'
+  crashed.automatic_recovery_round = 2; delete crashed.story_retry_by_task
   crashed.automatic_recovery = { version: 1, max_requests: 3, max_task_requests: 1, max_reserved_chars: 1000, requests: [] }
   const timeline = crashed.story_work!.tasks.find(task => task.key === 'timeline:0')!
   assert.ok(timeline.output_candidate?.checkpoint.raw)
@@ -313,4 +314,61 @@ test('a gap-only confirmation preserves a saved sibling answer for local validat
   const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
   const afterTimeline = after.story_work?.tasks?.find((task: { key: string }) => task.key === 'timeline:0')
   assert.ok(afterTimeline?.result !== undefined || afterTimeline?.output_candidate?.checkpoint?.raw, 'saved bytes are preserved')
+})
+
+test('a combined retry and gap confirmation executes only the displayed keys', async () => {
+  const id = newId(), stamp = now(), { sections, source } = manuscript()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, 'combined scope routes', stamp, stamp)
+  db.prepare('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)').run(id, source.filename, source.content, stamp)
+  const state: ScriptSourceAnalysis = { id: newId(), source_version: scriptSourceVersion(source), model_id: 'fixture',
+    configuration_hash: sourceAnalysisConfigurationHash(configuration), status: 'running', phase: 'synthesis', analysis_mode: 'extract',
+    completed_chunks: 1, total_chunks: 1, pipeline_version: sourceAnalysisPipelineVersion, error: null, updated_at: stamp,
+    sections, story_work: { input_hash: 'pending', tasks: [] } }
+  let crashed: ScriptSourceAnalysis | undefined
+  await assert.rejects(withUnrestrictedScriptExecution(() => synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind === 'overview') throw new TextOutputLimitError('', 'max_output_tokens', { output_tokens: 8192, reasoning_tokens: 8192 }, 8192)
+    return JSON.stringify(reply(part))
+  }, () => {
+    const timeline = state.story_work?.tasks.find(task => task.key === 'timeline:0')
+    if (!crashed && timeline?.output_candidate?.checkpoint.raw) { crashed = structuredClone(state); throw new Error('simulated crash') }
+  }, new AbortController().signal, undefined, 1000, source)))
+  assert.ok(crashed)
+  crashed.status = 'failed'; crashed.error = 'saved timeline'; crashed.automatic_recovery_round = 2
+  delete crashed.story_retry_by_task
+  crashed.automatic_recovery = { version: 1, max_requests: 3, max_task_requests: 1, max_reserved_chars: 1000, requests: [] }
+  const characters = crashed.story_work!.tasks.find(task => task.key === 'characters:0')!
+  delete characters.result; delete characters.output_candidate
+  characters.execution = { status: 'failed' }
+  characters.failure = { code: 'model_json_syntax', message: 'fixture retryable characters' }
+  for (const key of ['threads:0', 'uncertainties:0']) {
+    const task = crashed.story_work!.tasks.find(item => item.key === key)!
+    delete task.output_candidate; delete task.failure; delete task.execution
+  }
+  const savedTimeline = crashed.story_work!.tasks.find(task => task.key === 'timeline:0')!
+  assert.ok(savedTimeline.output_candidate?.checkpoint.raw)
+  db.prepare('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)')
+    .run(id, crashed.id, crashed.source_version, crashed.status, JSON.stringify(crashed), stamp)
+  const read = await app.inject({ method: 'GET', url: `/api/projects/${id}/script/source/analysis` })
+  assert.deepEqual(read.json().story_progress.retryable_keys, ['characters:0'])
+  const confirmations = await confirmationPayload(id)
+  calls = []
+  provider = defaultProvider
+  const started = await app.inject({ method: 'POST', url: `/api/projects/${id}/script/source/analysis`, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, retry_analysis_id: crashed.id,
+    gap_confirmations: confirmations } })
+  assert.equal(started.statusCode, 200, started.body)
+  for (let i = 0; i < 200; i++) {
+    const current = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+    if (!['queued', 'running'].includes(current.status)) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.ok(calls.includes('characters'))
+  assert.ok(calls.some(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)))
+  assert.equal(calls.includes('timeline'), false, 'saved timeline is not re-purchased')
+  assert.equal(calls.includes('threads'), false, 'unlisted threads are not dispatched')
+  assert.equal(calls.includes('uncertainties'), false, 'unlisted uncertainties are not dispatched')
+  const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+  const afterTimeline = after.story_work?.tasks?.find((task: { key: string }) => task.key === 'timeline:0')
+  assert.ok(afterTimeline?.output_candidate?.checkpoint?.raw || afterTimeline?.result !== undefined)
 })

@@ -147,6 +147,8 @@ export type ScriptSourceAnalysis = {
   recovery_progress?: { attempts: number; completed_responses: number; max_requests: number }
   map_page_transfers?: Array<{ page: number; from_offset: number; original_boundary: number; boundary: number; next_end: number; candidate: unknown }>
   analysis_mode?: 'extract'
+  /** Internal per-run work-unit scope; never public and never a new allowance. */
+  story_run_scope?: { keys: string[]; round: number }
   /** Internal execution budget policy; never used to grant a new attempt. */
   execution_scope?: 'unrestricted-script' | 'restricted-step'
   position_index?: SourcePositionIndex
