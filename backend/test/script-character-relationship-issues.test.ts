@@ -35,6 +35,32 @@ test('table rows and bullets are checked from their actual pair text', () => {
     'free prose without a locatable entry is not invented into an edge')
 })
 
-test('a missing biography does not invent endpoint conflicts; the missing-column guard handles it', () => {
-  assert.deepEqual(relationshipEndpointIssues(undefined, '## 林舟与王五\n关系。'), [])
+test('a missing biography leaves every parsed endpoint explicitly unverified', () => {
+  const issues = relationshipEndpointIssues(undefined, '## 林舟与王五\n关系。')
+  assert.deepEqual(issues.map(issue => issue.category), ['relationship_endpoint_unverified', 'relationship_endpoint_unverified'])
+  assert.match(issues.map(issue => issue.message).join(' '), /缺少人物小传/)
+})
+
+test('a 和 inside a name is not treated as the edge separator when the real separator resolves both endpoints', () => {
+  const content = '## 阿和\n修复师，保管钥匙。\n\n## 林舟\n返乡记者。'
+  assert.deepEqual(relationshipEndpointIssues(content, '## 阿和与林舟\n第1集建立信任。'), [])
+})
+
+test('numbered biographies and bold aliases build the same endpoint index', () => {
+  const content = '1. **林舟**：返乡记者。\n**别名**：阿舟、林哥\n\n2. **阿禾**：修复师。'
+  assert.deepEqual(relationshipEndpointIssues(content, '## 阿舟与阿禾\n两人互相试探。'), [])
+  assert.equal(relationshipEndpointIssues(content, '## 林哥与王五\n两人争执。').length, 1)
+})
+
+test('dash, paragraph and two-column table entries are checked instead of silently accepted', () => {
+  assert.equal(relationshipEndpointIssues(biography, '## 林舟—王五\n两人争执。')[0]!.category, 'relationship_endpoint_unverified')
+  assert.equal(relationshipEndpointIssues(biography, '林舟与王五：第2集强行加入。')[0]!.category, 'relationship_endpoint_unverified')
+  assert.equal(relationshipEndpointIssues(biography, '| 林舟 | 王五 |')[0]!.category, 'relationship_endpoint_unverified')
+})
+
+test('a known character heading without a second endpoint is reported as missing, not skipped', () => {
+  const issues = relationshipEndpointIssues(biography, '## 林舟\n独自调查旧宅。')
+  assert.equal(issues.length, 1)
+  assert.equal(issues[0]!.category, 'relationship_endpoint_missing')
+  assert.match(issues[0]!.message, /双方端点/)
 })

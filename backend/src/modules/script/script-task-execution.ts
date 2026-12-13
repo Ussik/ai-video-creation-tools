@@ -229,7 +229,7 @@ function columnDraft(request: Request, artifact: WorkflowDraft['artifacts'][numb
 }
 
 function splitStageResponse(request: Request, allowed: readonly StageArtifactType[], value: { artifacts: unknown[]; scenes: unknown[] },
-  preservedTypes: readonly StageArtifactType[] = []) {
+  preservedTypes: readonly StageArtifactType[], enforceDependencies: boolean) {
   const artifacts: WorkflowDraft['artifacts'] = []
   const seen = new Set<string>()
   const issues: ColumnContractIssue[] = [], blockingIssues: ColumnContractIssue[] = [], surplus: unknown[] = []
@@ -264,7 +264,11 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
   })
   const parsedScenes = parseEpisodeScenes(request.stage === 'episode' ? value.scenes : [])
   const parsedTypes = artifacts.map(item => item.artifact_type)
-  const usable = usableColumnArtifacts(allowed, parsedTypes, preservedTypes)
+  // An initial design envelope is one authored batch: keep every valid column
+  // even if a sibling was absent, and name only the absent sibling. A targeted
+  // supplement still refuses to adopt a dependent whose requested upstream was
+  // not returned.
+  const usable = enforceDependencies ? usableColumnArtifacts(allowed, parsedTypes, preservedTypes) : new Set(parsedTypes)
   const usableArtifacts = artifacts.filter(item => usable.has(item.artifact_type))
   // A missing upstream column freezes only its dependents. Those dependents are
   // retained in the original envelope but are not published as usable columns.
@@ -429,7 +433,8 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       })
     }, value => stageResponseSchema.parse(value))
     const duration = scoped.checkpoint.steps['stage-draft']?.duration_ms
-    const split = splitStageResponse(options.request, requested, envelope, preserved.map(item => item.artifact_type))
+    const split = splitStageResponse(options.request, requested, envelope, preserved.map(item => item.artifact_type),
+      options.request.operation === 'supplement')
     archiveSurplusColumns(options, split.surplus)
     const artifacts = types.flatMap(type => {
       const produced = split.artifacts.find(item => item.artifact_type === type)
@@ -440,7 +445,8 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       // When no column can be used because its upstream is absent, still retain
       // the validated prose as an explicitly stale candidate so either character
       // column (for example relationships without the biography) is recoverable.
-      const retained = split.artifacts.length ? split.artifacts : split.parsedArtifacts
+      const retained = split.artifacts.length ? split.artifacts
+        : options.request.operation === 'supplement' ? [] : split.parsedArtifacts
       const partialDraft = options.request.stage === 'episode' ? undefined : (retained.length
         ? workflowDraftSchema.parse({ ...options.request, artifacts: retained, scenes: [] })
         : undefined)

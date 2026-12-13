@@ -12,6 +12,7 @@ import type { Model, PlannedScene, PlannedShot, PlannedShotCreationResult, Proje
 import { scriptArtifactLabels, scriptStageArtifacts, scriptStageForArtifact, type StageArtifactType, type ScriptStage } from '@video-studio/shared/script/script-stage-content'
 import { workflowProgress } from '@video-studio/shared/script/script-stage-access'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
+import { blockingColumnIssues } from '@video-studio/shared/script/script-column-draft'
 import './script-editor.css'
 import StoryboardPlanner from '../storyboard/StoryboardPlanner'
 import { useSharedModelSelection } from '../models/useSharedModelSelection'
@@ -295,7 +296,7 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   const columnMissing = columnDraft?.missing_artifacts || []
   const columnStale = columnDraft?.stale_artifacts || []
   const columnIssues = columnDraft?.column_issues || []
-  const columnIssueBlocked = columnIssues.some(issue => issue.category.startsWith('relationship_endpoint_'))
+  const columnIssueBlocked = blockingColumnIssues(columnIssues).length > 0
   const columnSourceConflict = Boolean(columnDraft?.source_conflict)
   const columnEditsDirty = Object.entries(columnEdits).some(([key, content]) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
   const columnById = (key: string) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)

@@ -61,10 +61,12 @@ export function columnDraftDependencies(projectId: string, carrier: ColumnDraftC
     for (const dependency of scriptColumnDependencyTypes(stage, doc.artifact_type)) {
       if (!required.has(dependency)) continue
       const value = content.get(dependency)
-      // A required endpoint that did not exist at generation time cannot be
-      // silently accepted once it appears: the recorded sentinel makes this
-      // candidate stale and forces a targeted re-supplement.
-      recorded[dependency] = value === undefined ? 'missing-dependency' : fingerprint(value)
+      // Missing initial values are not the same as a known upstream version
+      // later changing. For relationship endpoints, however, a relation
+      // generated without its biography must not silently become valid when a
+      // biography later appears: keep an explicit sentinel for that edge.
+      if (value !== undefined) recorded[dependency] = fingerprint(value)
+      else if (doc.artifact_type === 'relationships' && dependency === 'characters') recorded[dependency] = 'missing-dependency'
     }
     dependencies[doc.artifact_type] = recorded
   }
@@ -92,6 +94,10 @@ export function staleColumnArtifacts(projectId: string, carrier: ColumnDraftCarr
 }
 
 export function relationshipColumnIssues(projectId: string, carrier: ColumnDraftCarrier): ColumnContractIssue[] {
+  // Only a draft that actually contains relationship prose has relationship
+  // intent. Saved relationships in the project must not block an unrelated
+  // outline/location/prop draft.
+  if (!carrier.documents.some(doc => doc.artifact_type === 'relationships')) return []
   const content = effectiveColumnContent(projectId, carrier)
   return relationshipEndpointIssues(content.get('characters'), content.get('relationships'))
 }

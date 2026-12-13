@@ -13,6 +13,7 @@ import { documentChangePreview, editedToolDraft } from './script-tools'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, type EpisodeSceneIssue, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import { scriptArtifactLabels } from '@video-studio/shared/script/script-stage-content'
+import { blockingColumnIssues } from '@video-studio/shared/script/script-column-draft'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
@@ -158,7 +159,7 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
   const columnMissing = draft.tool_draft?.column_draft?.missing || []
   const columnStale = draft.tool_draft?.column_draft?.stale || []
   const columnIssues = [...(draft.tool_draft?.column_draft?.issues || []), ...(draft.tool_draft?.column_draft?.relationship_issues || [])]
-  const relationshipBlocked = columnIssues.some(issue => issue.category.startsWith('relationship_endpoint_'))
+  const relationshipBlocked = blockingColumnIssues(columnIssues).length > 0
   const columnGap = columnMissing.length > 0 || columnStale.length > 0 || relationshipBlocked
   const resources = draft.resource_changes || draft.tool_draft?.resource_changes || []
   const issues = draft.scene_issues ?? draft.tool_draft?.workflow?.scene_issues

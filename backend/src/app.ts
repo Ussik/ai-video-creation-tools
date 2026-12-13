@@ -1537,8 +1537,26 @@ function partialStageFailure(error: unknown): PartialStageFailure | undefined {
 
 function boundCandidateContext(data: DirectorInput): ScriptToolDraft['bound_context'] {
   const messages = data.messages.filter(message => message.role === 'user' || message.role === 'assistant')
-    .slice(-8).map(message => ({ role: message.role, text: message.text.slice(0, 20_000) }))
+    .map(message => ({ role: message.role, text: message.text }))
   return messages.length ? { ...(data.conversation_id ? { conversation_id: data.conversation_id } : {}), messages } : undefined
+}
+
+function replayCandidateContext(bound: ScriptToolDraft['bound_context'], instruction: string) {
+  const messages = (bound?.messages || []).map(message => ({ ...message }))
+  if (!messages.length || messages.at(-1)?.role !== 'user' || messages.at(-1)?.text !== instruction) {
+    if (messages.length >= 32) {
+      const lastUser = messages.map((message, index) => message.role === 'user' ? index : -1).filter(index => index >= 0).at(-1)
+      if (lastUser === undefined) throw Object.assign(new Error('作者上下文已达上限且没有可合并的创作者消息；请先在导演对话中精简后重新补齐'), {
+        statusCode: 422, code: 'column_context_budget_exceeded' })
+      messages[lastUser] = { ...messages[lastUser]!, text: `${messages[lastUser]!.text}\n\n【本次补齐】${instruction}` }
+    } else messages.push({ role: 'user', text: instruction })
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(messages.map(message => message.text)), 'utf8')
+  if (messages.length > 32 || bytes > 250_000) {
+    throw Object.assign(new Error('作者上下文超出本轮可用预算；已保留候选和手改，请先在导演对话中精简或重新生成后再补齐'), {
+      statusCode: 422, code: 'column_context_budget_exceeded', context_bytes: bytes, context_messages: messages.length })
+  }
+  return messages
 }
 
 /** Turn an incomplete stage response into the normal editable candidate draft:
@@ -1642,9 +1660,8 @@ async function supplementColumnDraft(project: Project, data: DirectorInput, mode
     const fallback = boundCandidateContext(data)
     const boundContext = leased.bound_context?.messages.length ? leased.bound_context : fallback
     const instruction = data.messages.at(-1)?.text?.trim() || '只补齐当前候选缺少或依赖已过期的栏目，保留并绑定我已修改的候选正文。'
-    const replay = boundContext?.messages.length ? [...boundContext.messages] : []
-    if (!replay.length || replay.at(-1)?.role !== 'user' || replay.at(-1)?.text !== instruction) replay.push({ role: 'user', text: instruction })
-    const supplemented = { ...data, workflow, use_tools: false, messages: replay.slice(-32),
+    const replay = replayCandidateContext(boundContext, instruction)
+    const supplemented = { ...data, workflow, use_tools: false, messages: replay,
       conversation_id: boundContext?.conversation_id || data.conversation_id }
     return await directStageDirectorChat(project, supplemented, model, provider, send, signal, activity, undefined, styleSync,
       generationAttemptId, resumeCheckpoint, { draft: leased, version: leased.version, requested, preserved,

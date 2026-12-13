@@ -127,13 +127,11 @@ test('a stage envelope that omits a column keeps the usable columns, names the g
   assert.equal(partial.statusCode, 200, partial.body)
   const value = partial.json()
   assert.equal(calls, 1, 'a missing column does not start another pass over the stage')
-  assert.deepEqual(value.tool_draft.documents.map((doc: any) => doc.artifact_type), ['outline', 'synopsis', 'structure'],
-    'only the columns whose dependencies are satisfied remain usable')
-  assert.deepEqual(value.tool_draft.column_draft.missing, ['world', 'hooks', 'foreshadowing', 'reversals', 'constraints', 'episode_outline'])
+  assert.equal(value.tool_draft.documents.length, 8, 'every valid column in the authored batch remains usable')
+  assert.deepEqual(value.tool_draft.column_draft.missing, ['world'], 'only the absent column is named as a gap')
   const progress = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
-  assert.equal(progress.documents.length, 3, 'usable columns are recoverable after refresh')
-  assert.ok(progress.missing_artifacts.includes('world'))
-  assert.ok(progress.missing_artifacts.includes('constraints'), 'a gap freezes its dependents instead of the whole stage')
+  assert.equal(progress.documents.length, 8, 'usable columns are recoverable after refresh')
+  assert.deepEqual(progress.missing_artifacts, ['world'], 'the initial batch keeps its authored siblings and only names world as missing')
   assert.deepEqual(f.formal(), before, 'a partial stage cannot change accepted data')
 })
 

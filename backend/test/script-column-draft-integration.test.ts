@@ -159,7 +159,7 @@ test('a relationships-only response is retained, names the missing biography, an
 
 test('eight of nine outline columns are retained and a supplement requests only the ninth before one confirmation', async t => {
   const f = await fixture(), calls: StageArtifactType[][] = []
-  const missing: StageArtifactType = 'episode_outline', complete = scriptStageArtifacts.outline.filter(type => type !== missing)
+  const missing: StageArtifactType = 'world'
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
     const body = JSON.parse(String(init?.body)), types = wireTypes(body)
     calls.push(types)
@@ -171,6 +171,7 @@ test('eight of nine outline columns are retained and a supplement requests only 
   const value = generated.json()
   assert.equal(value.tool_draft.documents.length, 8)
   assert.deepEqual(value.tool_draft.column_draft.missing, [missing])
+  assert.equal(value.tool_draft.column_draft.stale.length, 0, 'a missing initial sibling does not invalidate the authored batch')
   const progress = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
   assert.equal(progress.documents.length, 8)
   assert.deepEqual(progress.missing_artifacts, [missing])
@@ -384,8 +385,14 @@ test('an unknown relationship endpoint blocks adoption until the user supplies t
   assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0, 'invalid edge cannot be partially adopted')
 
   const revisedBio = `${bio.content}\n\n## 王五\n第2集出现的旧宅看守。`
-  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+  const bioOnly = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
     { version: draft.version, documents: [{ id: 'characters:0', content: revisedBio }] })
+  const stale = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: bioOnly.version, approved: true } })
+  assert.equal(stale.statusCode, 409, 'adding a biography does not retroactively validate the old relationship')
+  assert.equal(JSON.parse(stale.body).code, 'column_dependency_changed')
+  const revisedRelationship = '## 林舟与阿禾\n第1集由钥匙建立信任。\n\n## 林舟与王五\n第2集王五作为旧宅看守加入，关系已按小传核对。'
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: bioOnly.version, documents: [{ id: 'relationships:0', content: revisedRelationship }] })
   await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: edited.version, approved: true })
   const accepted = stageDocuments(f, ['characters', 'relationships'])
   assert.equal(accepted.find(doc => doc.artifact_type === 'characters')!.content, revisedBio)
@@ -509,4 +516,165 @@ test('a changed saved dependency or draft version is re-verified before a supple
   assert.equal(calls.length, beforeCalls, 'a changed saved column prevents the next paid request')
   const reopened = await api('GET', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`)
   assert.ok(reopened.documents.some((doc: any) => doc.artifact_type === 'synopsis'))
+})
+
+test('a relationship generated before its biography stays stale when the supplement returns only the biography', async t => {
+  const f = await fixture(), calls: StageArtifactType[][] = []
+  await f.seedCharactersPrerequisite()
+  const oldRelationship = artifact('relationships', '## 林舟与许宁\n旧关系：在还没有小传时生成。')
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    calls.push(types)
+    if (calls.length === 1) return response(types, [oldRelationship])
+    if (calls.length === 2) return response(types, [artifact('characters', '## 林舟\n调查记者。\n\n## 许宁\n修复师。')])
+    return response(types, [artifact('relationships', '## 林舟与许宁\n新关系：基于当前小传重新生成。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  assert.deepEqual(draft.column_draft.missing, ['characters'])
+  assert.deepEqual(draft.column_draft.stale, ['relationships'])
+
+  const partial = await f.supplement(draft)
+  assert.equal(partial.statusCode, 200, partial.body)
+  const afterBio = partial.json().tool_draft
+  assert.deepEqual(calls.at(-1)!.sort(), ['characters', 'relationships'])
+  assert.deepEqual(afterBio.column_draft.missing, [])
+  assert.deepEqual(afterBio.column_draft.stale, ['relationships'], 'the unreturned old relationship must stay stale')
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${afterBio.id}/commit`, payload: { version: afterBio.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'column_dependency_changed')
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
+
+  const repaired = await f.supplement(afterBio)
+  assert.equal(repaired.statusCode, 200, repaired.body)
+  assert.deepEqual(calls.at(-1), ['relationships'], 'the next step requests only the stale relationship')
+  const done = repaired.json().tool_draft
+  assert.deepEqual(done.column_draft.stale, [])
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${done.id}/commit`, { version: done.version, approved: true })
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 2)
+  assert.match(stageDocuments(f, ['characters', 'relationships']).find(doc => doc.artifact_type === 'relationships')!.content, /新关系/)
+})
+
+test('a complete character draft becomes column-aware so editing the biography only supplements the relationship', async t => {
+  const f = await fixture(), calls: StageArtifactType[][] = [], prompts: string[] = []
+  await f.seedCharactersPrerequisite()
+  const bio = artifact('characters', '## 林舟\n返乡记者。\n\n## 阿禾\n修复师。')
+  const relationship = artifact('relationships', '## 林舟与阿禾\n第1集由钥匙建立信任。')
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body)), types = wireTypes(body)
+    calls.push(types); prompts.push(JSON.stringify(body))
+    if (calls.length === 1) return response(types, [bio, relationship])
+    return response(types, [artifact('relationships', '## 林舟与阿禾\n新关系：基于改后小传。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.ok(draft.column_draft, 'a complete first draft still tracks per-column evidence')
+  const editedBio = '## 林舟\n调查记者，旧宅继承人。\n\n## 阿禾\n修复师，共同守护钥匙。'
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: 'characters:0', content: editedBio }] })
+  assert.deepEqual(edited.column_draft.stale, ['relationships'], 'editing the biography expires its old relationship')
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: edited.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  const supplemented = await f.supplement(edited)
+  assert.equal(supplemented.statusCode, 200, supplemented.body)
+  assert.deepEqual(calls.at(-1), ['relationships'], 'only the relationship is re-requested')
+  assert.ok(prompts.at(-1)!.includes('调查记者'), 'the supplement is bound to the edited biography')
+  const done = supplemented.json().tool_draft
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${done.id}/commit`, { version: done.version, approved: true })
+  assert.match(stageDocuments(f, ['characters', 'relationships']).find(doc => doc.artifact_type === 'relationships')!.content, /新关系/)
+})
+
+test('an unrelated outline draft is not locked by pre-existing invalid relationship prose', async t => {
+  const f = await fixture()
+  await api('PUT', `/api/projects/${f.project.id}/script/artifacts`, { artifacts: [
+    { artifact_type: 'characters', title: '旧人物', content: '## 林舟\n返乡记者。', episode_number: 0, status: 'ready' },
+    { artifact_type: 'relationships', title: '旧关系', content: '## 林舟与王五\n没有小传的旧关系。', episode_number: 0, status: 'ready' },
+  ] })
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    return response(types, types.map(type => artifact(type)))
+  })
+  const generated = await f.chat({ stage: 'outline', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.deepEqual(draft.column_draft.relationship_issues ?? [], [], 'the outline draft has no relationship intent')
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: draft.version, approved: true })
+  assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 9)
+  assert.match(stageDocuments(f, ['relationships'])[0]!.content, /没有小传的旧关系/, 'the unrelated saved relationship is untouched')
+})
+
+test('all author messages and a long first requirement survive the supplement replay instead of a last-N truncation', async t => {
+  const f = await fixture(), prompts: string[] = []
+  await f.seedCharactersPrerequisite()
+  const longRequirement = `AUTHOR_REQ_LONG_11：只写人物小传，保留旧宅线索。${'甲'.repeat(22_000)}END_OF_LONG_REQUIREMENT`
+  const messages = [
+    { role: 'user' as const, text: longRequirement },
+    ...Array.from({ length: 8 }, (_, index) => ({ role: index % 2 ? 'assistant' as const : 'user' as const, text: `无关讨论 ${index + 1}` })),
+    { role: 'user' as const, text: '现在按上面的唯一要求生成人物小传，先预览。' },
+  ]
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body)), types = wireTypes(body)
+    prompts.push(JSON.stringify(body))
+    if (types.length === 2) return response(types, [artifact('characters', 'LONG_BIO：林舟是旧宅继承人。')])
+    return response(types, [artifact('relationships', 'LONG_REL：林舟与阿禾共同守护旧宅。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' }, true, messages)
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.equal(draft.bound_context.messages.length, 10, 'the full visible author context is retained')
+  const supplemented = await f.supplement(draft)
+  assert.equal(supplemented.statusCode, 200, supplemented.body)
+  const prompt = prompts.at(-1)!
+  assert.ok(prompt.includes('AUTHOR_REQ_LONG_11'))
+  assert.ok(prompt.includes('END_OF_LONG_REQUIREMENT'), 'the complete long requirement is replayed, not truncated at 20k')
+  assert.deepEqual(wireTypes(JSON.parse(prompt)), ['relationships'])
+})
+
+test('a supplement whose bound author context exceeds the usable budget is refused before dispatch', async t => {
+  const f = await fixture(), calls: string[] = []
+  await f.seedCharactersPrerequisite()
+  const big = 'b'.repeat(10_100)
+  const messages = Array.from({ length: 25 }, (_, index) => ({ role: index % 2 ? 'assistant' as const : 'user' as const, text: `${index}:` + big }))
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body))
+    calls.push(JSON.stringify(body))
+    return response(wireTypes(body), [artifact('characters', 'BUDGET_BIO：林舟。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' }, true, messages)
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  const before = calls.length
+  const refused = await f.supplement(draft)
+  assert.equal(refused.statusCode, 422, refused.body)
+  assert.equal(JSON.parse(refused.body).code, 'column_context_budget_exceeded')
+  assert.equal(calls.length, before, 'an over-budget context never dispatches')
+  assert.ok(one('SELECT payload FROM script_tool_drafts WHERE id=?', draft.id), 'the candidate and its hand edits are retained')
+})
+
+test('every outline column position can be the single missing column while the other eight remain valid', async t => {
+  let activeMissing: StageArtifactType = 'outline', lastTypes: StageArtifactType[] = []
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body)), types = wireTypes(body)
+    lastTypes = types
+    const generated = types.length === 1 ? types : types.filter(type => type !== activeMissing)
+    return response(types, generated.map(type => artifact(type)))
+  })
+  for (const missing of scriptStageArtifacts.outline) {
+    const f = await fixture()
+    activeMissing = missing
+    const generated = await f.chat({ stage: 'outline', intent: 'stage_design' })
+    assert.equal(generated.statusCode, 200, generated.body)
+    const draft = generated.json().tool_draft
+    assert.equal(draft.documents.length, 8, `missing ${missing} keeps the other eight`)
+    assert.deepEqual(draft.column_draft.missing, [missing])
+    assert.deepEqual(draft.column_draft.stale, [], `missing ${missing} is an absent initial value, not a changed upstream version`)
+    const supplemented = await f.supplement(draft)
+    assert.equal(supplemented.statusCode, 200, supplemented.body)
+    assert.deepEqual(lastTypes, [missing], `only ${missing} is requested`)
+    const done = supplemented.json().tool_draft
+    assert.deepEqual(done.column_draft.missing, [])
+    await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${done.id}/commit`, { version: done.version, approved: true })
+    assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 9)
+  }
 })

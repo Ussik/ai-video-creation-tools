@@ -5,9 +5,9 @@ import { stageOperationError, type StageOperation } from '@video-studio/shared/s
 import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
-import { scriptArtifactLabels, scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
+import { scriptArtifactLabels, scriptStageArtifacts, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
 import { blockingColumnIssues, type ColumnContractIssue, type ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
-import { buildColumnDraftState, columnDraftMissing, columnDraftRequested, relationshipColumnIssues, staleColumnArtifacts } from './script-column-drafts.js'
+import { buildColumnDraftState, columnDraftDependencies, columnDraftMissing, columnDraftRequested, relationshipColumnIssues, staleColumnArtifacts } from './script-column-drafts.js'
 import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, normalizeEpisodeSceneText, type SceneIdentityCandidate, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
@@ -341,8 +341,21 @@ export function mergeColumnDraft(projectId: string, id: string, expected: string
   draft.workflow = workflowDraftSchema.parse({ ...(draft.workflow || { stage: 'outline', episode_number: 0 }), artifact_types: requested,
     artifacts: draft.documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })), scenes: [] })
   const issue_history = [...(draft.column_draft.issue_history || []), ...(draft.column_draft.issues || [])]
-  draft.column_draft = { ...buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
-    { requested, issues }), ...(issue_history.length ? { issue_history } : {}) }
+  const previousDependencies = draft.column_draft.dependencies || {}
+  const generated = new Set(artifacts.map(artifact => artifact.artifact_type))
+  const built = buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
+    { requested, issues })
+  // Merge only refreshes evidence for columns actually returned in this run.
+  // An unreturned relationship keeps its original missing-dependency sentinel
+  // and stale status; a later biography must not make it valid by accident.
+  const dependencies = { ...built.dependencies }
+  for (const [type, recorded] of Object.entries(previousDependencies)) {
+    if (!generated.has(type as StageArtifactType)) dependencies[type as StageArtifactType] = recorded
+  }
+  const withDependencies = { ...built, dependencies,
+    stale: staleColumnArtifacts(projectId, { documents: draft.documents, workflow: draft.workflow,
+      column_draft: { ...built, dependencies } }) }
+  draft.column_draft = { ...withDependencies, ...(issue_history.length ? { issue_history } : {}) }
   draft.impacts = documentDraftImpacts(projectId, saved, draft.documents, [])
   return persistDraft(projectId, draft, expected)
 }
@@ -401,6 +414,20 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
     if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && (doc.content !== doc.original_content || savedToolDocuments(projectId).find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
   }
   if (draft.column_draft) {
+    const editedTypes = new Set(input.documents.map(item => draft.documents.find(doc => doc.id === item.id)?.artifact_type).filter(Boolean))
+    const fresh = columnDraftDependencies(projectId, { documents: draft.documents, workflow: draft.workflow })
+    const dependencies = { ...draft.column_draft.dependencies }
+    // A biography edit must expire its relationship: that edge was derived from
+    // the old person facts. Other manual document edits are current authoring
+    // evidence for the batch and refresh all tracked fingerprints so an
+    // unrelated preview correction does not lock the stage.
+    const onlyBiographyChanged = draft.workflow?.operation !== 'regenerate'
+      && editedTypes.has('characters') && !editedTypes.has('relationships')
+    for (const type of onlyBiographyChanged ? editedTypes : Object.keys(fresh)) {
+      if (!type) continue
+      dependencies[type as StageArtifactType] = fresh[type as StageArtifactType] || {}
+    }
+    draft.column_draft.dependencies = dependencies
     const check = columnDraftCheck(projectId, draft)!
     draft.column_draft.missing = check.missing
     draft.column_draft.stale = check.stale
@@ -707,7 +734,8 @@ export function commitToolDraft(projectId: string, id: string, expected: string,
     const source = effectiveScriptSource(projectId)
     if (draft.source_version !== (source ? scriptDocumentVersion(source) : null)) problem('原剧本来源已变化，草稿仍保留，正式文档未修改；请结合当前原稿重新生成并核对后保存', 409)
     if (draft.source_update && draft.source_update.base_version !== draft.source_version) problem('文稿修订与草稿依据的原稿版本不一致，草稿仍保留；请重新生成并核对后保存', 409)
-    const relationshipIssues = relationshipColumnIssues(projectId, { documents: draft.documents, workflow: draft.workflow })
+    const relationshipIssues = draft.documents.some(doc => doc.artifact_type === 'relationships')
+      ? relationshipColumnIssues(projectId, { documents: draft.documents, workflow: draft.workflow }) : []
     const blocked = blockingColumnIssues(relationshipIssues)
     if (blocked.length) {
       throw Object.assign(new Error(`人物关系端点未通过依据校验：${blocked.map(issue => issue.message).join('；')}`), {
@@ -1558,9 +1586,20 @@ export function documentTools(context: ToolsContext) {
           await context.validateCreation?.(data, regenerating ? [] : stageDocuments.filter((doc): doc is ToolDocument => !!doc))
           context.signal?.throwIfAborted()
           const documents = data.artifacts.map((doc, index) => ({ ...doc, id: stageDocuments[index]?.id || `${doc.artifact_type}:${data.episode_number}`, episode_number: data.episode_number, version: stageDocuments[index]?.version || '', original_content: stageDocuments[index]?.content || '', replacements: regenerating && stageDocuments[index] ? [{ find: stageDocuments[index]!.content, replace: doc.content, reason: '创作者明确要求重新设计此阶段' }] : [] }))
+                  const requestedColumns = data.stage === 'episode' ? []
+            : context.operation === 'supplement' ? [...scriptStageArtifacts[data.stage]]
+              : [...(context.taskContract?.artifact_types || data.artifact_types || scriptStageArtifacts[data.stage])]
+          const columnState = data.stage === 'episode' ? undefined
+            : buildColumnDraftState(projectId, { documents, workflow: data }, { requested: requestedColumns })
+          const boundContext = context.messages.length
+            ? { ...(context.conversationId ? { conversation_id: context.conversationId } : {}),
+              messages: context.messages.map(message => ({ role: message.role, text: message.text })) }
+            : undefined
           const draft: ScriptToolDraft = { id: newId(), version: newId(), kind: 'create', source_version: sourceVersion, summary: `${data.stage === 'episode' ? `第 ${data.episode_number} 集` : data.artifacts[0]!.title}${regenerating ? '重新设计' : ''}草稿`, status: 'pending', workflow: data,
             ...(identityReview.length ? { identity_review: identityReview } : {}),
-            ...(data.stage === 'episode' ? { scene_version: episodeSceneVersion(snapshot, data.episode_number) } : {}), documents }
+            ...(data.stage === 'episode' ? { scene_version: episodeSceneVersion(snapshot, data.episode_number) } : {}),
+            ...(columnState ? { column_draft: columnState } : {}),
+            ...(boundContext?.messages.length ? { bound_context: boundContext } : {}), documents }
           if (regenerating) draft.impacts = documentDraftImpacts(projectId, docs(), documents, draftSceneIds(draft))
           resultDraft = persistDraft(projectId, draft)
           return { draft_id: resultDraft.id, version: resultDraft.version, status: 'pending', saved: false }
