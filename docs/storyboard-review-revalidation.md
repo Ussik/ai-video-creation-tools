@@ -35,10 +35,11 @@
 - 旧方案每个场次的镜头 ID。
 - 每个场次的来源指纹和来源版本签名。
 - 目标视频模型签名。
+- 规划或复核文本模型与供应商配置的 SHA-256 签名（只存签名，不存原始配置或密钥）。
 
 提交与“只保存后加入画布”都按这个目标复验，而不是把候选自己的镜头时长总和当成目标。候选内容、来源、选场、旧镜或目标时长变化后，旧凭据失效，接口返回 409。
 
-`needs_work` 永远不能通过 `save_only` 或以无结论状态旁路；手工修改后原凭据不再匹配。
+`needs_work` 永远不能通过 `save_only` 或以无结论状态旁路；手工修改后原凭据不再匹配。未保存的旧凭据在文本模型或供应商配置变化后失效，返回 `storyboard_model_changed`，草稿仍可编辑并重新复查；已保存分镜保留提交时的验收记录，后续模型配置变化不会把历史成果改判为未保存草稿。
 
 ## 时长与选场的边界
 
@@ -65,14 +66,16 @@ plan_acceptance?: {
 ```
 
 - `verified`：已按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration` 可直接用于画布侧判断。
-- `legacy_unverified`：历史分镜没有目标凭据，按当前有效镜头继续；画布不得把这种结果改称“已复核通过”。这是旧项目仍可打开的明确兼容状态。
-- 失败时接口返回 409，`code` 可能是 `storyboard_candidate_changed`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_*`；画布不应重试写图或交接。
+- `legacy_unverified`：历史分镜没有新凭据和验收记录，按当前有效镜头继续；画布不得把这种结果改称“已复核通过”。这是旧项目仍可打开的明确兼容状态。
+- 新流程保存过同选场凭据但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。
+- 失败时接口返回 409，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_*`；画布不应重试写图或交接。
 
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
 
 ## 兼容与边界
 
 - 旧分镜结果、旧预览和旧任务在读取时会把旧代码记录的“规则通过”改写为 `not_reviewed`，不再显示为模型复核通过。
-- 旧的分镜复核凭据仍可用于兼容保存；新规划会签发绑定目标的新凭据。
+- 旧的分镜复核凭据仍可用于兼容保存；旧凭据表升级时补 `model_signature` 空值并按显式历史路径处理，新凭据始终写入模型签名。
+- 新规划会签发绑定目标、模型和供应商配置的新凭据；缺少凭据、目标或模型变化会给出可处理原因，不写入镜头或验收记录。
 - `target_duration` 未记录的历史方案无法重建固定总时长，按明确的兼容路径处理。
 - 原始剪辑、旧素材、有效幂等重放、合法的一秒归整和不调用模型的编辑操作保持不变。

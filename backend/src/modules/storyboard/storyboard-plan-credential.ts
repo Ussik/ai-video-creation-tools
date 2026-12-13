@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { db, now, one, run } from '../../infrastructure/database/db.js'
 import type { StoryboardProductionJudgment } from '@video-studio/shared/storyboard/storyboard-planning-types'
+import { reviewModelSignature } from '../generation/candidate-review-evidence.js'
 import { storyboardValueSignature } from './storyboard-review-scope.js'
 
 /** The finished-draft review is optional. These values never mean that a model
@@ -36,6 +37,8 @@ export type StoryboardCredentialRecord = {
   status: StoryboardCredentialStatus
   report: unknown
   model_id: string
+  /** SHA-256 of the planning/review text model and provider configuration. */
+  model_signature: string
   created_at: string
 }
 export type StoryboardPlanAcceptance = {
@@ -125,7 +128,7 @@ function initialize() {
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     candidate_signature TEXT NOT NULL, source_signature TEXT NOT NULL, target_signature TEXT NOT NULL,
     target TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, report TEXT NOT NULL, model_id TEXT NOT NULL,
-    created_at TEXT NOT NULL);
+    model_signature TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS idx_storyboard_plan_credentials_candidate
     ON storyboard_plan_credentials(project_id, candidate_signature, target_signature);
   CREATE TABLE IF NOT EXISTS storyboard_plan_acceptances (
@@ -134,9 +137,16 @@ function initialize() {
     UNIQUE(project_id, acceptance_key));
   CREATE INDEX IF NOT EXISTS idx_storyboard_plan_acceptances_project
     ON storyboard_plan_acceptances(project_id, created_at);`)
+  // Databases created by the first credential version have no model binding.
+  // Add the hashed signature column; existing rows stay empty and are handled
+  // as explicit legacy history on read.
+  const columns = db.pragma('table_info(storyboard_plan_credentials)') as Array<{ name: string }>
+  if (!columns.some(column => column.name === 'model_signature')) {
+    db.exec("ALTER TABLE storyboard_plan_credentials ADD COLUMN model_signature TEXT NOT NULL DEFAULT ''")
+  }
 }
 function parseCredential(row: { id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
-  target: string; kind: string; status: string; report: string; model_id: string; created_at: string }): StoryboardCredentialRecord | undefined {
+  target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; created_at: string }): StoryboardCredentialRecord | undefined {
   if (!storyboardCredentialStatuses.includes(row.status as StoryboardCredentialStatus) || !['draft', 'independent'].includes(row.kind)) return undefined
   try {
     const target = JSON.parse(row.target) as StoryboardPlanTarget
@@ -144,7 +154,7 @@ function parseCredential(row: { id: string; project_id: string; candidate_signat
     return { credential_id: row.id, project_id: row.project_id, candidate_signature: row.candidate_signature,
       source_signature: row.source_signature, target_signature: row.target_signature, target,
       kind: row.kind as StoryboardCredentialKind, status: row.status as StoryboardCredentialStatus,
-      report: JSON.parse(row.report) as unknown, model_id: row.model_id, created_at: row.created_at }
+      report: JSON.parse(row.report) as unknown, model_id: row.model_id, model_signature: row.model_signature, created_at: row.created_at }
   } catch { return undefined }
 }
 
@@ -156,28 +166,29 @@ export function retainStoryboardCredential(input: {
 }) {
   initialize()
   const contentSignature = storyboardValueSignature(input.candidate), targetSignature = storyboardTargetSignature(input.target)
-  const createdAt = now(), id = randomUUID()
+  const modelSignature = reviewModelSignature(input.modelId), createdAt = now(), id = randomUUID()
   const existing = one<{ id: string }>(`SELECT id FROM storyboard_plan_credentials
-    WHERE project_id=? AND candidate_signature=? AND target_signature=? AND kind=? AND status=? AND report=? AND model_id=?
+    WHERE project_id=? AND candidate_signature=? AND target_signature=? AND kind=? AND status=? AND report=? AND model_id=? AND model_signature=?
     ORDER BY created_at DESC`, input.projectId, contentSignature, targetSignature, input.kind, input.status,
-  JSON.stringify(input.report), input.modelId)
+  JSON.stringify(input.report), input.modelId, modelSignature)
   if (existing) {
     const parsed = findStoryboardCredential(input.projectId, existing.id)
     if (parsed) return parsed
   }
   run(`INSERT INTO storyboard_plan_credentials
-    (id, project_id, candidate_signature, source_signature, target_signature, target, kind, status, report, model_id, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, input.projectId, contentSignature, input.target.source_signature,
-  targetSignature, JSON.stringify(input.target), input.kind, input.status, JSON.stringify(input.report), input.modelId, createdAt)
+    (id, project_id, candidate_signature, source_signature, target_signature, target, kind, status, report, model_id, model_signature, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, input.projectId, contentSignature, input.target.source_signature,
+  targetSignature, JSON.stringify(input.target), input.kind, input.status, JSON.stringify(input.report), input.modelId, modelSignature, createdAt)
   return { credential_id: id, project_id: input.projectId, candidate_signature: contentSignature,
     source_signature: input.target.source_signature, target_signature: targetSignature, target: input.target,
-    kind: input.kind, status: input.status, report: input.report, model_id: input.modelId, created_at: createdAt }
+    kind: input.kind, status: input.status, report: input.report, model_id: input.modelId,
+    model_signature: modelSignature, created_at: createdAt }
 }
 
 export function findStoryboardCredential(projectId: string, credentialId: string): StoryboardCredentialRecord | undefined {
   initialize()
   const row = one<{ id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
-    target: string; kind: string; status: string; report: string; model_id: string; created_at: string }>(
+    target: string; kind: string; status: string; report: string; model_id: string; model_signature: string; created_at: string }>(
     'SELECT * FROM storyboard_plan_credentials WHERE id=? AND project_id=?', credentialId, projectId)
   return row ? parseCredential(row) : undefined
 }
@@ -194,6 +205,12 @@ export function readStoryboardCredential(input: {
   if (credential.candidate_signature !== storyboardValueSignature(input.candidate)) {
     problem('当前草稿已修改，原复核记录不再适用，请重新复查后保存。', 'storyboard_candidate_changed')
   }
+  // Match the existing candidate-review-evidence rule: the exact text model
+  // and provider configuration that produced this credential must still be in
+  // effect. Only the signature is stored, never the raw provider settings.
+  if (credential.model_signature && credential.model_signature !== reviewModelSignature(credential.model_id)) {
+    problem('分镜使用的文本模型或供应商配置已变更，请重新规划或复查当前草稿后保存。', 'storyboard_model_changed')
+  }
   const difference = storyboardTargetDifference(credential.target, input.target)
   if (difference) problem(difference.message, difference.code)
   const accepted = input.accepted || ['not_reviewed', 'passed', 'warnings']
@@ -203,6 +220,20 @@ export function readStoryboardCredential(input: {
       : '当前草稿尚未获得可用的复核结论，请先复查当前草稿。', 'storyboard_review_not_accepted')
   }
   return credential
+}
+
+/** A credential for the same scene scope proves this project used the new
+ * target-bound flow, so a missing acceptance is not historical data. */
+export function hasStoryboardCredentialForSceneScope(projectId: string, sceneIds: string[]): boolean {
+  initialize()
+  const wanted = sorted(sceneIds).join(',')
+  const rows = db.prepare('SELECT target FROM storyboard_plan_credentials WHERE project_id=?').all(projectId) as Array<{ target: string }>
+  return rows.some(row => {
+    try {
+      const target = JSON.parse(row.target) as { scene_ids?: unknown }
+      return Array.isArray(target.scene_ids) && sorted(target.scene_ids as string[]).join(',') === wanted
+    } catch { return false }
+  })
 }
 
 /** Legacy planning results recorded a rule pass as a model review. Never show

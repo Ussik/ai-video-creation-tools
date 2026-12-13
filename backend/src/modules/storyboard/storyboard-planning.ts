@@ -44,7 +44,7 @@ import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext 
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
-import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, normalizeLegacyStoryboardReview,
+import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, hasStoryboardCredentialForSceneScope, normalizeLegacyStoryboardReview,
   readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
   storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
@@ -1126,6 +1126,10 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // explicit legacy state, never a fresh pass.
       const shotIds = state.shots.map(shot => shot.id)
       const acceptance = findStoryboardPlanAcceptance({ projectId: id, sceneIds: input.scene_ids, shotIds, designId: input.design_id ?? null })
+      if (!acceptance && hasStoryboardCredentialForSceneScope(id, input.scene_ids)) {
+        throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
+          { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
+      }
       const production: StoryboardProductionJudgment = acceptance
         ? assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids, shotIds,
           sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),

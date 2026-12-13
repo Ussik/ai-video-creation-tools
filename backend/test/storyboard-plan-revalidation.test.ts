@@ -99,6 +99,18 @@ function structuralReply(value: unknown, prompt: string) {
     return [key, selected]
   })) }
 }
+function seedTextModel() {
+  const timestamp = new Date().toISOString()
+  run("INSERT INTO providers (id,name,adapter,base_url,created_at) VALUES (?,?,?,?,?)",
+    'provider-model', '模型供应商', 'http', 'https://model.invalid/v1', timestamp)
+  run("INSERT INTO models (id,provider_id,name,remote_id,modality,protocol,settings,enabled) VALUES (?,?,?,?,?,?,?,?)",
+    'mock-text', 'provider-model', '文本模型', 'mock-remote', 'text', 'chat_completions', '{}', 1)
+}
+function seedVideoModel() {
+  run("INSERT INTO models (id,provider_id,name,remote_id,modality,protocol,settings,enabled) VALUES (?,?,?,?,?,?,?,?)",
+    'video-model', 'provider-model', '视频模型', 'video-remote', 'video', 'responses',
+    JSON.stringify({ supported_modes: ['text'], duration_options: [5, 10] }), 1)
+}
 function draftScenes(result: { scenes: Array<Record<string, unknown>> }) {
   return result.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
 }
@@ -193,9 +205,13 @@ test('save-only then existing production is revalidated against the original tar
   run('UPDATE shots SET deleted_at=NULL WHERE id=?', shots[1]!.id)
   const repeated = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
   assert.equal(repeated.plan_acceptance.status, 'verified')
-  // Historical projects have no acceptance row. They remain usable, but the
-  // response explicitly says that the original target was not verified.
+  // A new plan with a credential but no acceptance is not old history.
   run('DELETE FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  const missing = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
+  assert.match(missing.message, /缺少原始目标验收记录/)
+  // Only when both the acceptance and the new credential are absent does the
+  // project follow the explicit historical path.
+  run('DELETE FROM storyboard_plan_credentials WHERE project_id=?', f.project.id)
   const legacy = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
   assert.equal(legacy.plan_acceptance.status, 'legacy_unverified')
   assert.match(legacy.plan_acceptance.reason, /历史分镜/)
@@ -383,4 +399,73 @@ test('a legal exact allocation persists 8 seconds while a manual 5+4 shift canno
   assert.equal(handoff.plan_acceptance.shot_ids.length, 2)
   assert.deepEqual(handoff.shots.map((item: { duration: number }) => item.duration), [4, 4])
   assert.deepEqual(handoff.shots.map((item: { source_scene_id: string }) => item.source_scene_id), [f.scene.id, f.scene.id])
+})
+
+test('changing the text model or provider invalidates credentials without losing the editable draft', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan(), scenes = draftScenes(planned)
+  const legacy = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: scenes,
+    source: planned.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const independent = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes })
+  assert.equal(independent.status, 'passed')
+  const callsBefore = f.calls.length
+  run("UPDATE models SET settings=? WHERE id='mock-text'", JSON.stringify({ temperature: 0.7 }))
+  const draftBlocked = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes }, 409)
+  assert.match(draftBlocked.message, /文本模型|供应商配置/)
+  const reviewBlocked = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: independent.review_id, mode: planned.mode, instructions: planned.instructions, scenes }, 409)
+  assert.match(reviewBlocked.message, /文本模型|供应商配置/)
+  const legacyBlocked = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: legacy.review_id, mode: planned.mode, instructions: planned.instructions, scenes }, 409)
+  assert.match(legacyBlocked.message, /模型配置一致|复查/)
+  const missing = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    mode: planned.mode, instructions: planned.instructions, scenes }, 409)
+  assert.match(missing.message, /复核记录|复查/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  assert.equal(all('SELECT acceptance_id FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id).length, 0)
+  assert.equal(f.calls.length, callsBefore, 'stale credentials do not dispatch another model request')
+
+  // Restoring the original configuration makes the editable draft reviewable
+  // and saveable again; the saved plan remains usable after later config edits.
+  run("UPDATE models SET settings='{}' WHERE id='mock-text'")
+  const reviewedAgain = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes })
+  assert.equal(reviewedAgain.status, 'passed')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: reviewedAgain.review_id, mode: planned.mode, instructions: planned.instructions, scenes })
+  assert.equal(saved.created_shots, 2)
+  await f.prepareReferences()
+  run("UPDATE providers SET base_url=? WHERE id='provider-model'", 'https://changed.invalid/v1')
+  const handoff = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(handoff.plan_acceptance.status, 'verified', 'saved historical work keeps its recorded target')
+  assert.equal(handoff.plan_acceptance.review_status, 'passed')
+  assert.equal(handoff.shots.length, 2)
+})
+
+test('changing the target video model constraint invalidates the original planning target', async t => {
+  seedTextModel(); seedVideoModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id IN ('mock-text','video-model')")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan({ target_video_model_id: 'video-model' })
+  assert.equal(planned.target_video_model_id, 'video-model')
+  run('UPDATE models SET settings=? WHERE id=?', JSON.stringify({ supported_modes: ['reference'], duration_options: [5, 10] }), 'video-model')
+  const blocked = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions,
+    target_video_model_id: 'video-model', scenes: draftScenes(planned) }, 409)
+  assert.match(blocked.message, /目标视频模型|已更新/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
 })
