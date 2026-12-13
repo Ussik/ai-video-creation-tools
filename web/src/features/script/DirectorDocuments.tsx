@@ -12,6 +12,7 @@ import type { ScriptToolDraft } from './script-tools'
 import { documentChangePreview, editedToolDraft } from './script-tools'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, type EpisodeSceneIssue, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
+import { scriptArtifactLabels } from '@video-studio/shared/script/script-stage-content'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
@@ -135,11 +136,12 @@ export function RevisionProgress({ task, working = false }: { task: RevisionTask
   </div>
 }
 
-export default function DirectorDraftReview({ draft, busy, saving, saved, onChange, onClose, onSave, onRecheck, onDiscard, onContinue, profileNames = {}, sceneNames = {} }: {
+export default function DirectorDraftReview({ draft, busy, saving, saved, onChange, onClose, onSave, onRecheck, onDiscard, onContinue, onSupplement, supplementing = false, profileNames = {}, sceneNames = {} }: {
   draft: DirectorDraft; busy: boolean; saving: boolean; saved: boolean
   onChange: (draft: DirectorDraft) => void; onClose: () => void; onSave: (confirmed?: boolean) => void; onRecheck?: () => void
   onDiscard?: () => void
   onContinue?: () => void
+  onSupplement?: () => void; supplementing?: boolean
   profileNames?: Record<string, string>; sceneNames?: Record<string, string>
 }) {
   const [selection, setSelection] = useState('')
@@ -153,6 +155,10 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
     ...draft.artifacts.filter(artifact => !['outline', 'characters', 'structure'].includes(artifact.artifact_type)).map(artifact => ({ key: artifactKey(artifact), title: artifact.title, content: artifact.content })),
   ]
   const documents = [...(draft.source_update ? [{ key: 'source-revision', title: '文稿修订 · 当前有效稿', content: draft.source_update.content }] : []), ...stageDocuments]
+  const columnMissing = draft.tool_draft?.column_draft?.missing || []
+  const columnStale = draft.tool_draft?.column_draft?.stale || []
+  const columnIssues = draft.tool_draft?.column_draft?.issues || []
+  const columnGap = columnMissing.length > 0 || columnStale.length > 0
   const resources = draft.resource_changes || draft.tool_draft?.resource_changes || []
   const issues = draft.scene_issues ?? draft.tool_draft?.workflow?.scene_issues
   const total = draft.scenes.length + (issues?.length || 0)
@@ -193,7 +199,8 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
     <div className="sd-document-toolbar"><Select className="sd-document-select" aria-label="选择草稿文档" value={activeKey || null} data={entries} allowDeselect={false} rightSection={<ChevronDown size={14} />} comboboxProps={{ withinPortal: true, zIndex: 400 }} onChange={value => value && setSelection(value)} />
       <div className="sd-view-switch" role="group" aria-label="草稿展示方式"><UnstyledButton type="button" aria-pressed={!editing} onClick={() => setEditing(false)}>阅读</UnstyledButton><UnstyledButton type="button" aria-pressed={editing} disabled={busy || saved} onClick={() => setEditing(true)}><PenLine size={12} />编辑</UnstyledButton></div>
     </div>
-    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}</span><span>{editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
+    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}{columnMissing.length ? ` · 缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : ''}{columnStale.length ? ` · 依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : ''}</span><span>{columnGap ? '先补齐缺项，再一次确认' : editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
+    {columnIssues.length > 0 && <div className="sd-document-meta" role="status"><span>校验提示：{columnIssues.map(issue => issue.message).join('；')}</span></div>}
     <div className="script-director-preview-scroll" key={`${activeKey}:${editing}`}>
     {!saved && identityReview.length > 0 && <div className="sd-revision-attention" role="alert"><strong>分场身份待核对</strong><ul>{identityReview.map((review, reviewIndex) => <li key={`${review.scene_index}:${reviewIndex}`}>
       {review.message}{review.scene_index === null && review.candidates.map(candidate => {
@@ -234,6 +241,6 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
         onChange={change => onChange({ ...draft, resource_changes: resources.map((item, index) => index === resourceIndex ? change : item) })} /> : activeKey === 'scene-list' ? <DirectorSceneList scenes={draft.scenes} issues={issues} identityReview={identityReview} redesign={redesign} onResolve={editing ? resolveScene : undefined} disabled={busy || saved} onChange={editing ? (index, scene) => onChange({ ...draft, scenes: draft.scenes.map((item, itemIndex) => itemIndex === index ? scene : item) }) : undefined} />
         : activeDocument && <div className="sd-document-page"><h2>{activeDocument.title}</h2>{diff?.changed && <WorkspaceDisclosure className="sd-change-preview" label={<>查看当前修改前后对比</>}><div className="sd-change-columns"><section><strong>修改前</strong><pre>{diff.before || '（新增内容）'}</pre></section><section><strong>修改后</strong><pre>{diff.after || '（删除内容）'}</pre></section></div></WorkspaceDisclosure>}{original?.original_content && <WorkspaceDisclosure className="sd-original-document" label={<>查看修改前原文</>}><DirectorDocumentBody text={original.original_content} /></WorkspaceDisclosure>}{editing ? <label className="sd-document-edit-label"><span>文档正文</span><Textarea className="sd-document-editor" maxLength={100000} aria-label={`编辑草稿：${activeDocument.title}`} value={activeDocument.content} disabled={busy || saved} onChange={event => updateContent(event.currentTarget.value)} /></label> : <DirectorDocumentBody text={activeDocument.content} title={activeDocument.title} />}{!!original?.replacements.length && <WorkspaceDisclosure className="sd-patch-reasons" label={<>模型修改依据 · {original.replacements.length} 项</>}>{original.replacements.map((edit, index) => <p key={index}>{edit.reason}</p>)}<small>依据对应模型最初提出的修改；上方正文为当前将保存的完整版本。</small></WorkspaceDisclosure>}</div>}
     </div>
-    <div className="script-director-preview-actions">{onDiscard && !saved && <Button type="button" className="sd-document-secondary" disabled={busy} onClick={onDiscard} data-workspace-control="" variant="subtle">放弃草稿</Button>}<Button type="button" className="sd-document-secondary" onClick={onClose} data-workspace-control="" variant="subtle">稍后处理</Button>{onContinue && incomplete && !saved && <Button type="button" className="sd-document-primary" disabled={busy} onClick={onContinue} data-workspace-control="" variant="subtle">继续统一修订<ChevronRight size={14} /></Button>}{identityReview.length > 0 && onRecheck && !saved && <Button type="button" className="sd-document-secondary" disabled={busy} onClick={onRecheck} data-workspace-control="" variant="subtle">重新核对分场身份</Button>}<Button type="button" className="sd-document-primary" onClick={() => onSave(coverage?.status === 'review')} disabled={busy || saved || incomplete || coverage?.status === 'blocked' || identityReview.length > 0} data-workspace-control="" variant="subtle">{saving ? <LoaderCircle size={14} className="script-director-spinner" /> : <CheckCircle2 size={14} />}{saved ? '已保存' : identityReview.length ? '先核对分场身份' : coverage?.status === 'review' ? '已核对分场，确认保存' : '确认保存'}{!saving && !saved && <ChevronRight size={14} />}</Button></div>
+    <div className="script-director-preview-actions">{onDiscard && !saved && <Button type="button" className="sd-document-secondary" disabled={busy || supplementing} onClick={onDiscard} data-workspace-control="" variant="subtle">放弃草稿</Button>}<Button type="button" className="sd-document-secondary" onClick={onClose} data-workspace-control="" variant="subtle">稍后处理</Button>{onContinue && incomplete && !saved && <Button type="button" className="sd-document-primary" disabled={busy} onClick={onContinue} data-workspace-control="" variant="subtle">继续统一修订<ChevronRight size={14} /></Button>}{identityReview.length > 0 && onRecheck && !saved && <Button type="button" className="sd-document-secondary" disabled={busy} onClick={onRecheck} data-workspace-control="" variant="subtle">重新核对分场身份</Button>}{columnGap && onSupplement && !saved && <Button type="button" className="sd-document-secondary" disabled={busy || supplementing} onClick={onSupplement} data-workspace-control="" variant="subtle">{supplementing ? <LoaderCircle size={14} className="script-director-spinner" /> : <PenLine size={14} />}只补齐缺项<ChevronRight size={14} /></Button>}<Button type="button" className="sd-document-primary" onClick={() => onSave(coverage?.status === 'review')} disabled={busy || saved || incomplete || columnGap || coverage?.status === 'blocked' || identityReview.length > 0} data-workspace-control="" variant="subtle">{saving ? <LoaderCircle size={14} className="script-director-spinner" /> : <CheckCircle2 size={14} />}{saved ? '已保存' : columnGap ? '先补齐缺项' : identityReview.length ? '先核对分场身份' : coverage?.status === 'review' ? '已核对分场，确认保存' : '确认保存'}{!saving && !saved && <ChevronRight size={14} />}</Button></div>
   </section>
 }

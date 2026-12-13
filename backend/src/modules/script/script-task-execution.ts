@@ -1,11 +1,12 @@
 import { stagePromptWithCompleteManuscript, type StageContextSource } from './script-stage-context-workset.js'
 import { createHash } from 'node:crypto'
-import { maxStageArtifacts, scriptArtifactLabels, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
+import { maxStageArtifacts, scriptArtifactLabels, scriptStageArtifacts, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
 import { scriptTaskAcceptance, scriptTaskArtifactTypes } from '@video-studio/shared/script/script-task-contract'
+import { scriptColumnDependencies, usableColumnArtifacts, type ColumnContractIssue } from '@video-studio/shared/script/script-column-draft'
 import { generateStageDraftWithContinuation, stageContinuationStateSchema, type StageStreamGenerator } from './script-stage-continuation.js'
 import { stageArtifactType } from './script-stage-artifact-repair.js'
 import type { GenerationSteps } from './script-generation-steps.js'
-import { workflowEnvelope, workflowGenerationDraftSchema, parseEpisodeScenes, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
+import { workflowEnvelope, workflowDraftSchema, workflowGenerationDraftSchema, parseEpisodeScenes, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
 import { z } from 'zod'
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
@@ -23,21 +24,9 @@ export type ScriptWorkTask = {
  * confirmed together. Dependencies supply complete prose, not fact approval. */
 export function scriptWorkPlan(request: Request): ScriptWorkTask[] {
   const requested = scriptTaskArtifactTypes(request)
-  const dependencies: Partial<Record<StageArtifactType, StageArtifactType[]>> = {
-    outline: [], synopsis: ['outline'], world: ['outline'],
-    structure: ['outline', 'synopsis'], constraints: ['outline', 'world'],
-    hooks: ['outline', 'synopsis', 'world', 'structure', 'constraints'],
-    foreshadowing: ['outline', 'synopsis', 'world', 'structure', 'constraints', 'hooks'],
-    reversals: ['outline', 'synopsis', 'world', 'structure', 'constraints', 'hooks', 'foreshadowing'],
-    episode_outline: ['outline', 'synopsis', 'world', 'structure', 'constraints', 'hooks', 'foreshadowing', 'reversals'],
-    characters: [], relationships: ['characters'],
-    locations: [], location_layouts: ['locations'], location_atmosphere: ['locations'],
-    location_continuity: ['locations', 'location_layouts', 'location_atmosphere'],
-    props: [], prop_functions: ['props'], prop_visuals: ['props', 'prop_functions'],
-    prop_continuity: ['props', 'prop_functions', 'prop_visuals'], episode_script: [],
-  }
+  const dependencies = scriptColumnDependencies[request.stage]
   return requested.map(type => ({ id: `${request.stage}:${request.stage === 'episode' ? 'episode' : type}`, label: `编写${scriptArtifactLabels[type]}`, artifact_types: [type],
-    depends_on: (dependencies[type] || []).filter(dependency => requested.includes(dependency)).map(dependency => `${request.stage}:${dependency}`),
+    depends_on: [...(dependencies[type] || [])].filter(dependency => requested.includes(dependency)).map(dependency => `${request.stage}:${dependency}`),
     acceptance: scriptTaskAcceptance({ ...request, artifact_types: [type] }),
   }))
 }
@@ -96,6 +85,9 @@ export type ScriptWorkTiming = { reused?: boolean; duration_ms?: number }
 type ScriptWorkOptions = {
   request: Request; steps: GenerationSteps; signal?: AbortSignal; contextRetrieval?: boolean; contextSource?: StageContextSource;
   preserved?: WorkflowDraft['artifacts'];
+  /** A targeted supplement is one bounded request; per-column checkpoints stay
+   * available for recovery but must not replace the missing request scope. */
+  singleStage?: boolean;
   legacyWork?: RetainedScriptWork;
   manuscriptDesign?: { instructions: string; writingInstructions?: string; documents: readonly WorkflowDraft['artifacts'][number][];
     assertCurrent: () => void; settledLegacyRead?: boolean; fixedThinkingTokens?: number; confirmedList?: string };
@@ -170,7 +162,14 @@ export function retainedLegacyStageWork(request: Request, prompt: string, steps:
 
 function workInput(options: ScriptWorkOptions, task: ScriptWorkTask, dependencies: WorkflowDraft[], legacy = false) {
   const request = { ...options.request, artifact_types: task.artifact_types }
-  const preserved = (options.preserved || []).filter(item => task.artifact_types.includes(item.artifact_type))
+  // Preserved columns outside this task may be real dependencies (for example
+  // an edited biography when only relationships are requested). They inform the
+  // prompt but are never emitted as this task's deliverable. Historical group
+  // prompts listed only their own deliverables, so keep that exact serialization
+  // for checkpoint matching.
+  const stageTypes = scriptStageArtifacts[options.request.stage]
+  const preserved = (options.preserved || []).filter(item => legacy ? task.artifact_types.includes(item.artifact_type)
+    : (stageTypes as readonly string[]).includes(item.artifact_type))
   const missing = task.artifact_types.filter(type => !preserved.some(item => item.artifact_type === type))
   const generationRequest = { ...request, artifact_types: missing }
   const taskPrompt = options.prompt({ ...task, artifact_types: missing, acceptance: scriptTaskAcceptance(generationRequest) }, dependencies)
@@ -199,7 +198,8 @@ function retainedLegacyGroupWork(options: ScriptWorkOptions): RetainedScriptWork
     const dependencies = task.depends_on.map(id => completed.get(id)!)
     const input = workInput(options, task, dependencies, true)
     if (!input.missing.length) {
-      completed.set(task.id, restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...input.request, artifacts: input.preserved, scenes: [] }), input.preserved))
+      const taskPreserved = input.preserved.filter(item => task.artifact_types.includes(item.artifact_type))
+      completed.set(task.id, restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...input.request, artifacts: taskPreserved, scenes: [] }), taskPreserved))
       continue
     }
     if (!complete && !partial) continue
@@ -228,25 +228,91 @@ function columnDraft(request: Request, artifact: WorkflowDraft['artifacts'][numb
   }), [artifact])
 }
 
-function splitStageResponse(request: Request, allowed: readonly StageArtifactType[], value: { artifacts: unknown[]; scenes: unknown[] }) {
+function splitStageResponse(request: Request, allowed: readonly StageArtifactType[], value: { artifacts: unknown[]; scenes: unknown[] },
+  preservedTypes: readonly StageArtifactType[] = []) {
   const artifacts: WorkflowDraft['artifacts'] = []
   const seen = new Set<string>()
-  for (const item of value.artifacts) {
+  const issues: ColumnContractIssue[] = []
+  value.artifacts.forEach((item, index) => {
     const parsed = artifactSchema.safeParse(item)
-    if (!parsed.success || !allowed.includes(parsed.data.artifact_type) || seen.has(parsed.data.artifact_type)) continue
-    seen.add(parsed.data.artifact_type)
+    if (!parsed.success) {
+      issues.push({ category: 'invalid', index, message: parsed.error.issues[0]?.message || '文档结构不符合当前阶段合同' })
+      return
+    }
+    const type = parsed.data.artifact_type
+    if (!allowed.includes(type)) {
+      issues.push({ category: 'out_of_scope', index, artifact_type: type, message: `文档「${type}」不属于本次交付范围` })
+      return
+    }
+    if (seen.has(type)) {
+      issues.push({ category: 'duplicate', index, artifact_type: type, message: `文档「${scriptArtifactLabels[type]}」重复返回，仅保留第一份` })
+      return
+    }
+    seen.add(type)
     artifacts.push(parsed.data)
-  }
+  })
   const parsedScenes = parseEpisodeScenes(request.stage === 'episode' ? value.scenes : [])
-  const missingLabels: string[] = allowed.filter(type => !seen.has(type)).map(type => scriptArtifactLabels[type])
+  const parsedTypes = artifacts.map(item => item.artifact_type)
+  const usable = usableColumnArtifacts(allowed, parsedTypes, preservedTypes)
+  const usableArtifacts = artifacts.filter(item => usable.has(item.artifact_type))
+  // A missing upstream column freezes only its dependents. Those dependents are
+  // retained in the original envelope but are not published as usable columns.
+  const missing = [...allowed].filter(type => !usable.has(type))
+  const missingLabels: string[] = missing.map(type => scriptArtifactLabels[type])
+  const blockedLabels: string[] = parsedTypes.filter(type => !usable.has(type)).map(type => scriptArtifactLabels[type])
   if (request.stage === 'episode' && !value.scenes.length) missingLabels.push('分场')
-  return { artifacts, ...parsedScenes, missingLabels }
+  return { artifacts: usableArtifacts, parsedArtifacts: artifacts, ...parsedScenes, missing, missingLabels, blockedLabels, issues, usable }
 }
 
-function partialStageError(missingLabels: string[]) {
-  return Object.assign(new Error(`当前阶段缺少完整文档：${missingLabels.join('、')}。已保留通过校验的栏目，作业部分完成。`), {
+function partialStageError(missingLabels: string[], details: {
+  draft?: WorkflowDraft; missing?: StageArtifactType[]; issues?: ColumnContractIssue[];
+  request?: Request; usable?: StageArtifactType[]; blockedLabels?: string[];
+} = {}) {
+  const missing = missingLabels.length ? `当前阶段缺少完整文档：${missingLabels.join('、')}。` : ''
+  const blocked = details.blockedLabels?.length ? `依赖缺口暂不可用：${details.blockedLabels.join('、')}。` : ''
+  const issues = details.issues?.length
+    ? `响应中有 ${details.issues.length} 项未通过本地校验：${details.issues.map(item => item.message).join('；')}。` : ''
+  const retained = details.draft ? '已保留通过校验的栏目作为可编辑候选，作业部分完成。' : '未能保留完整栏目，原始响应已留存。'
+  return Object.assign(new Error(missing + blocked + issues + retained), {
     code: 'stage_partial_documents', statusCode: 422,
+    ...(details.draft ? { partial_draft: details.draft } : {}),
+    ...(details.missing ? { partial_missing: details.missing } : {}),
+    ...(details.request ? { partial_request: details.request } : {}),
+    ...(details.usable ? { partial_usable: details.usable } : {}),
+    ...(details.issues?.length ? { partial_issues: details.issues } : {}),
   })
+}
+
+function publishColumnPlan(options: ScriptWorkOptions, requested: readonly StageArtifactType[], missing: readonly StageArtifactType[], issues: readonly ColumnContractIssue[]) {
+  if (options.request.stage === 'episode') return
+  const value = { stage: options.request.stage, requested: [...requested], missing: [...missing],
+    operation: options.request.operation, intent: options.request.intent, episode_number: 0,
+    ...(issues.length ? { issues } : {}) }
+  options.steps.retain(`work:columns:${options.request.stage}`, '记录逐栏候选与缺口', { requested, missing }, value,
+    input => input as typeof value)
+}
+
+/** Publish only usable columns under the exact per-document checkpoint identity
+ * the document scheduler reads, so a retry reuses them instead of buying the
+ * same column again. */
+function publishPartialDocumentCheckpoints(options: ScriptWorkOptions, plan: ScriptWorkTask[], artifacts: WorkflowDraft['artifacts']) {
+  if (options.request.stage === 'episode') return
+  const byType = new Map(artifacts.map(artifact => [artifact.artifact_type, artifact]))
+  const completed = new Map<string, WorkflowDraft>()
+  for (const task of plan) {
+    const artifact = byType.get(task.artifact_types[0]!)
+    if (!artifact) continue
+    if (task.depends_on.some(id => !completed.has(id))) continue
+    const dependencies = task.depends_on.map(id => completed.get(id)!)
+    const input = workInput(options, task, dependencies)
+    const draft = restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({
+      ...input.request, artifacts: [artifact], scenes: [],
+    }), input.preserved)
+    const prefix = documentPrefix(options.request, task)
+    options.steps.retain(`${prefix}/draft`, task.label, { version: 1, request: input.request, prompt: input.prompt, dependencies },
+      draft, value => workflowGenerationDraftSchema.parse(value))
+    completed.set(task.id, draft)
+  }
 }
 
 function publishDocumentCheckpoints(options: ScriptWorkOptions, plan: ScriptWorkTask[], artifacts: WorkflowDraft['artifacts'], scenes: WorkflowDraft['scenes'], duration: number | undefined) {
@@ -282,7 +348,8 @@ function publishDocumentCheckpoints(options: ScriptWorkOptions, plan: ScriptWork
 async function executeSingleStageCall(options: ScriptWorkOptions): Promise<WorkflowDraft> {
   const plan = scriptWorkPlan(options.request)
   const types = scriptTaskArtifactTypes(options.request)
-  const preserved = (options.preserved || []).filter(item => types.includes(item.artifact_type))
+  const stageTypes = scriptStageArtifacts[options.request.stage]
+  const preserved = (options.preserved || []).filter(item => (stageTypes as readonly string[]).includes(item.artifact_type))
   const missing = types.filter(type => !preserved.some(item => item.artifact_type === type))
   if (!missing.length && options.request.stage !== 'episode') {
     const artifacts = types.map(type => preserved.find(item => item.artifact_type === type)!)
@@ -345,18 +412,32 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       })
     }, value => stageResponseSchema.parse(value))
     const duration = scoped.checkpoint.steps['stage-draft']?.duration_ms
-    const split = splitStageResponse(options.request, requested, envelope)
+    const split = splitStageResponse(options.request, requested, envelope, preserved.map(item => item.artifact_type))
     const artifacts = types.flatMap(type => {
       const produced = split.artifacts.find(item => item.artifact_type === type)
       const kept = produced || preserved.find(item => item.artifact_type === type)
       return kept ? [kept] : []
     })
-    if (split.missingLabels.length) {
-      const error = partialStageError(split.missingLabels)
+    if (split.missingLabels.length || split.issues.length) {
+      // When no column can be used because its upstream is absent, still retain
+      // the validated prose as an explicitly stale candidate so either character
+      // column (for example relationships without the biography) is recoverable.
+      const retained = split.artifacts.length ? split.artifacts : split.parsedArtifacts
+      const partialDraft = options.request.stage === 'episode' ? undefined : (retained.length
+        ? workflowDraftSchema.parse({ ...options.request, artifacts: retained, scenes: [] })
+        : undefined)
+      const error = partialStageError(split.missingLabels, {
+        draft: partialDraft, missing: split.missing, issues: split.issues, request: options.request,
+        usable: [...split.usable], blockedLabels: split.blockedLabels,
+      })
       settled = true
+      if (options.request.stage !== 'episode') {
+        publishPartialDocumentCheckpoints(options, plan, split.artifacts)
+        publishColumnPlan(options, types, split.missing, split.issues)
+      }
       for (const task of plan) {
         const artifact = artifacts.find(item => item.artifact_type === task.artifact_types[0])
-        const taskMissing = task.artifact_types.some(type => split.missingLabels.includes(scriptArtifactLabels[type]))
+        const taskMissing = task.artifact_types.some(type => split.missing.includes(type))
           || options.request.stage === 'episode' && split.missingLabels.includes('分场')
         if (artifact && !taskMissing) options.onTask?.(task, 'succeeded', columnDraft(options.request, artifact, split.scenes), undefined, { reused, duration_ms: duration })
         else options.onTask?.(task, 'failed', undefined, error)
@@ -374,6 +455,7 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       return draft
     }
     publishDocumentCheckpoints(options, plan, draft.artifacts, draft.scenes, duration)
+    publishColumnPlan(options, types, [], [])
     options.steps.forget(`work:stage:${options.request.stage}/stage-draft`)
     settled = true
     for (const task of plan) {
@@ -419,7 +501,8 @@ async function executeDocumentWorkPlan(options: ScriptWorkOptions): Promise<Work
       const steps = scopedScriptSteps(options.steps, prefix)
       try {
         if (!missing.length) {
-          const draft = restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...request, artifacts: preserved, scenes: [] }), preserved)
+          const taskPreserved = preserved.filter(item => task.artifact_types.includes(item.artifact_type))
+          const draft = restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...request, artifacts: taskPreserved, scenes: [] }), taskPreserved)
           completed.set(task.id, draft); pending.delete(task.id)
           options.onTask?.(task, 'succeeded', draft, undefined, { reused: true })
           return
@@ -469,8 +552,11 @@ async function executeDocumentWorkPlan(options: ScriptWorkOptions): Promise<Work
               onRetry: (attempt, delayMs) => options.onRetry?.(task, attempt, delayMs),
             })
           }, { unit_index: plan.findIndex(item => item.id === task.id), unit_count: plan.length })
-          return restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...value, ...request, artifacts: [...preserved, ...value.artifacts] }), preserved)
-        }, value => restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...(value as WorkflowDraft), ...request }), preserved))
+          // Preserved dependency prose informs the prompt; only the task's own
+          // deliverable belongs in its validated draft envelope.
+          const taskPreserved = preserved.filter(item => task.artifact_types.includes(item.artifact_type))
+          return restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...value, ...request, artifacts: [...taskPreserved, ...value.artifacts] }), taskPreserved)
+        }, value => restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({ ...(value as WorkflowDraft), ...request }), preserved.filter(item => task.artifact_types.includes(item.artifact_type))))
         options.signal?.throwIfAborted()
         completed.set(task.id, draft)
         pending.delete(task.id)
@@ -522,6 +608,6 @@ async function executeDocumentWorkPlan(options: ScriptWorkOptions): Promise<Work
 }
 
 export async function executeScriptWorkPlan(options: ScriptWorkOptions): Promise<WorkflowDraft> {
-  if (hasRecoverableDocumentCheckpoint(options)) return executeDocumentWorkPlan(options)
+  if (!options.singleStage && hasRecoverableDocumentCheckpoint(options)) return executeDocumentWorkPlan(options)
   return executeSingleStageCall(options)
 }

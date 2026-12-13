@@ -296,6 +296,14 @@ export interface ProjectDetail extends Project {
 export interface ScriptGenerationProgress {
   updated_at: string
   checkpoint_key?: string
+  draft_id?: string
+  draft_version?: string
+  /** Columns explicitly requested but not yet usable. A gap only freezes its
+   * dependents; already validated columns stay readable and editable. */
+  missing_artifacts?: StageArtifactType[]
+  /** Retained columns whose recorded dependency changed after generation. */
+  stale_artifacts?: StageArtifactType[]
+  column_issues?: Array<{ category: 'invalid' | 'duplicate' | 'out_of_scope'; index: number; artifact_type?: string; message: string }>
   documents: Array<{ artifact_type: StageArtifactType; title: string; content: string; episode_number: number }>
 }
 

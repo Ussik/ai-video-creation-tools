@@ -28,24 +28,27 @@ test('a fresh outline sends one body call and a matching checkpoint is not bough
   assert.ok(steps.checkpoint.steps['work:document:outline:outline/draft'])
 })
 
-test('a partial stage keeps validated columns and does not buy another call to fill the gap', async () => {
+test('a partial stage keeps every usable column as a checkpoint and a retry only buys the gap', async () => {
   const request = workflowRequest.parse({ stage: 'characters', intent: 'stage_design' })
-  const steps = createGenerationSteps()
-  let calls = 0
-  const run = () => executeScriptWorkPlan({ request, steps, prompt, generate: () => async () => {
-    calls++
-    return envelope(['characters'])
+  const steps = createGenerationSteps(), requested: string[][] = []
+  const run = () => executeScriptWorkPlan({ request, steps, prompt, generate: task => async () => {
+    const first = requested.length === 0
+    requested.push([...task.artifact_types])
+    return envelope(first ? ['characters'] : task.artifact_types)
   } })
   await assert.rejects(run(), (error: unknown) => {
     assert.equal((error as { code?: string }).code, 'stage_partial_documents')
     assert.match((error as Error).message, new RegExp(scriptArtifactLabels.relationships))
     assert.doesNotMatch((error as Error).message, new RegExp(scriptArtifactLabels.characters))
+    assert.deepEqual((error as { partial_missing?: string[] }).partial_missing, ['relationships'])
     return true
   })
-  assert.equal(calls, 1)
-  assert.equal(steps.checkpoint.steps['work:document:characters:characters/draft'], undefined, 'a partial envelope is not fanned out into per-column checkpoints')
-  await assert.rejects(run(), /人物关系/)
-  assert.equal(calls, 1, 'replaying the saved stage envelope does not purchase the missing column')
+  assert.deepEqual(requested, [['characters', 'relationships']])
+  assert.ok(steps.checkpoint.steps['work:document:characters:characters/draft'], 'a usable column is published for recovery')
+  assert.deepEqual(steps.checkpoint.steps['work:columns:characters']?.value.missing, ['relationships'])
+  const draft = await run()
+  assert.deepEqual(requested, [['characters', 'relationships'], ['relationships']], 'the retry reuses the biography and requests only the relationship column')
+  assert.deepEqual(draft.artifacts.map(item => item.artifact_type), ['characters', 'relationships'])
 })
 
 test('locations and props with a manuscript extract one inventory then write the stage once', async () => {

@@ -123,7 +123,9 @@ import { startScriptDraftRepairRounds, completeScriptDraftRepairRound } from './
 import { prepareConfirmedScriptContext, type PreparedScriptContext } from './modules/script/script-confirmed-context.js'
 import { findingIdentity, rememberFindingResolutions, reconcileFindingResolutions, resolutionContext, type FindingResolutionRecord } from './modules/script/script-finding-state.js'
 import { semanticContinuitySchema, semanticContinuityPrompt, parseSemanticContinuity } from './modules/storyboard/continuity-semantics.js'
-import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, type ScriptToolDraft } from './modules/script/script-document-tools.js'
+import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, createColumnDraft, mergeColumnDraft, type ScriptToolDraft } from './modules/script/script-document-tools.js'
+import { columnDraftTargets } from './modules/script/script-column-drafts.js'
+import type { ColumnContractIssue } from '@video-studio/shared/script/script-column-draft'
 import { documentHealth, documentReviewSchema } from './modules/script/script-document-review.js'
 import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, episodeVersionMatches, saveWorkflowScenes, bindEpisodeSceneIdentities, episodeDraftCoverage } from './modules/script/script-document-tools.js'
 import { canRepairEpisodeSceneIdentity, repairEpisodeSceneIdentity } from './modules/script/script-episode-scene-identity.js'
@@ -274,6 +276,9 @@ const scriptDirectorChatInput = z.object({
   focus_artifact: z.enum(['all', 'character', 'location', 'prop']).default('all'),
   generation_options: scriptGenerationOptions.default({}),
   workflow: workflowRequest.optional(),
+  /** Continue one persisted per-column candidate draft, requesting only its
+   * missing or dependency-stale columns. The server verifies the exact version. */
+  supplement_draft: z.object({ draft_id: z.string().min(1).max(120), version: z.string().min(1).max(120) }).strict().optional(),
   use_tools: z.boolean().default(false),
   revision_task_id: z.string().trim().min(1).max(120).optional(),
   next_step_id: z.string().min(1).max(160).optional(),
@@ -294,6 +299,10 @@ const scriptDirectorChatInput = z.object({
   }
   if (value.draft_resolution && (value.focus_artifact !== 'all' || value.adopt_source || value.question_response || value.document_action || value.next_step_id || value.workflow)) {
     context.addIssue({ code: 'custom', message: '补齐草稿须独立提交，并继续原阶段', path: ['draft_resolution'] })
+  }
+  if (value.supplement_draft && (value.focus_artifact !== 'all' || value.adopt_source || value.question_response || value.document_action
+    || value.next_step_id || value.workflow || value.draft_resolution || value.revision_task_id || value.use_tools)) {
+    context.addIssue({ code: 'custom', message: '逐栏补齐须独立提交，目标栏目由服务端按候选缺口确定', path: ['supplement_draft'] })
   }
   if (value.next_step_id && (!value.use_tools || value.focus_artifact !== 'all' || value.adopt_source || value.question_response || value.document_action)) {
     context.addIssue({ code: 'custom', message: '下一步创作必须使用独立工具对话', path: ['next_step_id'] })
@@ -1379,15 +1388,24 @@ async function toolDirectorChat(project: Project, data: DirectorInput, model: Mo
     ...(data.workflow ? { workflow: data.workflow } : {}) }
 }
 
+type ColumnSupplement = {
+  draft: ScriptToolDraft; version: string;
+  requested: WorkflowDraft['artifacts'][number]['artifact_type'][];
+  preserved: WorkflowDraft['artifacts'];
+}
+
 async function directStageDirectorChat(project: Project, data: DirectorInput, model: Model, provider: Provider,
   onEvent: (event: Record<string, unknown>) => void, signal: AbortSignal | undefined,
   activity: ReturnType<typeof activityRecorder>, creativeBrief?: string, styleSync?: StyleSyncHooks,
-  generationAttemptId?: string, resumeCheckpoint = false) {
+  generationAttemptId?: string, resumeCheckpoint = false, column?: ColumnSupplement) {
   // Intent resolution and a later typed resume must serialize the same scope.
-  const declared = workflowRequest.parse(data.workflow)
+  const declared = column?.draft.workflow
+    ? workflowRequest.parse({ ...resolutionWorkflow(column.draft.workflow as WorkflowDraft), ...data.workflow,
+      operation: 'supplement', artifact_types: column.requested })
+    : workflowRequest.parse(data.workflow)
   data = { ...data, workflow: workflowRequest.parse({ ...declared, intent: declared.intent || 'stage_design', artifact_types: scriptTaskArtifactTypes(declared) }) }
   const workflow = data.workflow!
-  if (getToolDraft(project.id)) invalid('已有待确认草稿，请先保存或放弃它')
+  if (getToolDraft(project.id) && !column) invalid('已有待确认草稿，请先保存或放弃它')
   clearCreationProposal(project.id)
   const initialVersion = creationState(project.id, projectScript(project.id)).version
   const sourceVersion = currentScriptSourceVersion(project.id)
@@ -1400,32 +1418,72 @@ async function directStageDirectorChat(project: Project, data: DirectorInput, mo
   const savedContext = await preparedDirectorContext(project, data, model, provider, signal, redesign?.episodeNumber)
   const promptTask = { savedContext, redesignEpisode: redesign?.episodeNumber }
   await resolveDirectorSkills(project, data, model, provider, signal, activity, styleSync?.onSkillsSelected, resumeCheckpoint)
-  const prompt = buildScriptDirectorChatPrompt(project, data, { brief: creativeBrief, ...promptTask }, activity) + (redesign?.prompt || '')
+  // The edited candidate columns are part of the supplement request identity;
+  // a changed biography therefore cannot silently reuse the old relationship
+  // result or be overwritten by a late one.
+  const columnBinding = column ? `\n【逐栏补齐绑定】只补齐 ${column.requested.join('、')}；候选草稿 ${column.draft.id} 版本 ${column.version}。` +
+    `以下为当前已编辑的候选栏目，按其当前正文生成，旧结果不得覆盖：\n${JSON.stringify(column.preserved)}` : ''
+  const prompt = buildScriptDirectorChatPrompt(project, data, { brief: creativeBrief, ...promptTask }, activity) + (redesign?.prompt || '') + columnBinding
   // A retry can carry an explicit workflow instead of rerunning intent
   // recognition. Keep its original creative brief with the saved progress.
-  const checkpointContext = creativeBrief ? buildScriptDirectorChatPrompt(project, data, promptTask) + (redesign?.prompt || '') : prompt
-  const legacyCheckpointContext = buildScriptDirectorChatPrompt(project, data, { ...promptTask, legacyArtifactContext: true }) + (redesign?.prompt || '')
+  const checkpointContext = creativeBrief ? buildScriptDirectorChatPrompt(project, data, promptTask) + (redesign?.prompt || '') + columnBinding : prompt
+  const legacyCheckpointContext = buildScriptDirectorChatPrompt(project, data, { ...promptTask, legacyArtifactContext: true }) + (redesign?.prompt || '') + columnBinding
   onEvent({ type: 'intent', workflow, generation_options: data.generation_options,
     stage_context: directorStageContext(projectScript(project.id), { explicit: workflow }) })
-  onEvent({ type: 'progress', stage: 'analysis', text: '正在编写当前阶段的可编辑文档…' })
-  const generation = activity.start({ kind: 'context', scope: 'task', label: '生成阶段草稿',
-    summary: '读取全文生成当前阶段，独立核对后提供草稿预览' })
+  onEvent({ type: 'progress', stage: 'analysis', text: column ? '正在只补齐缺失栏目…' : '正在编写当前阶段的可编辑文档…' })
+  const generation = activity.start({ kind: 'context', scope: 'task', label: column ? '补齐缺失栏目' : '生成阶段草稿',
+    summary: column ? '按当前已编辑候选只请求缺失或已过期的栏目' : '读取全文生成当前阶段，独立核对后提供草稿预览' })
   const measurements: TextRequestMetrics[] = []
   let generated: ReturnType<typeof directorResult>
   try {
     const raw = await directorTextOutput(project, model, provider, data, prompt, event => onEvent(event), signal, activity, redesign?.validate, false,
       metrics => measurements.push(metrics), checkpointContext, legacyCheckpointContext,
       legacyWorkflowCheckpointContexts(workflow, (variant, legacy) => buildScriptDirectorChatPrompt(project, { ...data, workflow: variant },
-        { ...promptTask, legacyArtifactContext: legacy }) + (redesign?.prompt || '')), generationAttemptId, resumeCheckpoint)
+        { ...promptTask, legacyArtifactContext: legacy }) + (redesign?.prompt || '') + columnBinding), generationAttemptId, resumeCheckpoint,
+      column?.preserved, Boolean(column))
     generated = directorResult(raw, data)
     activity.finish(generation, 'succeeded', { summary: '模型已返回有效的阶段草稿', ...combineTextMetrics(measurements) })
   } catch (error) {
+    const failure = partialStageFailure(error)
+    if (failure && data.workflow?.stage !== 'episode') {
+      assertSourcesUnchanged()
+      const generatedArtifacts = failure.partial_draft?.artifacts || []
+      if (column) {
+        if (!generatedArtifacts.length) {
+          activity.finish(generation, signal?.aborted && signal.reason?.name === 'AbortError' ? 'cancelled' : 'failed',
+            { summary: (error as Error).message.slice(0, 3000), ...combineTextMetrics(measurements) })
+          throw error
+        }
+        const merged = mergeColumnDraft(project.id, column.draft.id, column.version, generatedArtifacts, failure.partial_issues)
+        activity.finish(generation, 'succeeded', { summary: `已保留 ${generatedArtifacts.length} 份补齐栏目；其余缺口仍可继续`, ...combineTextMetrics(measurements) })
+        const requested = merged.column_draft?.requested || column.requested
+        return { reply: `已保留本次返回的 ${generatedArtifacts.length} 份栏目，缺口与旧依赖已显式保留；请检查候选后继续补齐或确认。`,
+          tool_draft: merged, workflow: resolutionWorkflow({ ...(merged.workflow as WorkflowDraft), artifact_types: requested }),
+          creation: creationState(project.id, projectScript(project.id)),
+          stage_context: directorStageContext(projectScript(project.id), { pending: { stage: merged.workflow!.stage, episode_number: merged.workflow!.episode_number } }),
+          generation_options: data.generation_options, activity: activity.entries }
+      }
+      const partial = presentPartialStageDraft(project, data, failure, sourceVersion)
+      if (partial) {
+        activity.finish(generation, 'succeeded', { summary: `已保留 ${generatedArtifacts.length} 份可编辑栏目；缺口已显式记录`, ...combineTextMetrics(measurements) })
+        return { ...partial, activity: activity.entries }
+      }
+    }
     activity.finish(generation, error instanceof ScriptDraftNeedsResolution ? 'succeeded' : signal?.aborted && signal.reason?.name === 'AbortError' ? 'cancelled' : 'failed', { summary: (error instanceof Error ? error.message : String(error)).slice(0, 3000), ...combineTextMetrics(measurements) })
     throw error
   }
   assertSourcesUnchanged()
   if (redesign) return { ...await redesign.finish(generated), creation: creationState(project.id, projectScript(project.id)),
     stage_context: directorStageContext(projectScript(project.id), { explicit: workflow }), generation_options: data.generation_options, activity: activity.entries }
+  if (column) {
+    const merged = mergeColumnDraft(project.id, column.draft.id, column.version, generated.draft!.artifacts)
+    clearGenerationCheckpoint(project.id)
+    const requested = merged.column_draft?.requested || column.requested
+    return { reply: generated.reply, tool_draft: merged, workflow: resolutionWorkflow({ ...(merged.workflow as WorkflowDraft), artifact_types: requested }),
+      creation: creationState(project.id, projectScript(project.id)),
+      stage_context: directorStageContext(projectScript(project.id), { pending: { stage: merged.workflow!.stage, episode_number: merged.workflow!.episode_number } }),
+      generation_options: data.generation_options, activity: activity.entries }
+  }
   return presentStageDraft(project, data, generated.draft!, generated.reply, onEvent, signal, activity, sourceVersion)
 }
 
@@ -1445,6 +1503,78 @@ async function presentStageDraft(project: Project, data: DirectorInput, draft: W
   return { reply, tool_draft: instance.result().tool_draft, workflow,
     creation: creationState(project.id, projectScript(project.id)),
     stage_context: directorStageContext(projectScript(project.id), { explicit: workflow }), generation_options: data.generation_options, activity: activity.entries }
+}
+
+type PartialStageFailure = Error & {
+  code?: string
+  partial_draft?: WorkflowDraft
+  partial_missing?: WorkflowDraft['artifacts'][number]['artifact_type'][]
+  partial_request?: DirectorInput['workflow']
+  partial_usable?: WorkflowDraft['artifacts'][number]['artifact_type'][]
+  partial_issues?: ColumnContractIssue[]
+}
+
+function partialStageFailure(error: unknown): PartialStageFailure | undefined {
+  return error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'stage_partial_documents'
+    ? error as PartialStageFailure : undefined
+}
+
+/** Turn an incomplete stage response into the normal editable candidate draft:
+ * validated columns are kept, the missing column is named, and no formal
+ * document is written. */
+function presentPartialStageDraft(project: Project, data: DirectorInput, failure: PartialStageFailure,
+  sourceVersion: string | null, reply?: string) {
+  const request = failure.partial_request || data.workflow
+  if (!request || request.stage === 'episode') return null
+  const generated = failure.partial_draft?.artifacts || []
+  const preserved = preservedStageArtifacts(project.id, request)
+  const requested = [...(request.artifact_types || scriptTaskArtifactTypes(request))]
+  const byType = new Map(preserved.map(artifact => [artifact.artifact_type, artifact]))
+  for (const artifact of generated) if (!byType.has(artifact.artifact_type)) byType.set(artifact.artifact_type, artifact)
+  const artifacts = requested.flatMap(type => byType.get(type) ? [byType.get(type)!] : [])
+  const draft = createColumnDraft(project.id, {
+    request: { stage: request.stage, episode_number: request.episode_number, intent: request.intent || data.workflow?.intent,
+      operation: request.operation || data.workflow?.operation || 'generate', artifact_types: requested },
+    artifacts, issues: failure.partial_issues, sourceVersion,
+    summary: `${request.stage === 'characters' ? '人物设定' : request.stage === 'outline' ? '故事大纲' : '阶段资料'}逐栏候选`,
+  })
+  const missing = draft.column_draft?.missing || failure.partial_missing || []
+  const stale = draft.column_draft?.stale || []
+  const replyText = reply || `已保留 ${artifacts.length} 份可编辑候选：${artifacts.map(item => item.title).join('、')}。` +
+    `${missing.length ? `缺少：${missing.map(type => scriptArtifactLabels[type]).join('、')}。` : ''}` +
+    `${stale.length ? `依赖未满足、需重新补齐：${stale.map(type => scriptArtifactLabels[type]).join('、')}。` : ''}` +
+    '请检查并手动调整候选，再点击补齐缺失栏目；补齐后一次确认保存。'
+  return { reply: replyText, tool_draft: draft, workflow: resolutionWorkflow({ ...request, artifact_types: requested } as WorkflowDraft),
+    creation: creationState(project.id, projectScript(project.id)),
+    stage_context: directorStageContext(projectScript(project.id), { pending: { stage: request.stage, episode_number: request.episode_number } }),
+    generation_options: data.generation_options }
+}
+
+const columnSupplementLocks = new Set<string>()
+
+async function supplementColumnDraft(project: Project, data: DirectorInput, model: Model, provider: Provider,
+  send: (event: Record<string, unknown>) => void, signal: AbortSignal, activity: ReturnType<typeof activityRecorder>,
+  styleSync?: StyleSyncHooks, generationAttemptId?: string, resumeCheckpoint = false) {
+  const reference = data.supplement_draft!
+  const draft = getToolDraft(project.id, reference.draft_id)
+  if (!draft || draft.status !== 'pending' || !draft.column_draft) invalid('找不到可补齐的逐栏候选草稿，请刷新后查看')
+  if (draft.version !== reference.version) throw Object.assign(new Error('草稿已变化，请刷新后按当前版本重新补齐'), { statusCode: 409 })
+  const targets = columnDraftTargets(project.id, draft)
+  const requested = [...new Set([...targets.missing, ...targets.stale])]
+  if (!requested.length) invalid('当前候选栏目已齐备，无需补齐')
+  const lockKey = `${project.id}:${draft.id}`
+  if (columnSupplementLocks.has(lockKey)) throw Object.assign(new Error('同一候选草稿正在补齐，请等待本次结果；不会重复派发'), { statusCode: 409 })
+  columnSupplementLocks.add(lockKey)
+  try {
+    const workflow = workflowRequest.parse({ stage: draft.workflow?.stage, scope: draft.workflow?.stage === 'episode' ? 'episode' : 'project',
+      episode_number: draft.workflow?.episode_number || 0, operation: 'supplement',
+      intent: draft.workflow?.intent || 'stage_design', artifact_types: requested })
+    const preserved = draft.documents.filter(doc => !requested.includes(doc.artifact_type))
+      .map(({ artifact_type, title, content }) => ({ artifact_type, title, content }))
+    const supplemented = { ...data, workflow, use_tools: false }
+    return await directStageDirectorChat(project, supplemented, model, provider, send, signal, activity, undefined, styleSync,
+      generationAttemptId, resumeCheckpoint, { draft, version: draft.version, requested, preserved })
+  } finally { columnSupplementLocks.delete(lockKey) }
 }
 
 function combineTextMetrics(values: TextRequestMetrics[]): Partial<TextRequestMetrics> {
@@ -2015,6 +2145,10 @@ async function executeDirectorChatRequest(project: Project, data: DirectorInput,
   const manuscriptSource = effectiveScriptSource(project.id)
   if (manuscriptSource) requireEffectiveManuscript(manuscriptSource)
   send({ type: 'progress', stage: 'preparing', text: '正在整理项目设定和对话内容…' })
+  if (data.supplement_draft) {
+    send({ type: 'progress', stage: 'intent', text: '正在核对当前候选栏目与缺口…' })
+    return supplementColumnDraft(project, data, model, provider, send, signal, activity, styleSync, generationAttemptId, resumeCheckpoint)
+  }
   send({ type: 'progress', stage: 'intent', text: '正在理解本次创作意图…' })
   if (data.use_tools && data.focus_artifact === 'all' && !data.adopt_source) return toolDirectorChat(project, data, model, provider, send, signal, activity, styleSync,
     generationAttemptId, resumeCheckpoint)
@@ -2049,10 +2183,28 @@ async function executeDirectorChatRequest(project: Project, data: DirectorInput,
   const generation = activity.start({ kind: 'model', label: '模型处理请求', name: model.name, summary: resolved.data.workflow ? '正在编写当前阶段草稿' : '正在处理创作对话' })
   send({ type: 'progress', stage: 'analysis', text: resolved.data.workflow ? '正在编写当前阶段的可编辑文档…' : '正在分析故事结构、人物动机和当前问题…' })
   const preserved = preservedStageArtifacts(project.id, resolved.data.workflow)
-  const fullText = await directorTextOutput(project, model, provider, resolved.data, prompt, send, signal, activity, redesign?.validate, Boolean(resolved.sourceText), undefined, checkpointContext, legacyCheckpointContext,
-    resolved.data.workflow ? legacyWorkflowCheckpointContexts(resolved.data.workflow, (variant, legacy) => buildScriptDirectorChatPrompt(project,
-      { ...resolved.data, workflow: variant }, { ...resolved, brief: undefined, savedContext, redesignEpisode: redesign?.episodeNumber,
-        legacyArtifactContext: legacy }) + (redesign?.prompt || '')) : [], generationAttemptId, resumeCheckpoint)
+  let fullText: string
+  try {
+    fullText = await directorTextOutput(project, model, provider, resolved.data, prompt, send, signal, activity, redesign?.validate, Boolean(resolved.sourceText), undefined, checkpointContext, legacyCheckpointContext,
+      resolved.data.workflow ? legacyWorkflowCheckpointContexts(resolved.data.workflow, (variant, legacy) => buildScriptDirectorChatPrompt(project,
+        { ...resolved.data, workflow: variant }, { ...resolved, brief: undefined, savedContext, redesignEpisode: redesign?.episodeNumber,
+          legacyArtifactContext: legacy }) + (redesign?.prompt || '')) : [], generationAttemptId, resumeCheckpoint)
+  } catch (error) {
+    const failure = partialStageFailure(error)
+    if (failure && resolved.data.workflow?.stage !== 'episode') {
+      if (currentScriptSourceVersion(project.id) !== sourceVersion) {
+        activity.finish(generation, 'failed', { summary: '上传剧本已变化，候选未发布' })
+        throw Object.assign(new Error('上传剧本已变化，请重新生成；已有文档未修改'), { statusCode: 409 })
+      }
+      const partial = presentPartialStageDraft(project, resolved.data, failure, sourceVersion)
+      if (partial) {
+        activity.finish(generation, 'succeeded', { summary: '模型返回部分栏目，已保留可编辑逐栏候选' })
+        return { ...partial, stage_context, activity: activity.entries, generation_options: resolved.data.generation_options }
+      }
+    }
+    activity.finish(generation, signal.aborted ? 'cancelled' : 'failed', { summary: (error instanceof Error ? error.message : String(error)).slice(0, 3000) })
+    throw error
+  }
   signal.throwIfAborted()
   const generated = directorResult(fullText, resolved.data, resolved.sourceText, preserved)
   if (generated.draft && currentScriptSourceVersion(project.id) !== sourceVersion) {
@@ -2447,7 +2599,8 @@ export function legacyEpisodeStageValue(result: Pick<WorkflowDraft, 'artifacts' 
 async function directorTextOutput(project: Project, model: Model, provider: Provider, data: DirectorInput, prompt: string,
   onEvent: (event: Record<string, unknown>) => void = () => {}, signal?: AbortSignal, activity?: ReturnType<typeof activityRecorder>, validate?: (draft: Parameters<typeof validateWorkflowScenes>[1]) => void, _preserveSource = false,
   onMetrics?: (metrics: TextRequestMetrics) => void, checkpointContext?: string, legacyCheckpointContext?: string,
-  legacyWorkflowContexts: readonly WorkflowCheckpointContext[] = [], generationAttemptId = newId(), resumeCheckpoint = false) {
+  legacyWorkflowContexts: readonly WorkflowCheckpointContext[] = [], generationAttemptId = newId(), resumeCheckpoint = false,
+  preservedCandidates?: WorkflowDraft['artifacts'], singleStage = false) {
   data = { ...data }
   const source = scriptSourceDocument(project.id)
   if (source) completeSourceEvidence(source)
@@ -2480,7 +2633,7 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
     if ((source ? scriptDocumentVersion(source) : null) !== currentScriptSourceVersion(project.id)) throw Object.assign(new Error('原稿已变化，候选已保留，请重新核对'), { statusCode: 409 })
     return JSON.stringify(value)
   }
-  const preserved = preservedStageArtifacts(project.id, data.workflow)
+  const preserved = preservedCandidates ?? preservedStageArtifacts(project.id, data.workflow)
   const manuscript = source ? readEffectiveManuscript(source) : undefined
   const scopedSourceContext = manuscript && !_preserveSource
     ? {
@@ -2603,7 +2756,7 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
       },
     } } : {}),
     legacyWork: retainedLegacyStageWork(data.workflow, generationPrompt, steps!),
-    preserved,
+    preserved, singleStage,
     prompt: task => {
       if ((source ? scriptDocumentVersion(source) : null) !== currentScriptSourceVersion(project.id)) {
         throw Object.assign(new Error('上传剧本已变化，请基于当前有效稿重新生成。'), { statusCode: 409 })
@@ -3615,7 +3768,13 @@ export function buildApp(): FastifyInstance {
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async request => {
     const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)
     required<Project>('projects', id)
-    return discardToolDraft(id, draftId, z.object({ version: z.string().min(1) }).strict().parse(request.body).version)
+    const draft = getToolDraft(id, draftId)
+    const discarded = discardToolDraft(id, draftId, z.object({ version: z.string().min(1) }).strict().parse(request.body).version)
+    // Per-column candidates are also mirrored as generation checkpoints for
+    // crash recovery. An explicit discard must hide both copies; completed work
+    // that belongs to another active task remains untouched.
+    if (draft?.column_draft) clearGenerationCheckpoint(id)
+    return discarded
   })
   app.post('/api/projects/:id/script/director/draft/check', async request => {
     const { id } = parse(idParams, request.params)

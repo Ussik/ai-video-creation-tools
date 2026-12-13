@@ -7,6 +7,7 @@ import type { RevisionTask } from '@video-studio/shared/script/script-revision-t
 import type { SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { ScriptExecution } from '@video-studio/shared/script/script-activity-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
+import type { ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
 import { scriptStageForArtifact } from '@video-studio/shared/script/script-stage-content'
 import { scriptReviewGuidance } from '@video-studio/shared/script/script-quality'
 import type { SkillTaskContext } from '@video-studio/shared/skills/skill-recommendation'
@@ -31,6 +32,7 @@ export type ScriptToolDraft = {
   source_version?: string | null;
   id: string; version: string; kind: 'create' | 'patch' | 'resource'; summary: string; status: 'pending' | 'saved' | 'discarded';
   workflow?: WorkflowDraft;
+  column_draft?: ColumnDraftState;
   identity_review?: SceneIdentityReview[];
   impacts?: DraftImpact[];
   resource_changes?: ResourceChange[];

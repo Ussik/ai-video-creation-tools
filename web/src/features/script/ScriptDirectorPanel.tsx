@@ -2667,6 +2667,29 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     } finally { setWorking(null) }
   }
 
+  async function supplementGenerated() {
+    if (!generated?.tool_draft?.column_draft || busy || working) return
+    setWorking('save'); setError(null)
+    try {
+      // Persist edits first so the targeted request binds the biography the
+      // author is looking at, not the previous server copy.
+      const draft = await syncEditedToolDraft()
+      if (!draft) return
+      const result = await api<{ tool_draft?: ScriptToolDraft; reply?: string }>(`/projects/${detail.id}/script/director/chat`, json('POST', {
+        model_id: modelId, mode, focus_artifact: 'all', use_tools: false,
+        generation_options: options, ...reasoning.request,
+        supplement_draft: { draft_id: draft.id, version: draft.version },
+        messages: [{ role: 'user', text: '只补齐当前候选缺少或依赖已过期的栏目，保留并绑定我已修改的候选正文，完成后给我预览。' }],
+      }))
+      if (result.tool_draft) receiveToolDraft(result.tool_draft)
+      await onRefresh()
+      onNotice(result.reply || '缺失栏目已补齐，仍需你确认后才会写入项目')
+    } catch (issue) {
+      setError(`补齐栏目失败：${readableError(issue)}`)
+      await refreshToolState(true).catch(() => undefined)
+    } finally { setWorking(null) }
+  }
+
   async function saveGenerated(confirmed?: boolean) {
     const coverage = confirmed ? { scene_coverage_confirmed: true } : {}
     const brief = messages.find((message) => message.role === 'user')?.text.trim() || idea.trim()
@@ -3300,6 +3323,8 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     {liveRevision && <RevisionProgress task={liveRevision} working={working === 'chat'} />}
     {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={confirmed => void saveGenerated(confirmed)} onRecheck={() => void recheckGeneratedIdentity()} onDiscard={() => void discardGenerated()}
       onContinue={generated.tool_draft?.revision_task ? continueRevisionTask : undefined}
+      onSupplement={generated.tool_draft?.column_draft ? () => void supplementGenerated() : undefined}
+      supplementing={working === 'save'}
       profileNames={Object.fromEntries((detail.visual_profiles || []).map(profile => [profile.id, `${profile.name} · ${profile.variant}`]))} sceneNames={Object.fromEntries(detail.script.scenes.map(scene => [scene.id, scene.heading]))} />}
     {!artifactsOpen && !workflowOpen && <>
       <div className="sd-composer-context">

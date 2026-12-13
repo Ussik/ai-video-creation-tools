@@ -280,6 +280,83 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
       && (saved.episode_number || 0) === item.episode_number && saved.title === item.title && saved.content === item.content))
     .map((item, position) => ({ ...item, id: `generation-draft:${item.artifact_type}:${item.episode_number}`, position, status: 'draft' })),
   [detail.script_generation_progress, detail.script.artifacts])
+  const generationProgress = detail.script_generation_progress
+  const columnDraft = generationProgress?.draft_id && generationProgress.draft_version ? generationProgress : null
+  const [columnEdits, setColumnEdits] = useState<Record<string, string>>({})
+  const [columnWorking, setColumnWorking] = useState<'save' | 'supplement' | 'commit' | null>(null)
+  const [columnError, setColumnError] = useState<string | null>(null)
+  useEffect(() => {
+    setColumnEdits({})
+    setColumnError(null)
+  }, [columnDraft?.draft_id, columnDraft?.draft_version])
+  const columnMissing = columnDraft?.missing_artifacts || []
+  const columnStale = columnDraft?.stale_artifacts || []
+  const columnIssues = columnDraft?.column_issues || []
+  const columnEditsDirty = Object.entries(columnEdits).some(([key, content]) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
+  const columnById = (key: string) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)
+  async function saveColumnEdits(): Promise<string | null> {
+    if (!columnDraft?.draft_version) return null
+    const version = columnDraft.draft_version
+    const documents = Object.entries(columnEdits).flatMap(([key, content]) => {
+      const artifact = columnById(key)
+      return artifact && artifact.content !== content ? [{ id: `${artifact.artifact_type}:0`, content }] : []
+    })
+    if (!documents.length) return version
+    setColumnWorking('save'); setColumnError(null)
+    try {
+      const saved = await api<{ version: string }>(`/projects/${detail.id}/script/director/tool-drafts/${columnDraft.draft_id}`, json('PUT', { version, documents }))
+      setColumnEdits({})
+      await onRefresh()
+      onNotice('候选修改已保存，正式资料尚未写入')
+      return saved.version
+    } catch (issue) {
+      setColumnError(`保存候选修改失败：${errorMessage(issue)}`)
+      return null
+    } finally { setColumnWorking(null) }
+  }
+  async function supplementColumnDraft() {
+    if (!columnDraft?.draft_version || columnWorking) return
+    setColumnError(null)
+    if (columnEditsDirty) {
+      setColumnError('请先保存候选修改，补齐请求会绑定你修改后的正文')
+      return
+    }
+    if (!planModelId) { setColumnError('请选择文本模型后再补齐'); onOpenModels(); return }
+    setColumnWorking('supplement')
+    try {
+      const result = await api<{ tool_draft?: { version: string }; reply?: string }>(`/projects/${detail.id}/script/director/chat`, json('POST', {
+        model_id: planModelId, mode: 'script', focus_artifact: 'all', use_tools: false,
+        generation_options: detail.script.generation_options, ...planReasoning.request,
+        supplement_draft: { draft_id: columnDraft.draft_id, version: columnDraft.draft_version },
+        messages: [{ role: 'user', text: '只补齐当前候选缺少或依赖已过期的栏目，保留并绑定我已修改的候选正文。' }],
+      }))
+      await onRefresh()
+      onNotice(result.reply || '补齐请求已完成，候选草稿已更新')
+    } catch (issue) {
+      setColumnError(`补齐失败：${errorMessage(issue)}`)
+      await onRefresh().catch(() => undefined)
+    } finally { setColumnWorking(null) }
+  }
+  async function commitColumnDraft() {
+    if (!columnDraft?.draft_version || columnWorking) return
+    if (columnMissing.length || columnStale.length) {
+      setColumnError('请先补齐缺失或依赖过期的栏目，再一次确认保存')
+      return
+    }
+    if (columnEditsDirty) {
+      setColumnError('请先保存候选修改，再确认保存')
+      return
+    }
+    setColumnWorking('commit'); setColumnError(null)
+    try {
+      await api(`/projects/${detail.id}/script/director/tool-drafts/${columnDraft.draft_id}/commit`, json('POST', { version: columnDraft.draft_version, approved: true }))
+      await onRefresh()
+      onNotice('逐栏候选已确认写入项目')
+    } catch (issue) {
+      setColumnError(`确认保存失败：${errorMessage(issue)}`)
+      await onRefresh().catch(() => undefined)
+    } finally { setColumnWorking(null) }
+  }
   const searchableDocuments = useMemo(() => {
     const artifacts = [...pendingArtifacts, ...draft.artifacts]
     const projectDocuments = editorDocumentGroups.flatMap(group => catalogForStage(group.stage).flatMap(item => {
@@ -524,10 +601,21 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   }
 
   function renderGenerationDraft(artifact: ScriptArtifact) {
+    const key = `${artifact.artifact_type}:${artifact.episode_number}`
+    const editable = Boolean(columnDraft)
+    const value = columnEdits[key] ?? artifact.content
+    const missing = columnMissing.map(type => scriptArtifactLabels[type])
+    const stale = columnStale.map(type => scriptArtifactLabels[type])
     return <div className="script-generation-draft" aria-label={`${artifact.title}待确认草稿`}>
-      <div className="script-generation-draft-status"><strong>已保存草稿 · 待确认</strong><span>确认后可编辑</span></div>
-      <RichArtifactEditor key={artifact.id} {...artifactSearchProps(artifact)} label={artifact.title} placeholder=""
-        value={artifact.content} disabled onFocus={clearFormattingFocus} onSelectionChange={clearFormattingFocus} onChange={() => {}} />
+      <div className="script-generation-draft-status"><strong>逐栏候选 · 待确认</strong>
+        <span>{editable ? '可直接修改，保存后保留修订' : '确认后可编辑'}</span>
+        {missing.length > 0 && <span>缺：{missing.join('、')}</span>}
+        {stale.length > 0 && <span>依赖已变化：{stale.join('、')}，需重新补齐</span>}
+        {columnIssues.length > 0 && <span>校验提示：{columnIssues.map(issue => issue.message).join('；')}</span>}
+      </div>
+      <RichArtifactEditor key={`${artifact.id}:${columnDraft?.draft_version || ''}`} {...artifactSearchProps(artifact)} label={artifact.title} placeholder=""
+        value={value} disabled={!editable || Boolean(columnWorking) || disabled} onFocus={clearFormattingFocus} onSelectionChange={clearFormattingFocus}
+        onChange={content => editable && setColumnEdits(current => ({ ...current, [key]: content }))} />
     </div>
   }
 
@@ -841,6 +929,18 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
     </header>
 
     {error && <div className="script-error" role="alert">{error}<Button onClick={() => setError(null)} aria-label="关闭提示" data-workspace-control="" variant="subtle">关闭</Button></div>}
+    {columnDraft && <div className="script-column-draft-bar" role="status" aria-label="逐栏候选状态">
+      <div><strong>逐栏候选草稿</strong>
+        <span>{columnMissing.length ? `缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : columnStale.length ? `依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : '栏目已齐备，可确认保存'}</span>
+        {columnEditsDirty && <span>有未保存的候选修改</span>}
+        {columnError && <span className="script-column-draft-error" role="alert">{columnError}</span>}
+      </div>
+      <div>
+        <Button size="xs" variant="subtle" leftSection={<Save size={13} />} disabled={Boolean(columnWorking) || !columnEditsDirty || disabled} onClick={() => void saveColumnEdits()}>保存候选修改</Button>
+        <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>
+        <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnMissing.length > 0 || columnStale.length > 0 || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
+      </div>
+    </div>}
 
     <section className="script-document" aria-label="剧本文档">
       <aside className="script-document-nav" aria-label="剧本目录">

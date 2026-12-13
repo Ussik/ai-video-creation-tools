@@ -5,7 +5,9 @@ import { scriptArtifactTypes } from '@video-studio/shared/script/script-stage-co
 import { all, db, now, one, run } from '../../infrastructure/database/db.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { effectiveScriptSource, scriptDocumentVersion } from './script-source-versions.js'
-import { workflowGenerationDraftSchema } from './script-workflow.js'
+import { workflowDraftSchema } from './script-workflow.js'
+import { columnDraftMissing, columnDraftTargets } from './script-column-drafts.js'
+import type { ColumnContractIssue } from '@video-studio/shared/script/script-column-draft'
 
 const sourceStep = 'progress:source'
 const progressSource = z.object({ source_version: z.string().min(1).nullable(), task_id: z.string().min(1).optional(), hidden: z.boolean().optional() }).strict()
@@ -25,7 +27,10 @@ function parseJson(raw: string): unknown {
 }
 
 function completeDocuments(value: unknown): Document[] {
-  const parsed = workflowGenerationDraftSchema.safeParse(value)
+  // Candidate validation keeps every individually complete column readable.
+  // Stage completeness is enforced by the draft/commit path, not by hiding an
+  // already validated column from its author.
+  const parsed = workflowDraftSchema.safeParse(value)
   if (!parsed.success) return []
   // Validation may trim strings. The displayed draft must retain the exact
   // accepted bytes, including program-injected historical documents.
@@ -36,17 +41,30 @@ function completeDocuments(value: unknown): Document[] {
   })
 }
 
+type ColumnPlan = { stage: string; requested: string[]; missing: string[]; issues?: ColumnContractIssue[] }
+const columnPlanSchema = z.object({
+  stage: z.string().optional(), requested: z.array(z.string()).optional(), missing: z.array(z.string()).optional(),
+  issues: z.array(z.object({ category: z.enum(['invalid', 'duplicate', 'out_of_scope']), index: z.number().int(),
+    artifact_type: z.string().optional(), message: z.string() }).strict()).optional(),
+}).passthrough()
+
+function columnPlan(value: unknown): ColumnPlan | undefined {
+  const parsed = columnPlanSchema.safeParse(value)
+  return parsed.success ? parsed.data as ColumnPlan : undefined
+}
+
 /** Read-only projection: candidates never become accepted script data here. */
 export function scriptGenerationProgress(projectId: string, resolutionVersion?: string): ScriptGenerationProgress | null {
   const source = effectiveScriptSource(projectId)
   const sourceVersion = source ? scriptDocumentVersion(source) : null
   const accepted = all<Document & { updated_at: string }>('SELECT artifact_type,title,content,episode_number,updated_at FROM script_artifacts WHERE project_id=?', projectId)
-  const retained = (updated_at: string, documents: Document[], checkpoint_key?: string): ScriptGenerationProgress | null => {
+  type Extras = Partial<Pick<ScriptGenerationProgress, 'draft_id' | 'draft_version' | 'missing_artifacts' | 'stale_artifacts' | 'column_issues'>>
+  const retained = (updated_at: string, documents: Document[], checkpoint_key?: string, extras: Extras = {}): ScriptGenerationProgress | null => {
     const pending = documents.filter(document => !accepted.some(saved => saved.artifact_type === document.artifact_type &&
       saved.episode_number === document.episode_number && (saved.title === document.title && saved.content === document.content ||
         checkpoint_key && saved.updated_at >= updated_at)))
     pending.sort((a, b) => a.episode_number - b.episode_number || scriptArtifactTypes.indexOf(a.artifact_type) - scriptArtifactTypes.indexOf(b.artifact_type))
-    return pending.length ? { updated_at, ...(checkpoint_key ? { checkpoint_key } : {}), documents: pending } : null
+    return pending.length ? { updated_at, ...(checkpoint_key ? { checkpoint_key } : {}), ...extras, documents: pending } : null
   }
   const resolution = one<{ payload: string; updated_at: string }>('SELECT payload,updated_at FROM script_draft_resolutions WHERE project_id=?', projectId)
   if (resolution) {
@@ -56,15 +74,30 @@ export function scriptGenerationProgress(projectId: string, resolutionVersion?: 
     if (!value || !resolutionVersion || value.source_version !== resolutionVersion) return null
     return retained(resolution.updated_at, completeDocuments(value.draft))
   }
-  const pending = one<{ payload: string; updated_at: string }>("SELECT payload,updated_at FROM script_tool_drafts WHERE project_id=? AND status='pending'", projectId)
+  const pending = one<{ id: string; version: string; payload: string; updated_at: string }>("SELECT id,version,payload,updated_at FROM script_tool_drafts WHERE project_id=? AND status='pending'", projectId)
   if (pending) {
     const value = parseJson(pending.payload)
     if (!value || typeof value !== 'object') return null
-    const draft = value as { kind?: unknown; source_version?: unknown; workflow?: unknown; documents?: unknown }
+    const draft = value as { kind?: unknown; source_version?: unknown; workflow?: unknown; documents?: unknown; column_draft?: unknown }
     if (draft.kind !== 'create' || draft.source_version !== sourceVersion || !draft.workflow || typeof draft.workflow !== 'object' || !Array.isArray(draft.documents)) return null
     const documents = draft.documents.map(document => document && typeof document === 'object'
       ? { artifact_type: document.artifact_type, title: document.title, content: document.content } : document)
-    return retained(pending.updated_at, completeDocuments({ ...draft.workflow, artifacts: documents }))
+    const parsed = completeDocuments({ ...draft.workflow, artifacts: documents })
+    if (!parsed.length) return null
+    const carrier = {
+      column_draft: draft.column_draft,
+      documents: parsed.map(document => ({ artifact_type: document.artifact_type, title: document.title, content: document.content })),
+      workflow: draft.workflow,
+    } as unknown as import('./script-column-drafts.js').ColumnDraftCarrier
+    const missing = columnDraftMissing(projectId, carrier)
+    const stale = columnDraftTargets(projectId, carrier).stale
+    return retained(pending.updated_at, parsed, undefined, {
+      draft_id: pending.id, draft_version: pending.version,
+      ...(missing.length ? { missing_artifacts: missing } : {}),
+      ...(stale.length ? { stale_artifacts: stale } : {}),
+      ...(draft.column_draft && typeof draft.column_draft === 'object' && Array.isArray((draft.column_draft as { issues?: unknown }).issues) && (draft.column_draft as { issues: ColumnContractIssue[] }).issues.length
+        ? { column_issues: (draft.column_draft as { issues: ColumnContractIssue[] }).issues } : {}),
+    })
   }
 
   const row = one<{ cache_key: string; payload: string; updated_at: string }>('SELECT cache_key,payload,updated_at FROM script_generation_checkpoints WHERE project_id=?', projectId)
@@ -89,12 +122,23 @@ export function scriptGenerationProgress(projectId: string, resolutionVersion?: 
       : prompt.includes('"source_kind":"effective"')) return null
   }
   const documents = new Map<string, Document>()
+  let plan: ColumnPlan | undefined
   const entries = Object.entries(checkpoint.data.steps).sort(([a], [b]) => Number(a.startsWith('work:document:')) - Number(b.startsWith('work:document:')))
   for (const [key, entry] of entries) {
+    if (key.startsWith('work:columns:')) { plan = columnPlan(entry.value); continue }
     if (key !== 'draft' && key !== 'draft:whole' && !/^work:(?:document:)?[^/]+\/draft$/.test(key)) continue
     for (const document of completeDocuments(entry.value)) documents.set(`${document.artifact_type}:${document.episode_number}`, document)
   }
-  return retained(row.updated_at, [...documents.values()], row.cache_key)
+  const values = [...documents.values()]
+  const missing = plan?.missing?.filter((type): type is Document['artifact_type'] => scriptArtifactTypes.includes(type as Document['artifact_type'])) || []
+  const requested = plan?.requested?.filter((type): type is Document['artifact_type'] => scriptArtifactTypes.includes(type as Document['artifact_type'])) || []
+  const carrier = { documents: values.map(document => ({ artifact_type: document.artifact_type, title: document.title, content: document.content })),
+    workflow: { stage: plan?.stage || '', artifact_types: requested.length ? requested : undefined } } as import('./script-column-drafts.js').ColumnDraftCarrier
+  const liveMissing = columnDraftMissing(projectId, carrier).filter(type => missing.length === 0 || missing.includes(type))
+  return retained(row.updated_at, values, row.cache_key, {
+    ...(liveMissing.length ? { missing_artifacts: liveMissing } : {}),
+    ...(plan?.issues?.length ? { column_issues: plan.issues } : {}),
+  })
 }
 
 /** Tokens belong to the exact persisted candidate returned by a JSON run. */

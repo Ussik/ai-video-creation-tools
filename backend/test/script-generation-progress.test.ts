@@ -46,6 +46,19 @@ test('only complete validated document checkpoints are public, and rereading lea
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM scripts WHERE project_id=?').get(f.id)?.n, 0)
 })
 
+test('partial column checkpoints stay readable and name their missing columns after refresh', () => {
+  const f = fixture()
+  bindScriptGenerationProgressSource(f.steps, null)
+  retain(f, 'work:document:characters:characters/draft', { ...draft('characters'), stage: 'characters', episode_number: 0 })
+  retain(f, 'work:columns:characters', { stage: 'characters', requested: ['characters', 'relationships'], missing: ['relationships'],
+    operation: 'generate', intent: 'stage_design', episode_number: 0 })
+  const progress = scriptGenerationProgress(f.id)!
+  assert.deepEqual(progress.documents, [{ ...artifact('characters'), episode_number: 0 }])
+  assert.deepEqual(progress.missing_artifacts, ['relationships'])
+  assert.equal(progress.draft_id, undefined, 'checkpoint-only recovery remains a read-only candidate')
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM script_artifacts WHERE project_id=?').get(f.id)?.n, 0)
+})
+
 test('source metadata rejects changed or removed manuscripts without deleting recovery work', () => {
   const f = fixture(), source = { filename: '原稿.txt', content: '原稿完整正文。', updated_at: '2026-11-09T10:00:00.000Z' }
   run('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)', f.id, source.filename, source.content, source.updated_at)

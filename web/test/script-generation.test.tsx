@@ -44,6 +44,9 @@ async function mount(t: TestContext, detail = project, extraProps: Partial<Pick<
     const path = String(url), body = JSON.parse(String(init?.body || '{}'))
     requests.push({ path, body, method: init?.method || 'GET' })
     if (path.endsWith('/script/commit')) return Response.json(body)
+    if (path.includes('/script/director/tool-drafts/') && (init?.method || 'GET') === 'PUT') return Response.json({ ...body, version: 'v2' })
+    if (path.endsWith('/script/director/chat')) return Response.json({ tool_draft: { id: 'draft-1', version: 'v2' }, reply: '已补齐' })
+    if (path.endsWith('/script/director/tool-drafts/draft-1/commit')) return Response.json({ status: 'saved' })
     throw new Error(`Unexpected request: ${path}`)
   })
   const container = document.createElement('div'); document.body.append(container)
@@ -59,8 +62,9 @@ async function mount(t: TestContext, detail = project, extraProps: Partial<Pick<
   return { container, requests, rerender, openedCanvas: () => openedCanvas, destroy: async () => { await act(() => root.unmount()); container.remove() } }
 }
 
-function withProgress(documents: NonNullable<ProjectDetail['script_generation_progress']>['documents'], detail = project): ProjectDetail {
-  return { ...detail, script_generation_progress: { updated_at: '2026-11-10T04:00:00Z', documents } }
+function withProgress(documents: NonNullable<ProjectDetail['script_generation_progress']>['documents'], detail = project,
+  extra: Partial<NonNullable<ProjectDetail['script_generation_progress']>> = {}): ProjectDetail {
+  return { ...detail, script_generation_progress: { updated_at: '2026-11-10T04:00:00Z', documents, ...extra } }
 }
 
 test('persisted generation drafts appear read-only beside accepted documents without becoming manual edits', async t => {
@@ -73,7 +77,7 @@ test('persisted generation drafts appear read-only beside accepted documents wit
     const outline = view.container.querySelector('[data-script-section="outline"]')!
     assert.match(outline.textContent!, /铜锣草稿中的新主线。/)
     assert.match(outline.textContent!, /保留已确认的大纲/)
-    assert.match(outline.textContent!, /已保存草稿 · 待确认/)
+    assert.match(outline.textContent!, /逐栏候选 · 待确认/)
     assert.equal(outline.querySelector('[contenteditable="false"]')?.textContent, '铜锣草稿中的新主线。')
     assert.equal(outline.querySelector('[contenteditable="true"]')?.textContent, project.script.outline)
     const synopsis = view.container.querySelector('[data-script-section="synopsis"]')!
@@ -84,6 +88,33 @@ test('persisted generation drafts appear read-only beside accepted documents wit
     assert.equal(button('保存').disabled, true)
     assert.deepEqual(detail, before)
     assert.deepEqual(view.requests, [], 'reading a retained draft neither generates nor commits it')
+  } finally { await view.destroy() }
+})
+
+test('a persisted per-column candidate is editable and can request only its gap before one confirmation', async t => {
+  const detail = withProgress([{ artifact_type: 'characters', title: '人物小传', content: '原始小传：林舟是返乡记者。', episode_number: 0 }],
+    project, { draft_id: 'draft-1', draft_version: 'v1', missing_artifacts: ['relationships'] })
+  const view = await mount(t, detail)
+  try {
+    const bar = view.container.querySelector('[aria-label="逐栏候选状态"]')!
+    assert.match(bar.textContent!, /缺 人物关系/)
+    await act(() => button('人物设定').click()); await settle()
+    const section = view.container.querySelector('[data-script-section="characters"]')!
+    const editor = section.querySelector('[contenteditable="true"]') as HTMLElement & { editor: Editor }
+    assert.ok(editor, 'candidate prose is editable before confirmation')
+    await act(() => editor.editor.commands.setContent('<p>编辑后的小传：林舟是调查记者。</p>'))
+    await act(() => button('保存候选修改').click()); await settle()
+    const saved = view.requests.find(request => request.path.includes('/tool-drafts/draft-1') && request.method === 'PUT')
+    assert.ok(saved, 'the manual candidate revision is persisted')
+    assert.equal((saved!.body.documents as Array<{ content: string }>)[0]!.content, '编辑后的小传：林舟是调查记者。')
+    assert.equal(button('确认保存').disabled, true, 'a gap still blocks the single confirmation')
+    await view.rerender(withProgress([{ artifact_type: 'characters', title: '人物小传', content: '编辑后的小传：林舟是调查记者。', episode_number: 0 }],
+      project, { draft_id: 'draft-1', draft_version: 'v2', missing_artifacts: ['relationships'] }))
+    await act(() => button('只补齐缺项').click()); await settle()
+    const supplement = view.requests.find(request => request.path.endsWith('/script/director/chat'))
+    assert.ok(supplement, `the gap uses the targeted supplement route: ${JSON.stringify(view.requests)} bar=${bar.textContent}`)
+    assert.deepEqual(supplement!.body.supplement_draft, { draft_id: 'draft-1', version: 'v2' })
+    assert.equal(supplement!.body.workflow, undefined, 'the server derives the missing scope from the candidate')
   } finally { await view.destroy() }
 })
 
@@ -191,7 +222,7 @@ test('an accepted document supersedes an identical retained draft without duplic
     const section = view.container.querySelector('[data-script-section="synopsis"]')!
     assert.equal(section.textContent!.split(candidate.content).length - 1, 1)
     assert.equal(section.querySelector('[contenteditable="true"]')?.textContent, candidate.content)
-    assert.doesNotMatch(section.textContent!, /已保存草稿 · 待确认/)
+    assert.doesNotMatch(section.textContent!, /逐栏候选 · 待确认/)
     assert.equal(button('保存').disabled, true)
     assert.deepEqual(view.requests, [])
   } finally { await view.destroy() }
@@ -206,7 +237,7 @@ test('pending episode drafts have document navigation and participate in global 
     const episode = view.container.querySelector('[data-script-section="episode-2"]')!
     assert.ok(episode, 'a pending episode can be opened before accepted scenes exist')
     assert.match(episode.textContent!, /独属于待确认分集的巡夜暗号。/)
-    assert.match(episode.textContent!, /已保存草稿 · 待确认/)
+    assert.match(episode.textContent!, /逐栏候选 · 待确认/)
     assert.equal(episode.querySelector('[contenteditable="true"]'), null)
     await act(() => button('故事大纲').click())
     await act(() => button('全文搜索').click())

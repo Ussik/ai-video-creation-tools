@@ -114,7 +114,7 @@ test('the real stage-design route writes every outline column in one body call a
   assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress, null)
 })
 
-test('a stage envelope that omits a column keeps the validated columns and names the gap', { timeout: 10000 }, async t => {
+test('a stage envelope that omits a column keeps the usable columns, names the gap and freezes only its dependents', { timeout: 10000 }, async t => {
   const f = await fixture(), before = f.formal()
   let calls = 0
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
@@ -123,11 +123,17 @@ test('a stage envelope that omits a column keeps the validated columns and names
     calls++
     return response(types.filter(type => type !== 'world'))
   })
-  const failed = await f.chat()
-  assert.ok(failed.statusCode >= 400, failed.body)
-  assert.match(failed.body, /背景设定/)
+  const partial = await f.chat()
+  assert.equal(partial.statusCode, 200, partial.body)
+  const value = partial.json()
   assert.equal(calls, 1, 'a missing column does not start another pass over the stage')
-  assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress, null, 'an incomplete envelope is not published as separate column checkpoints')
+  assert.deepEqual(value.tool_draft.documents.map((doc: any) => doc.artifact_type), ['outline', 'synopsis', 'structure'],
+    'only the columns whose dependencies are satisfied remain usable')
+  assert.deepEqual(value.tool_draft.column_draft.missing, ['world', 'hooks', 'foreshadowing', 'reversals', 'constraints', 'episode_outline'])
+  const progress = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
+  assert.equal(progress.documents.length, 3, 'usable columns are recoverable after refresh')
+  assert.ok(progress.missing_artifacts.includes('world'))
+  assert.ok(progress.missing_artifacts.includes('constraints'), 'a gap freezes its dependents instead of the whole stage')
   assert.deepEqual(f.formal(), before, 'a partial stage cannot change accepted data')
 })
 
