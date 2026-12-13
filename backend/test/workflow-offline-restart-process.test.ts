@@ -15,7 +15,7 @@ const { buildApp } = await import('../src/app.js')
 const { db } = await import('../src/infrastructure/database/db.js')
 const { uploadWorkflowReplaySource, waitForWorkflowReplayAnalysis } = await import('./fixtures/workflow-replay.js')
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
-const childScript = join(repoRoot, 'scripts', 'workflow-replay-restart-child.mjs')
+const childScript = join(repoRoot, 'backend', 'test', 'fixtures', 'workflow-replay-restart-child.mjs')
 const sourceText = '第1集\n1-1 夜 外 街口\n林晚走来。\n'
 after(async () => { await rm(dataDir, { recursive: true, force: true }) })
 
@@ -42,7 +42,7 @@ test('a separate process reusing the same database sees zero new dispatch for an
     db.close()
 
     const { stdout } = await execFileAsync(process.execPath, ['--import', 'tsx', childScript, project.id, model.id, source.updated_at], {
-      cwd: repoRoot, env: { ...process.env, VIDEO_STUDIO_DATA_DIR: dataDir }, maxBuffer: 2 * 1024 * 1024,
+      cwd: repoRoot, env: { ...process.env, VIDEO_STUDIO_DATA_DIR: dataDir }, maxBuffer: 2 * 1024 * 1024, timeout: 30_000,
     })
     const observation = JSON.parse(stdout.trim().split('\n').at(-1)!)
     assert.equal(observation.sourceStatus, 'failed')

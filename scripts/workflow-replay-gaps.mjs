@@ -12,9 +12,11 @@
  *   node --import tsx scripts/workflow-replay-gaps.mjs --strict
  */
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const strict = process.argv.includes('--strict')
 const dataDir = await mkdtemp(join(tmpdir(), 'workflow-replay-contract-'))
@@ -23,10 +25,15 @@ const { buildApp } = await import('../backend/src/app.js')
 const { all, db, one, run } = await import('../backend/src/infrastructure/database/db.js')
 const { retainCandidateReview } = await import('../backend/src/modules/generation/candidate-review-evidence.js')
 const { workflowReplayCoverage, workflowReplayStoryboardCandidate } = await import('../backend/test/fixtures/workflow-replay.js')
-// Capability detection: PR #29 adds target-bound credentials. The same probe
-// runs against the fixed baseline, where these tables do not exist.
+// Capability detection: the known old baseline has no credential module. A
+// module that exists but fails to load is a broken current tree, not legacy.
+const credentialModulePath = fileURLToPath(new URL('../backend/src/modules/storyboard/storyboard-plan-credential.ts', import.meta.url))
+const credentialModuleExists = existsSync(credentialModulePath)
 let credentialApi
-try { credentialApi = await import('../backend/src/modules/storyboard/storyboard-plan-credential.js') } catch { credentialApi = undefined }
+if (credentialModuleExists) {
+  try { credentialApi = await import('../backend/src/modules/storyboard/storyboard-plan-credential.js') }
+  catch (error) { throw new Error('credential module exists but failed to load; refusing to treat it as legacy', { cause: error }) }
+} else credentialApi = undefined
 const hasCredentialContract = !!credentialApi
 
 
@@ -62,19 +69,30 @@ const tableExists = name => !!one("SELECT 1 AS ok FROM sqlite_master WHERE type=
 const receiptCount = projectId => tableExists('model_unit_checkpoints')
   ? one('SELECT COUNT(*) AS total FROM model_unit_checkpoints WHERE project_id=? AND namespace=?', projectId, 'canvas-reference-commits').total : 0
 const json = value => { try { return JSON.parse(value) } catch { return value } }
+function rows(table, sql, ...params) { return tableExists(table) ? all(sql, ...params) : [] }
 const stateSnapshot = projectId => ({
-  shots: all('SELECT id, source_scene_id, duration, deleted_at FROM shots WHERE project_id=? ORDER BY id', projectId),
-  designs: all('SELECT id, canvas_id, canvas_pending, scene_ids FROM storyboard_designs WHERE project_id=? ORDER BY id', projectId),
-  preparations: all('SELECT scene_id, signature, profile_ids FROM script_canvas_preparations WHERE scene_id IN (SELECT id FROM script_scenes WHERE project_id=?) ORDER BY scene_id', projectId),
-  receipts: tableExists('model_unit_checkpoints')
-    ? all('SELECT identity_hash, namespace FROM model_unit_checkpoints WHERE project_id=? ORDER BY identity_hash', projectId) : [],
-  planRequests: all('SELECT request_id, payload_hash, shot_ids FROM shot_plan_requests WHERE project_id=? ORDER BY request_id', projectId),
-  credentials: tableExists('storyboard_plan_credentials')
-    ? all('SELECT id, candidate_signature, target_signature, kind, status, target FROM storyboard_plan_credentials WHERE project_id=? ORDER BY id', projectId)
-      .map(row => ({ ...row, target: json(row.target) })) : [],
-  acceptances: tableExists('storyboard_plan_acceptances')
-    ? all('SELECT acceptance_id, acceptance_key, design_id, payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY acceptance_id', projectId)
-      .map(row => ({ ...row, payload: json(row.payload) })) : [],
+  scenes: rows('script_scenes', 'SELECT id, position, heading, action, dialogue, narration, duration, episode_number, updated_at FROM script_scenes WHERE project_id=? ORDER BY id', projectId),
+  shots: rows('shots', 'SELECT id, source_scene_id, title, prompt, image_prompt, video_prompt, duration, start_state, end_state, cut_note, deleted_at FROM shots WHERE project_id=? ORDER BY id', projectId),
+  designs: rows('storyboard_designs', 'SELECT id, canvas_id, canvas_pending, scene_ids, instructions FROM storyboard_designs WHERE project_id=? ORDER BY id', projectId),
+  preparations: rows('script_canvas_preparations', 'SELECT scene_id, signature, profile_ids FROM script_canvas_preparations WHERE scene_id IN (SELECT id FROM script_scenes WHERE project_id=?) ORDER BY scene_id', projectId),
+  receipts: rows('model_unit_checkpoints', 'SELECT identity_hash, namespace, payload FROM model_unit_checkpoints WHERE project_id=? ORDER BY identity_hash, namespace', projectId)
+    .map(row => ({ ...row, payload: json(row.payload) })),
+  planRequests: rows('shot_plan_requests', 'SELECT request_id, payload_hash, shot_ids FROM shot_plan_requests WHERE project_id=? ORDER BY request_id', projectId),
+  reviewEvidence: rows('candidate_review_evidence', 'SELECT id, family, candidate_signature, source_signature, model_id, model_signature, status, report FROM candidate_review_evidence WHERE project_id=? ORDER BY id', projectId)
+    .map(row => ({ ...row, report: json(row.report) })),
+  credentials: rows('storyboard_plan_credentials', 'SELECT id, candidate_signature, source_signature, target_signature, kind, status, target, model_id, model_signature FROM storyboard_plan_credentials WHERE project_id=? ORDER BY id', projectId)
+    .map(row => ({ ...row, target: json(row.target) })),
+  acceptances: rows('storyboard_plan_acceptances', 'SELECT acceptance_id, acceptance_key, design_id, payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY acceptance_id', projectId)
+    .map(row => ({ ...row, payload: json(row.payload) })),
+  visualProfiles: rows('visual_profiles', 'SELECT id, design_id, kind, name, variant, definition, view_requirements, revision, definition_status FROM visual_profiles WHERE project_id=? ORDER BY id', projectId),
+  sceneBindings: rows('scene_visual_bindings', `SELECT b.scene_id, b.profile_id, b.required FROM scene_visual_bindings b JOIN script_scenes s ON s.id=b.scene_id WHERE s.project_id=? ORDER BY b.scene_id, b.profile_id`, projectId),
+  shotBindings: rows('shot_visual_bindings', `SELECT b.shot_id, b.profile_id, b.usage, b.revision FROM shot_visual_bindings b JOIN shots sh ON sh.id=b.shot_id WHERE sh.project_id=? ORDER BY b.shot_id, b.profile_id`, projectId),
+  checkpoints: rows('script_step_checkpoints', 'SELECT namespace, cache_key, payload, updated_at FROM script_step_checkpoints WHERE project_id=? ORDER BY namespace', projectId),
+  canvases: rows('project_canvases', 'SELECT id, name, position FROM project_canvases WHERE project_id=? ORDER BY id', projectId),
+  canvasNodes: rows('canvas_nodes', 'SELECT id, canvas_id, type, shot_id, model_id, settings FROM canvas_nodes WHERE project_id=? ORDER BY id', projectId)
+    .map(row => ({ ...row, settings: json(row.settings) })),
+  jobs: rows('jobs', 'SELECT id, status, shot_id, result_asset_id FROM jobs WHERE project_id=? ORDER BY id', projectId),
+  assetTasks: rows('asset_tasks', 'SELECT id, status, result_asset_id FROM asset_tasks WHERE project_id=? ORDER BY id', projectId),
 })
 const dispatchSnapshot = () => dispatches()
 const fixedDurationRejection = result => {
@@ -205,6 +223,45 @@ try {
       details: { sceneId: sceneValue.id } }
   })
 
+  await scenario('negative-control-unrelated-422', '无关的 422 不能被固定时长判定接受', async () => {
+    const projectValue = await project('无关422控制')
+    const sceneValue = await scene(projectValue.id, '控制场次', 8)
+    const contextValue = await context(projectValue.id, [sceneValue.id])
+    const before = stateSnapshot(projectValue.id)
+    const result = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/commit`, { signature: contextValue.signature, request_id: randomUUID(),
+      mode: 'update', instructions: '', duration_mode: 'preserve', scenes: [] })
+    const after = stateSnapshot(projectValue.id)
+    return { expected: '422 is observed but the fixed-duration checker rejects it and nothing is written',
+      actual: { status: result.statusCode, body: summarizeBody(result), acceptedByChecker: fixedDurationRejection(result), stateStable: JSON.stringify(before) === JSON.stringify(after) },
+      pass: result.statusCode === 422 && !fixedDurationRejection(result) && JSON.stringify(before) === JSON.stringify(after),
+      details: { sceneId: sceneValue.id } }
+  })
+
+  await scenario('negative-control-review-evidence-write', '仅新增评审证据也必须被判为写副作用', async () => {
+    const projectValue = await project('评审证据控制')
+    const sceneValue = await scene(projectValue.id, '控制场次', 8)
+    const contextValue = await context(projectValue.id, [sceneValue.id])
+    const candidate = workflowReplayStoryboardCandidate(contextValue.scenes)
+    const before = stateSnapshot(projectValue.id)
+    const result = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/review`, { signature: contextValue.signature,
+      model_id: model.id, mode: 'update', instructions: '', duration_mode: 'preserve', document_ids: [], scenes: candidate })
+    const after = stateSnapshot(projectValue.id)
+    return { expected: 'the review write changes the snapshot, so the no-write predicate must be false',
+      actual: { status: result.statusCode, stateStable: JSON.stringify(before) === JSON.stringify(after), reviewRowsBefore: before.reviewEvidence.length, reviewRowsAfter: after.reviewEvidence.length },
+      pass: result.statusCode === 200 && JSON.stringify(before) !== JSON.stringify(after),
+      details: { sceneId: sceneValue.id } }
+  })
+
+  await scenario('negative-control-content-overwrite', '改写内容也必须被快照识别', async () => {
+    const projectValue = await project('内容改写控制')
+    const sceneValue = await scene(projectValue.id, '控制场次', 8)
+    const before = stateSnapshot(projectValue.id)
+    await ok('PATCH', `/api/script-scenes/${sceneValue.id}`, { action: '被改写的内容' })
+    const after = stateSnapshot(projectValue.id)
+    return { expected: 'changing a scene changes the snapshot', actual: { stateStable: JSON.stringify(before) === JSON.stringify(after) },
+      pass: JSON.stringify(before) !== JSON.stringify(after), details: { sceneId: sceneValue.id } }
+  })
+
   await scenario('two-scenes-subset-old-signature', '两场原请求的子集不能借旧签名写入', async () => {
     const projectValue = await project('两场子集旧签名')
     const first = await scene(projectValue.id, '第一场', 8)
@@ -223,6 +280,42 @@ try {
         && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
       details: { originalSceneIds: fullContext.scenes.map(sceneValue => sceneValue.id), originalCandidateScenes: fullCandidate.length,
         originalSignature: fullContext.signature, subsetSceneIds: subset.map(sceneValue => sceneValue.scene_id) } }
+  })
+
+  await scenario('two-scenes-credential-resign-one', '拿两场规划凭据重签一场必须被专用目标/选场错误拒绝', async () => {
+    const projectValue = await project('两场凭据重签一场')
+    const first = await scene(projectValue.id, '第一场', 8)
+    const second = await scene(projectValue.id, '第二场', 8)
+    const fullContext = await context(projectValue.id, [first.id, second.id])
+    const fullCandidate = workflowReplayStoryboardCandidate(fullContext.scenes)
+    const subsetContext = await context(projectValue.id, [first.id])
+    const subsetCandidate = workflowReplayStoryboardCandidate(subsetContext.scenes)
+    let evidence
+    if (hasCredentialContract) {
+      const full = credentialEvidence(projectValue, fullContext, fullCandidate)
+      evidence = credentialApi.retainStoryboardCredential({ projectId: projectValue.id, candidate: subsetCandidate, target: full.target,
+        kind: 'draft', status: 'not_reviewed', report: { issues: [] }, modelId: model.id })
+    } else {
+      // No credential contract in the known baseline: use the full-scope legacy
+      // evidence against a one-scene candidate and require rejection too.
+      evidence = retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate: fullCandidate,
+        source: fullContext.signature, modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } })
+    }
+    const before = stateSnapshot(projectValue.id), dispatchedBefore = dispatchSnapshot()
+    const result = await commit(projectValue.id, subsetContext, subsetCandidate, { review_id: evidence.credential_id || evidence.review_id })
+    const after = stateSnapshot(projectValue.id), dispatchedAfter = dispatchSnapshot()
+    const body = summarizeBody(result), detail = body?.detail || '', code = body?.code
+    const specific = ['storyboard_target_scenes_changed', 'storyboard_candidate_scope_shrunk'].includes(code)
+      || /原规划选场|部分场次|所选场次|范围/.test(detail)
+    return { expected: hasCredentialContract
+        ? '409 with storyboard_target_scenes_changed or explicit scene-scope detail; no write/dispatch'
+        : 'legacy contract rejects the mismatched full-scope evidence; no write/dispatch (not billed as a specific new-contract result)',
+      actual: { status: result.statusCode, code, detail, contract: hasCredentialContract ? 'credential-v1' : 'legacy', specific,
+        stateStable: JSON.stringify(before) === JSON.stringify(after), dispatchedBefore, dispatchedAfter },
+      pass: [409, 422].includes(result.statusCode) && (!hasCredentialContract || specific)
+        && JSON.stringify(before) === JSON.stringify(after) && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
+      details: { originalSceneIds: fullContext.scenes.map(sceneValue => sceneValue.id), selectedSceneId: first.id,
+        originalSignature: fullContext.signature, subsetSignature: subsetContext.signature } }
   })
 
   await scenario('two-scenes-subset-new-single-request', '同一两场任务改用重算子集签名后，用户真正发起的单场新请求仍可用', async () => {

@@ -13,8 +13,8 @@ if (!projectId || !modelId || !sourceUpdatedAt) {
   process.exit(2)
 }
 
-const { buildApp } = await import('../backend/src/app.js')
-const { db, one } = await import('../backend/src/infrastructure/database/db.js')
+const { buildApp } = await import('../../src/app.js')
+const { db, one } = await import('../../src/infrastructure/database/db.js')
 const app = buildApp()
 let dispatches = 0
 globalThis.fetch = async () => { dispatches++; throw new TypeError('restart child must not dispatch') }
