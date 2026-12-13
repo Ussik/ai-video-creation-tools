@@ -860,26 +860,97 @@ test('source dispatch and settlement follow delivery enums, not failed status or
 
 test('director tool-draft commit and discard are separate actions and late conflicts cannot undo success', async () => {
   const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/director/chat', async () => ({ reply: '候选', tool_draft: { id: 'draft-one' } }))
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/commit', async (request, reply) => {
     const fail = (request.body as { fail?: string } | undefined)?.fail
     if (fail === '409') return reply.code(409).send({ code: 'draft_changed' })
+    if (fail === '500') return reply.code(500).send({ code: 'storage_failed' })
     return { status: 'saved' }
   })
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async () => ({ status: 'discarded' }))
   const p = project()
   try {
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/chat`, headers: { 'x-ai-operation-id': 'director-chat-op' }, payload: {} })
     const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: {} })
     assert.equal(commit.statusCode, 200)
-    let view = reconcileOperationCorrelation('director-draft:draft-one')!
+    let view = reconcileOperationCorrelation('director-draft:draft-one:commit')!
     assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.confirmation, 'confirmed'); assert.equal(view.persistence, 'saved')
+    assert.ok(view.links.some(link => link.kind === 'director_tool_draft' && link.to_id === 'director-chat-op'))
+    assert.equal(view.unknown_facts.includes('zero_dispatch_success'), false)
+    assert.equal(view.unknown_facts.includes('director_task_not_persisted'), false)
     const late = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: { fail: '409' } })
     assert.equal(late.statusCode, 409)
-    view = reconcileOperationCorrelation('director-draft:draft-one')!
+    view = reconcileOperationCorrelation('director-draft:draft-one:commit')!
     assert.equal(view.terminal.state, 'succeeded'); assert.ok(view.unknown_facts.includes('request_rejected'))
+    const firstConflict = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-three/commit`, payload: { fail: '409' } })
+    assert.equal(firstConflict.statusCode, 409)
+    const rejectedView = reconcileOperationCorrelation('director-draft:draft-three:commit')!
+    assert.equal(rejectedView.terminal.state, 'unknown'); assert.notEqual(rejectedView.terminal.state, 'running')
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'director-draft:draft-three:commit')
+    assert.equal(reconcileOperationCorrelation('director-draft:draft-three:commit')!.terminal.state, 'unknown')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-three/commit`, payload: {} })
+    assert.equal(reconcileOperationCorrelation('director-draft:draft-three:commit')!.terminal.state, 'succeeded')
+    const writeFailure = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-four/commit`, payload: { fail: '500' } })
+    assert.equal(writeFailure.statusCode, 500)
+    const failedView = reconcileOperationCorrelation('director-draft:draft-four:commit')!
+    assert.equal(failedView.terminal.state, 'failed'); assert.equal(failedView.persistence, 'failed')
+    assert.equal(failedView.model.model_success_count, 0)
     const discard = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-two/discard`, payload: {} })
     assert.equal(discard.statusCode, 200)
-    const discarded = reconcileOperationCorrelation('director-draft:draft-two')!
+    const discarded = reconcileOperationCorrelation('director-draft:draft-two:discard')!
     assert.equal(discarded.terminal.state, 'cancelled'); assert.equal(discarded.terminal.business_success, false)
     assert.equal(discarded.model.model_success_count, 0)
   } finally { await app.close() }
+})
+
+test('trace reason whitelist is preserved in local view and serialized OTLP metadata', async () => {
+  const p = project(), root = beginBusinessOperation({ id: 'trace-export-root', projectId: p, domain: 'other' })!
+  recordOperationTrace(root.id, { trace_state: 'unknown', trace_reason: 'missing_credentials' })
+  assert.equal(reconcileOperationCorrelation(root.id)!.trace.reason, 'missing_credentials')
+  recordOperationTrace(root.id, { trace_state: 'unknown', trace_reason: 'PRIVATE_provider_error' })
+  assert.equal(reconcileOperationCorrelation(root.id)!.trace.reason, 'missing_credentials')
+  const c = capture(), observation = c.tracer.observation({ taskId: 'trace-export-task', owner: 'request',
+    correlation: operationCorrelationMetadataForTrace(root.id) })
+  observation.dispatch({ request_id: 'trace-export-request' })
+  observation.metrics({ request_id: 'trace-export-request', delivery: 'completed' })
+  observation.finish('succeeded', operationCorrelationMetadataForTrace(root.id))
+  await c.tracer.flush()
+  const rootSpan = c.spans().find(span => !span.parentSpanId)!
+  assert.equal(metadata(rootSpan).trace_reason, 'missing_credentials')
+  assert.equal(JSON.stringify(c.batches).includes('PRIVATE_provider_error'), false)
+})
+
+test('cross-project operation aliases cannot merge, delete or resolve another project record', () => {
+  const a = project('alias-project-a'), b = project('alias-project-b')
+  const left = beginBusinessOperation({ id: 'alias-left', projectId: a, domain: 'canvas' })!
+  const right = beginBusinessOperation({ id: 'alias-right', projectId: b, domain: 'canvas' })!
+  linkOperationAlias(left.id, 'shared-alias')
+  linkOperationAlias(right.id, 'shared-alias')
+  assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(left.id))
+  assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(right.id))
+  assert.equal(resolveOperationCorrelation('shared-alias')!.id, left.id)
+  assert.equal(resolveOperationCorrelation('shared-alias', b), undefined)
+  assert.equal(resolveOperationCorrelation('shared-alias', a)!.id, left.id)
+})
+
+test('production shape dispatched with delivery unknown is dispatched but not missing dispatch evidence', () => {
+  const p = project(), runId = 'source-dispatched-unknown', stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-dispatched-revision', p, '{}', '正文', 'f'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'running','{}',?,?)`).run(runId, p, 'source-dispatched-revision', '{}', 'cfg', 'v1', 'p', 's', 'v', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'running','{}',?,?)`).run('source-dispatched-task', runId, 'story:1', '{}', stamp, stamp)
+  db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,1,?,'hash','model','contract-v1','dispatched','unknown','{}',?,?)`).run('source-dispatched-attempt', 'source-dispatched-task', '{}', stamp, stamp)
+  const root = beginBusinessOperation({ id: 'source-dispatched-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.model.dispatch_count, 1)
+  assert.equal(view.model.unknown_dispatch_count, 0)
+  assert.equal(view.model.settlement_count, 0)
+  assert.equal(view.model.model_success_count, 0)
+  assert.equal(view.attempts[0]!.dispatch, 'dispatched')
+  assert.equal(view.attempts[0]!.delivery, 'unknown')
+  assert.equal(view.unknown_facts.includes('dispatch_evidence_missing'), false)
 })

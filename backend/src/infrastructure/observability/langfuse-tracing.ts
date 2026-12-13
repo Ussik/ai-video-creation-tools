@@ -195,6 +195,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
     if (safe.stage) result.correlation_stage = safe.stage
     if (safe.quota_source) result.quota_source = safe.quota_source
     if (safe.trace_state) result.trace_state = safe.trace_state
+    if (safe.trace_reason) result.trace_reason = safe.trace_reason
     if (!business) return result
     const traceRef = opaque('trace', safe.trace_id), rootRef = opaque('trace-root', safe.root_span_id)
     if (traceRef) result.trace_ref = traceRef

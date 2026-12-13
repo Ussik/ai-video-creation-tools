@@ -14,6 +14,7 @@ const { buildApp } = await import('../src/app.js')
 const { db, all, one, run } = await import('../src/infrastructure/database/db.js')
 const { documentTools, getToolDraft } = await import('../src/modules/script/script-document-tools.js')
 const { directorStageContext } = await import('../src/modules/script/script-workflow.js')
+const { listOperationCorrelations, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'work-contract integration must use its own temporary database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -108,6 +109,11 @@ test('the real stage-design route writes every outline column in one body call a
   assert.equal(one('SELECT payload FROM script_generation_checkpoints WHERE project_id=?', f.project.id), undefined, 'the final tool draft replaces generation checkpoints')
   assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress.documents.length, 9, 'pending creation drafts keep every column readable')
   await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${value.tool_draft.id}/commit`, { version: value.tool_draft.version, approved: true })
+  const commitView = reconcileOperationCorrelation(`director-draft:${value.tool_draft.id}:commit`)!
+  assert.equal(commitView.terminal.state, 'succeeded'); assert.equal(commitView.confirmation, 'confirmed'); assert.equal(commitView.persistence, 'saved')
+  assert.ok(commitView.links.some(link => link.kind === 'director_tool_draft'))
+  assert.equal(commitView.unknown_facts.includes('zero_dispatch_success'), false)
+  assert.equal(commitView.unknown_facts.includes('director_task_not_persisted'), false)
   const accepted = f.script().artifacts!
   assert.equal(accepted.filter(doc => scriptStageArtifacts.outline.includes(doc.artifact_type as any)).length, 9)
   assert.deepEqual(accepted.find(doc => doc.artifact_type === 'characters'), before.script.artifacts!.find(doc => doc.artifact_type === 'characters'))
@@ -139,6 +145,8 @@ test('discarding a pending creation draft removes the completed-column display',
   const draft = generated.json().tool_draft
   assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress.documents.length, 9)
   await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/discard`, { version: draft.version })
+  const discardView = reconcileOperationCorrelation(`director-draft:${draft.id}:discard`)!
+  assert.equal(discardView.terminal.state, 'cancelled'); assert.equal(discardView.terminal.business_success, false)
   assert.equal((await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress, null)
   assert.equal(f.script().artifacts?.length, 0)
 })
