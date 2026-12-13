@@ -140,6 +140,34 @@ test('episode integrity / null, empty, extra-field and zero-duration slots rende
   }
 })
 
+test('episode identity review blocks confirmation and exposes an explicit old-scene id field', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = { heading: '甲', location: '', time_of_day: '', characters: '', action: '甲动作。', dialogue: '', narration: '', duration: 10 }
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文没有分场标记。' }], scenes: [scene],
+    tool_draft: { id: 'draft', version: 'v1', kind: 'create', summary: '补齐全集', status: 'pending', documents: [],
+      workflow: { stage: 'episode', operation: 'supplement', episode_number: 1, artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '手写正文没有分场标记。' }], scenes: [scene] },
+      identity_review: [{ scene_index: 0, message: '第 1 场无法唯一确认对应旧场', candidates: [{ id: 'old-1', heading: '甲' }] }] } }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    assert.equal(button('先核对分场身份').disabled, true)
+    await act(() => button('查看分场').click())
+    await act(() => button('编辑').click())
+    const field = container.querySelector<HTMLInputElement>('input[aria-label="第1场原场次ID"]')!
+    assert.ok(field)
+    assert.match(field.placeholder, /old-1/)
+    await act(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(field, 'old-1')
+      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    assert.equal(state.scenes[0]!.source_scene_id, 'old-1')
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
 test('activity result summary is not repeated when the assistant reply already displays it', async () => {
   const { default: DirectorActivity } = await import('../src/features/script/DirectorActivity')
   const execution = { title: '确认分场', request: '保存草稿', started_at: Date.now(), outcome: { kind: 'draft' as const, summary: '分场需要作者核对。' } }

@@ -72,6 +72,8 @@ export type ScriptToolDraft = {
   source_version?: string | null
   id: string; version: string; kind: 'create' | 'patch' | 'resource'; summary: string; documents: ToolDraftDocument[];
   workflow?: WorkflowDraft; scene_version?: string; status: 'pending' | 'saved' | 'discarded'
+  /** Editable scene-to-saved-scene identity conflicts; blocks confirmation. */
+  identity_review?: SceneIdentityReview[]
   scene_changes?: Array<{ id: string; version: string; episode_number: number; original: z.infer<typeof workflowScene>; scene: z.infer<typeof workflowScene> }>
   impacts?: DraftImpact[]
   resource_changes?: ResourceChange[]
@@ -291,9 +293,17 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
     if (input.scenes.length !== (draft.scene_changes?.length || 0)) problem('只能编辑本次修订涉及的场次，不能新增或删除场次')
     draft.scene_changes = draft.scene_changes?.map((change, index) => ({ ...change, scene: workflowScene.parse(input.scenes![index]) }))
   }
+  if (draft.workflow?.stage === 'episode' && draft.workflow.operation !== 'regenerate') {
+    const current = { scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', projectId) } as ScriptSnapshot
+    const review = bindEpisodeSceneIdentities(draft.workflow, current, { allowReview: true, allowPartial: true })
+    draft.identity_review = review.length ? review : undefined
+    // Keep the author's corrected scenes even when identity is still ambiguous;
+    // confirmation stays blocked until the same matcher succeeds.
+    if (!review.length) validateWorkflowScenes(current, draft.workflow)
+  }
   if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
     workflowGenerationDraftSchema.parse(draft.workflow)
-    validateWorkflowScenes({ scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', projectId) }, draft.workflow)
+    if (draft.workflow.operation === 'regenerate') validateWorkflowScenes({ scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', projectId) }, draft.workflow)
     if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && (doc.content !== doc.original_content || savedToolDocuments(projectId).find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
   }
   draft.impacts = documentDraftImpacts(projectId, savedToolDocuments(projectId), draft.documents, draftSceneIds(draft))
@@ -342,52 +352,71 @@ function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: st
   }
 }
 
-/** Match a writer's scenes without source IDs to saved scenes by content, never
- * by count or array index. Only a unique best match is bound. Reordered scenes
- * keep their own shot/material identity; added scenes stay new. An unmatched
- * saved scene or a tie means the preview cannot be applied safely. */
-function matchEpisodeSceneIdentities(draft: WorkflowDraft, sources: ScriptScene[]) {
-  const candidates = draft.scenes.map(scene => {
-    const evidence = sceneEvidence(scene)
-    const scored = sources.map(source => {
-      const saved = sceneEvidence(source)
-      let score = 0
-      if (evidence.heading && evidence.heading === saved.heading) score += 4
-      for (const passage of saved.passages) if (evidence.text.includes(passage)) score += 3
-      if (saved.heading && evidence.text.includes(saved.heading)) score += 1
-      return { id: source.id, score }
-    }).filter(item => item.score > 0).sort((a, b) => b.score - a.score)
-    return { scene, scored }
-  })
-  const owner = new Map<string, number>(), assigned = new Map<number, string>()
-  const ambiguous = new Set<number>()
-  for (const [index, { scored }] of candidates.entries()) {
-    if (!scored.length) continue
-    if (scored.length > 1 && scored[0]!.score === scored[1]!.score) { ambiguous.add(index); continue }
-    const id = scored[0]!.id
-    if (owner.has(id)) { ambiguous.add(index); ambiguous.add(owner.get(id)!); continue }
-    owner.set(id, index); assigned.set(index, id)
-  }
-  const unmatched = sources.filter(source => !owner.has(source.id))
-  if (ambiguous.size || unmatched.length) {
-    const slots = [...new Set([...ambiguous].map(index => index + 1)
-      .concat(unmatched.map(source => sources.indexOf(source) + 1)))].sort((a, b) => a - b)
-    throw Object.assign(new Error(`无法唯一确认第 ${slots.join('、')} 场与已有场次的对应关系；镜头和素材尚未改动。请核对预览后重试，或使用重新设计并明确绑定原场次ID。`),
-      { statusCode: 409, code: 'episode_scene_identity_review_required' })
-  }
-  draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: Array<{ id: string; heading: string }> }
+function sourceCandidates(sources: ScriptScene[]) {
+  return sources.map(source => ({ id: source.id, heading: source.heading }))
+}
+function sceneMatchScore(scene: WorkflowDraft['scenes'][number], source: ScriptScene) {
+  const evidence = sceneEvidence(scene), saved = sceneEvidence(source)
+  let score = 0
+  if (evidence.heading && evidence.heading === saved.heading) score += 4
+  for (const passage of saved.passages) if (evidence.text.includes(passage)) score += 3
+  if (saved.heading && evidence.text.includes(saved.heading)) score += 1
+  return score
 }
 
-/** A version-matched ordinary update keeps the existing scene rows (and their
- * shots/bindings) instead of replacing the episode. Explicit source IDs from a
- * redesign are validated below. Without IDs, content must identify each saved
- * scene uniquely; the caller never deletes scenes implicitly. */
-export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: ScriptSnapshot) {
-  if (draft.stage !== 'episode' || draft.operation === 'regenerate') return
+/** Match the draft's scenes to saved scenes by content, never by count or
+ * array index. Unique best matches are bound; unresolved or tied slots are
+ * returned as editable review entries so the author can distinguish them. */
+export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: ScriptSnapshot, options: { allowReview?: boolean; allowPartial?: boolean } = {}): SceneIdentityReview[] {
+  if (draft.stage !== 'episode' || draft.operation === 'regenerate') return []
   const sources = current.scenes.filter(scene => scene.episode_number === draft.episode_number).sort((a, b) => a.position - b.position)
-  if (!sources.length || draft.scene_issues?.length || draft.scenes.some(scene => scene.source_scene_id)) return
-  if (draft.scenes.length < sources.length) problem('本集已有场次不能通过普通草稿静默删除；请先明确删除要移除的场次')
-  matchEpisodeSceneIdentities(draft, sources)
+  if (!sources.length) return []
+  const claimed = new Map<string, number>(), assigned = new Map<number, string>()
+  const issues: SceneIdentityReview[] = []
+  for (const [index, scene] of draft.scenes.entries()) {
+    if (!scene.source_scene_id) continue
+    const id = scene.source_scene_id
+    if (!sources.some(source => source.id === id)) issues.push({ scene_index: index,
+      message: `第 ${index + 1} 场填写的原场次ID不属于本集，请更正或填写本集已有场次ID`, candidates: sourceCandidates(sources) })
+    else if (claimed.has(id)) issues.push({ scene_index: index,
+      message: `第 ${index + 1} 场与第 ${claimed.get(id)! + 1} 场使用了同一个原场次ID，请明确区分`, candidates: sourceCandidates(sources) })
+    else { claimed.set(id, index); assigned.set(index, id) }
+  }
+  for (const [index, scene] of draft.scenes.entries()) {
+    if (assigned.has(index) || issues.some(issue => issue.scene_index === index)) continue
+    const scoredAll = sources.map(source => ({ id: source.id, heading: source.heading, score: sceneMatchScore(scene, source) }))
+      .filter(item => item.score > 0).sort((a, b) => b.score - a.score)
+    const scored = scoredAll.filter(item => !claimed.has(item.id))
+    if (scored.length && (scored.length === 1 || scored[0]!.score > scored[1]!.score)) {
+      if (draft.scenes.some(scene => scene.source_scene_id) && !options.allowPartial) {
+        issues.push({ scene_index: index, message: `第 ${index + 1} 场缺少原场次ID；部分场次带ID时其余旧场也必须明确填写`, candidates: sourceCandidates(sources) })
+        continue
+      }
+      claimed.set(scored[0]!.id, index); assigned.set(index, scored[0]!.id)
+    } else if (scored.length) {
+      issues.push({ scene_index: index, message: `第 ${index + 1} 场无法唯一确认对应旧场，请修改标题/正文或填写原场次ID`,
+        candidates: scored.map(({ id, heading }) => ({ id, heading })) })
+    } else if (scoredAll.length) {
+      issues.push({ scene_index: index, message: `第 ${index + 1} 场与已对应旧场内容相近，但没有剩余旧场可唯一对应；请确认它是新场并修改差异，或填写原场次ID`,
+        candidates: scoredAll.map(({ id, heading }) => ({ id, heading })) })
+    }
+  }
+  const mentioned = new Set(issues.flatMap(issue => issue.candidates.map(candidate => candidate.id)))
+  for (const source of sources) {
+    if (claimed.has(source.id)) continue
+    const bad = draft.scene_issues?.find(issue => (issue.raw as { source_scene_id?: unknown } | null)?.source_scene_id === source.id)
+    if (bad) { claimed.set(source.id, -1); continue }
+    if (mentioned.has(source.id)) continue
+    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`, candidates: sourceCandidates(sources) })
+  }
+  draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
+  if (issues.length && !options.allowReview) {
+    const first = issues[0]!, partial = issues.some(issue => issue.message.includes('部分场次带ID'))
+    throw Object.assign(new Error(`${first.message}${issues.length > 1 ? `；另有 ${issues.length - 1} 项身份待核对` : ''}。草稿、镜头和已选素材尚未修改。`),
+      { statusCode: partial ? 422 : 409, code: partial ? 'episode_scene_identity_missing' : 'episode_scene_identity_review_required', identity_review: issues })
+  }
+  return issues
 }
 
 export function episodeDraftCoverage(draft: WorkflowDraft) {
@@ -1357,13 +1386,14 @@ export function documentTools(context: ToolsContext) {
             }
           }
           const snapshot = context.script()
-          bindEpisodeSceneIdentities(data, snapshot)
-          validateWorkflowScenes(snapshot, data)
+          const identityReview = data.stage === 'episode' && !regenerating ? bindEpisodeSceneIdentities(data, snapshot, { allowReview: true, allowPartial: true }) : []
+          if (!identityReview.length) validateWorkflowScenes(snapshot, data)
           if (regenerating && data.stage === 'episode' && snapshot.scenes.filter(scene => scene.episode_number === data.episode_number).some(scene => readScenes.get(scene.id) !== version(scene))) problem('重新设计本集前请分页读完全部分场当前原文，保留原场次ID和镜头关联')
           await context.validateCreation?.(data, regenerating ? [] : stageDocuments.filter((doc): doc is ToolDocument => !!doc))
           context.signal?.throwIfAborted()
           const documents = data.artifacts.map((doc, index) => ({ ...doc, id: stageDocuments[index]?.id || `${doc.artifact_type}:${data.episode_number}`, episode_number: data.episode_number, version: stageDocuments[index]?.version || '', original_content: stageDocuments[index]?.content || '', replacements: regenerating && stageDocuments[index] ? [{ find: stageDocuments[index]!.content, replace: doc.content, reason: '创作者明确要求重新设计此阶段' }] : [] }))
           const draft: ScriptToolDraft = { id: newId(), version: newId(), kind: 'create', source_version: sourceVersion, summary: `${data.stage === 'episode' ? `第 ${data.episode_number} 集` : data.artifacts[0]!.title}${regenerating ? '重新设计' : ''}草稿`, status: 'pending', workflow: data,
+            ...(identityReview.length ? { identity_review: identityReview } : {}),
             ...(data.stage === 'episode' ? { scene_version: episodeSceneVersion(snapshot, data.episode_number) } : {}), documents }
           if (regenerating) draft.impacts = documentDraftImpacts(projectId, docs(), documents, draftSceneIds(draft))
           resultDraft = persistDraft(projectId, draft)
@@ -1513,9 +1543,14 @@ export function documentTools(context: ToolsContext) {
           if (data.scenes && draft.workflow?.stage !== 'episode') problem('只有分集生成或重新设计草稿可整理完整分场；局部修订用scene_changes保留ID')
           if (data.summary) draft.summary = data.summary
           if (draft.workflow) draft.workflow = editedWorkflow(draft.workflow, draft.documents, data.scenes)
+          if (draft.workflow?.stage === 'episode' && draft.workflow.operation !== 'regenerate') {
+            const review = bindEpisodeSceneIdentities(draft.workflow, context.script(), { allowReview: true, allowPartial: true })
+            draft.identity_review = review.length ? review : undefined
+            if (!review.length) validateWorkflowScenes(context.script(), draft.workflow)
+          }
           if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
             workflowGenerationDraftSchema.parse(draft.workflow)
-            validateWorkflowScenes(context.script(), draft.workflow)
+            if (draft.workflow.operation === 'regenerate') validateWorkflowScenes(context.script(), draft.workflow)
             if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && doc.content !== doc.original_content)) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
           }
           await reviewDialogueDraft(draft)

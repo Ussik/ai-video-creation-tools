@@ -25,11 +25,13 @@ export function scriptOperationSkillTask(action: DocumentAction | null, workflow
   if (workflow) return { workflow_stage: workflow.stage, ...(workflow.intent === 'source_outline' ? { task_kind: 'source_analysis' } : {}) }
   return undefined
 }
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: Array<{ id: string; heading: string }> }
 export type ScriptToolDraft = {
   source_update?: ScriptSourceUpdate;
   source_version?: string | null;
   id: string; version: string; kind: 'create' | 'patch' | 'resource'; summary: string; status: 'pending' | 'saved' | 'discarded';
   workflow?: WorkflowDraft;
+  identity_review?: SceneIdentityReview[];
   impacts?: DraftImpact[];
   resource_changes?: ResourceChange[];
   revision_task?: RevisionTask;

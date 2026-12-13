@@ -349,12 +349,135 @@ test('director tool-draft supplement maps reversed scenes by content or blocks a
   db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(ambiguousFixture.project.id)
   const ambiguousBefore = ambiguousFixture.formal()
   mockScenes(t, [first, first], `第1场 ${first.heading}\n${first.action}\n${first.dialogue}`, '第1集')
-  const blocked = await app.inject({ method: 'POST', url: `${ambiguousFixture.director}/chat`, payload: { model_id: ambiguousFixture.model.id, mode: 'script', use_tools: true, workflow, messages: [{ role: 'user', text: '补齐本集缺失正文和分场。' }] } })
-  assert.equal(blocked.statusCode, 409, blocked.body)
-  assert.equal(JSON.parse(blocked.body).code, 'episode_scene_identity_review_required')
+  const ambiguousPreview = await app.inject({ method: 'POST', url: `${ambiguousFixture.director}/chat`, payload: { model_id: ambiguousFixture.model.id, mode: 'script', use_tools: true, workflow, messages: [{ role: 'user', text: '补齐本集缺失正文和分场。' }] } })
+  assert.equal(ambiguousPreview.statusCode, 200, ambiguousPreview.body)
+  const ambiguousTool = JSON.parse(ambiguousPreview.body).tool_draft
+  assert.ok(ambiguousTool.identity_review.length)
+  const ambiguousCommit = await app.inject({ method: 'POST', url: `${ambiguousFixture.director}/tool-drafts/${ambiguousTool.id}/commit`, payload: { version: ambiguousTool.version, approved: true } })
+  assert.equal(ambiguousCommit.statusCode, 409, ambiguousCommit.body)
+  assert.equal(JSON.parse(ambiguousCommit.body).code, 'episode_scene_identity_review_required')
   assert.deepEqual(ambiguousFixture.formal(), ambiguousBefore)
   assert.equal(ambiguousFixture.formal().scenes[0]!.id, ambiguousSaved.id)
 })
+
+async function repairFixture() {
+  const f = await fixture()
+  const first = threeScenes[0]!, second = threeScenes[2]!
+  const firstBody = `第1场 ${first.heading}\n${first.action}\n${first.dialogue}\n第2场 ${second.heading}\n${second.action}\n${second.dialogue}`
+  await adopt(f, { draft: legacyDraft([first, second], firstBody) }, 200)
+  const saved = f.formal().scenes
+  const firstId = saved.find(scene => scene.heading === first.heading)!.id
+  const secondId = saved.find(scene => scene.heading === second.heading)!.id
+  const shots = await api<{ shots: Array<{ id: string; source_scene_id: string }> }>('POST', `/api/projects/${f.project.id}/script/convert-to-shots`, { scene_ids: [firstId, secondId] })
+  const assetId = `asset-${f.project.id}`
+  db.prepare('INSERT INTO assets (id, project_id, shot_id, kind, filename, path, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(assetId, f.project.id, shots.shots[0]!.id, 'image', '旧素材.png', '/fixture/image.png', 'generated', new Date().toISOString())
+  db.prepare('UPDATE shots SET selected_asset_id=? WHERE id=?').run(assetId, shots.shots[0]!.id)
+  db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(f.project.id)
+  return { f, first, second, firstId, secondId, shots, assetId }
+}
+
+function toolSupplementMock(t: TestContext, scenes: unknown[], content: string, counter: { calls: number }) {
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    counter.calls++
+    assert.match(String(url), /episode-scenes-fixture\.invalid/)
+    return Response.json({ output_text: JSON.stringify({ artifacts: [{ ...artifacts[0], content, title: '第1集' }], scenes }) })
+  })
+}
+
+async function supplementDraft(f: Awaited<ReturnType<typeof fixture>>, content?: string) {
+  return api('POST', `${f.director}/chat`, { model_id: f.model.id, mode: 'script', use_tools: true,
+    workflow: { stage: 'episode', operation: 'supplement', scope: 'episode', episode_number: 1, intent: 'stage_design', artifact_types: ['episode_script'] },
+    messages: [{ role: 'user', text: '补齐本集缺失正文和分场，先给预览。' }] })
+}
+
+test('tool supplement keeps a bad new slot editable and applies the author correction without another model call', async t => {
+  const { f, first, second, firstId, secondId, shots, assetId } = await repairFixture()
+  const counter = { calls: 0 }
+  const bad = { ...threeScenes[1], heading: '', action: '新增场动作保留。' }
+  toolSupplementMock(t, [first, bad, second], `第1场 ${first.heading}\n${first.action}\n第2场 新增场\n新增场动作保留。\n第3场 ${second.heading}\n${second.action}`, counter)
+  const preview = await supplementDraft(f)
+  const tool = preview.tool_draft
+  assert.equal(counter.calls, 1)
+  assert.deepEqual(tool.workflow.scenes.map((scene: typeof first) => scene.heading), [first.heading, second.heading])
+  assert.equal(tool.workflow.scenes[0].source_scene_id, firstId)
+  assert.equal(tool.workflow.scenes[1].source_scene_id, secondId)
+  assert.equal(tool.workflow.scene_issues[0].index, 1)
+  assert.match(JSON.stringify(tool.workflow.scene_issues[0].raw), /新增场动作保留/)
+  const corrected = [
+    tool.workflow.scenes[0],
+    { ...bad, heading: '新增场', duration: 10 },
+    tool.workflow.scenes[1],
+  ]
+  const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: tool.version,
+    documents: tool.documents.map(({ id, content }: any) => ({ id, content })),
+    scenes: corrected.map(({ episode_number: _episode, ...scene }: any) => scene) })
+  assert.equal(edited.identity_review, undefined)
+  const reopened = await api('GET', `${f.director}/tool-drafts/${tool.id}`)
+  assert.equal(reopened.status, 'pending')
+  assert.deepEqual(reopened.workflow.scenes.map((scene: typeof first) => scene.heading), [first.heading, '新增场', second.heading])
+  assert.equal(counter.calls, 1, 'repair, save and reopen do not call the model')
+  await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: reopened.version, approved: true, scene_coverage_confirmed: true })
+  assert.equal(counter.calls, 1, 'confirmation does not call the model')
+  const final = f.formal().scenes.filter(scene => scene.episode_number === 1)
+  assert.deepEqual(final.map(scene => scene.heading), [first.heading, '新增场', second.heading])
+  assert.equal(final[0]!.id, firstId)
+  assert.equal(final[2]!.id, secondId)
+  assert.ok(![firstId, secondId].includes(final[1]!.id))
+  assert.equal(all<{ id: string; source_scene_id: string | null; selected_asset_id: string | null }>('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+    .find(shot => shot.source_scene_id === firstId)!.selected_asset_id, assetId)
+  assert.equal(shots.shots.length, 2)
+  const repeated = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: reopened.version, approved: true, scene_coverage_confirmed: true } })
+  assert.equal(repeated.statusCode, 409)
+  assert.deepEqual(f.formal().scenes.filter(scene => scene.episode_number === 1), final)
+})
+
+test('tool supplement keeps a bad old slot editable with its source id and applies the correction', async t => {
+  const { f, first, second, firstId, secondId } = await repairFixture()
+  const counter = { calls: 0 }
+  const badOld = { ...second, duration: 0 }
+  toolSupplementMock(t, [first, badOld], `第1场 ${first.heading}\n${first.action}\n第2场 ${second.heading}\n${second.action}`, counter)
+  const preview = await supplementDraft(f)
+  const tool = preview.tool_draft
+  assert.deepEqual(tool.workflow.scenes.map((scene: typeof first) => scene.heading), [first.heading])
+  assert.equal(tool.workflow.scenes[0].source_scene_id, firstId)
+  assert.equal(tool.workflow.scene_issues[0].index, 1)
+  const corrected = [tool.workflow.scenes[0], { ...badOld, duration: 10, source_scene_id: secondId }]
+  const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: tool.version,
+    documents: tool.documents.map(({ id, content }: any) => ({ id, content })), scenes: corrected })
+  assert.equal(edited.identity_review, undefined)
+  await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: edited.version, approved: true, scene_coverage_confirmed: true })
+  const final = f.formal().scenes.filter(scene => scene.episode_number === 1)
+  assert.deepEqual(final.map(scene => scene.id), [firstId, secondId])
+  assert.equal(counter.calls, 1)
+})
+
+test('tool supplement persists ambiguous identity for reopen and resolves only with explicit old ids', async t => {
+  const f = await fixture()
+  const twin = { ...threeScenes[0], heading: '同名场', action: '完全相同的动作。', dialogue: '完全相同的对白。' }
+  await adopt(f, { draft: legacyDraft([twin, twin], `第1场 ${twin.heading}\n${twin.action}\n第2场 ${twin.heading}\n${twin.action}`) }, 200, true)
+  const ids = f.formal().scenes.map(scene => scene.id)
+  db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(f.project.id)
+  const counter = { calls: 0 }
+  toolSupplementMock(t, [twin, twin], `第1场 ${twin.heading}\n${twin.action}\n第2场 ${twin.heading}\n${twin.action}`, counter)
+  const preview = await supplementDraft(f)
+  const tool = preview.tool_draft
+  assert.equal(tool.identity_review.length, 2)
+  const before = f.formal()
+  const blocked = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: tool.version, approved: true, scene_coverage_confirmed: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'episode_scene_identity_review_required')
+  assert.deepEqual(f.formal(), before, 'ambiguous identity writes nothing')
+  const reopened = await api('GET', `${f.director}/tool-drafts/${tool.id}`)
+  assert.equal(reopened.identity_review.length, 2)
+  const corrected = [{ ...twin, source_scene_id: ids[1] }, { ...twin, source_scene_id: ids[0] }]
+  const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: reopened.version,
+    documents: reopened.documents.map(({ id, content }: any) => ({ id, content })), scenes: corrected })
+  assert.equal(edited.identity_review, undefined)
+  await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: edited.version, approved: true, scene_coverage_confirmed: true })
+  assert.deepEqual(f.formal().scenes.map(scene => scene.id), [ids[1], ids[0]])
+  assert.equal(counter.calls, 1)
+})
+
 test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {
   for (const useTools of [true, false]) await t.test(useTools ? 'tool draft' : 'JSON draft', async t => {
     const f = await fixture(), before = f.formal(), contracts: string[] = []
