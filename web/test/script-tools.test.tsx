@@ -195,24 +195,68 @@ test('an ordinary non-tool draft shows identity review and unlocks after a clean
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
-test('a missing old scene is visible and can be restored as an explicit claim', async () => {
+test('a missing old scene is visible and restored at first, middle or tail position', async () => {
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']
-  const scene = { heading: '新场', location: '', time_of_day: '', characters: '', action: '新动作。', dialogue: '', narration: '', duration: 10 }
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  for (const [label, missing, scenes, suggested, expected] of [
+    ['first', '甲', [scene('乙'), scene('丙')], 0, ['甲', '乙', '丙']],
+    ['middle', '乙', [scene('甲'), scene('丙')], 1, ['甲', '乙', '丙']],
+    ['tail', '丙', [scene('甲'), scene('乙')], 2, ['甲', '乙', '丙']],
+  ] as const) {
+    let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文' }], scenes: [...scenes],
+      identity_review: [{ scene_index: null, message: `旧场「${missing}」尚未在草稿中保留，请补回或填写其原场次ID`, suggested_index: suggested,
+        candidates: [{ id: `old-${missing}`, heading: missing, action: `${missing}动作。`, duration: 10 }] }] }
+    const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+    const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+      onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+    try {
+      await act(() => render(state))
+      assert.match(container.textContent!, new RegExp(`旧场「${missing}」尚未在草稿中保留`))
+      const text = suggested >= scenes.length ? `补回旧场「${missing}」到末尾` : `补回旧场「${missing}」到第 ${suggested + 1} 场前`
+      await act(() => button(text).click())
+      assert.deepEqual(state.scenes.map(item => item.heading), expected, label)
+      assert.equal(state.scenes.find(item => item.heading === missing)!.source_scene_id, `old-${missing}`)
+    } finally { await act(() => root.unmount()); container.remove() }
+  }
+})
+
+test('restoring a missing first scene keeps an unrelated bad slot after it', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
   let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
-    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 新场\n新动作。' }], scenes: [scene],
-    identity_review: [{ scene_index: null, message: '旧场「甲」尚未在草稿中保留，请补回或填写其原场次ID',
-      candidates: [{ id: 'old-1', heading: '甲', action: '甲动作。', duration: 10 }] }] }
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文' }], scenes: [scene('乙')],
+    scene_issues: [{ index: 1, raw: { ...scene('坏场'), heading: '' }, problems: [{ field: 'heading', message: '标题不能为空' }] }],
+    identity_review: [{ scene_index: null, message: '旧场「甲」尚未在草稿中保留', suggested_index: 0, candidates: [{ id: 'old-a', heading: '甲', action: '甲动作。', duration: 10 }] }] }
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
   const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
     onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
   try {
     await act(() => render(state))
-    assert.match(container.textContent!, /旧场「甲」尚未在草稿中保留/)
-    await act(() => button('补回旧场「甲」').click())
-    assert.equal(state.scenes.length, 2)
-    assert.equal(state.scenes[1]!.source_scene_id, 'old-1')
-    assert.equal(state.scenes[1]!.heading, '甲')
+    await act(() => button('补回旧场「甲」到第 1 场前').click())
+    assert.deepEqual(state.scenes.map(item => item.heading), ['甲', '乙'])
+    assert.equal(state.scene_issues?.length, 1)
+    assert.equal(state.scene_issues[0]!.index, 2, 'the bad slot stays after the restored scene')
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a missing old scene without body evidence waits for an explicit position', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = { heading: '甲', location: '', time_of_day: '', characters: '', action: '甲动作。', dialogue: '', narration: '', duration: 10 }
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '无分场标记正文' }], scenes: [scene],
+    identity_review: [{ scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: null,
+      candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    assert.ok(container.querySelector('input[aria-label="补回旧场「乙」的位置"]'), 'ambiguous insertion exposes a position choice')
+    assert.equal(state.scenes.length, 1)
   } finally { await act(() => root.unmount()); container.remove() }
 })
 

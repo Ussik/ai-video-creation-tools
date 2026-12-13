@@ -26,7 +26,7 @@ export function scriptOperationSkillTask(action: DocumentAction | null, workflow
   return undefined
 }
 export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[] }
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[]; suggested_index?: number | null }
 export type ScriptToolDraft = {
   source_update?: ScriptSourceUpdate;
   source_version?: string | null;

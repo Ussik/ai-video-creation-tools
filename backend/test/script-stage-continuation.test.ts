@@ -465,6 +465,26 @@ test('cumulative 60+40 keeps all scenes and 60+41 returns capacity without losin
   assert.equal(retained.scenes.length, 60)
 })
 
+test('cumulative capacity counts a retained bad slot as one slot', async () => {
+  const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]
+  const initial = Array.from({ length: 60 }, (_, index) => scene(`旧场${index + 1}`))
+  const bad = { ...scene('坏场'), heading: '' }
+  const input_hash = createHash('sha256').update(JSON.stringify({ strategy: 'stage-semantic-stream-v1', request: req, prompt: sourcePrompt })).digest('hex')
+  const state = stageContinuationStateSchema.parse({ version: 1, round: 0, initialEnded: false, artifacts, scenes: initial, target: null, mode: 'document', blocks: [], noProgress: 0 })
+  const checkpoint: GenerationCheckpoint = { steps: { 'draft:stream:state': { input_hash, value: state } } }
+  const page = (good: number) => JSON.stringify({ artifacts, scenes: [...Array.from({ length: good }, (_, index) => scene(`续场${index + 1}`)), bad] })
+  const draft = await generateStageDraftWithContinuation(req, sourcePrompt, async () => page(39), { steps: createGenerationSteps({ checkpoint }) })
+  assert.equal(draft.scenes.length, 99)
+  assert.equal(draft.scene_issues?.length, 1)
+  assert.equal(draft.scene_issues?.[0]?.index, 99)
+  const store = { checkpoint: structuredClone(checkpoint) }
+  await assert.rejects(generateStageDraftWithContinuation(req, sourcePrompt, async () => page(40), {
+    steps: createGenerationSteps({ checkpoint: store.checkpoint, save: value => { store.checkpoint = structuredClone(value) } }),
+  }), (error: unknown) => (error as { code?: string }).code === 'stage_continuation_capacity')
+  assert.equal((store.checkpoint.steps['draft:stream:state']!.value as { scenes: unknown[] }).scenes.length, 60)
+})
+
 test('a continuation scene that would cross the 100-scene limit stops with the capacity code', async () => {
   const req = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
   const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '完整正文' }]

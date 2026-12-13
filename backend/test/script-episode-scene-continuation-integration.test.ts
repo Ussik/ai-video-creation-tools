@@ -99,7 +99,7 @@ for (const useTools of [false, true]) for (const bad of [null, { heading: '  ' }
       if (useTools) {
         const tool = result.tool_draft
         const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, {
-          version: tool.version, documents: tool.documents.map(({ id, content }: any) => ({ id, content })), scenes: corrected })
+          version: tool.version, documents: tool.documents.map(({ id, content }: any) => ({ id, content })), scenes: corrected, scene_issues: [] })
         assert.equal(edited.workflow.scene_issues, undefined)
         await adopt(f, result, 409)
         result.tool_draft = edited
@@ -600,6 +600,95 @@ test('the temporary identity check exposes a first-episode foreign id instead of
   const save = await app.inject({ method: 'PUT', url: `${f.director}/draft`, payload: { ...draft, scene_coverage_confirmed: true } })
   assert.ok([409, 422].includes(save.statusCode), save.body)
   assert.deepEqual(f.formal(), before)
+})
+
+test('document-only and empty-list edits cannot clear an unresolved tool scene slot', async t => {
+  const { f, first, second, secondId } = await repairFixture()
+  const counter = { calls: 0 }
+  const bad = { ...threeScenes[1], heading: '', action: '坏场正文。' }
+  toolSupplementMock(t, [first, bad], '林舟进门。林舟收尾。', counter)
+  const preview = await supplementDraft(f)
+  const tool = preview.tool_draft
+  assert.equal(tool.workflow.scene_issues.length, 1)
+  const documents = tool.documents.map(({ id, content }: any) => ({ id, content }))
+  const docEdit = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: tool.version, documents })
+  assert.equal(docEdit.workflow.scene_issues.length, 1, 'a document-only edit preserves the bad slot')
+  const deleteAttempt = await app.inject({ method: 'PUT', url: `${f.director}/tool-drafts/${tool.id}`, payload: { version: docEdit.version, documents,
+    scenes: [tool.workflow.scenes[0]], scene_issues: [] } })
+  assert.equal(deleteAttempt.statusCode, 422, deleteAttempt.body)
+  assert.match(deleteAttempt.body, /删除场次/)
+  const reopened = await api('GET', `${f.director}/tool-drafts/${tool.id}`)
+  assert.equal(reopened.workflow.scene_issues.length, 1)
+  const before = f.formal()
+  const blocked = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: reopened.version, approved: true, scene_coverage_confirmed: true } })
+  assert.ok(blocked.statusCode >= 400, blocked.body)
+  assert.deepEqual(f.formal(), before, 'an unresolved slot cannot be confirmed away')
+  const corrected = [reopened.workflow.scenes[0], { ...bad, heading: '坏场修复', duration: 10, source_scene_id: secondId }]
+  const fixed = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: reopened.version, documents,
+    scenes: corrected, scene_issues: [] })
+  assert.equal(fixed.workflow.scene_issues, undefined)
+  await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: fixed.version, approved: true, scene_coverage_confirmed: true })
+  assert.deepEqual(f.formal().scenes.map(scene => scene.heading), [first.heading, '坏场修复'])
+  assert.equal(counter.calls, 1)
+})
+
+test('fixing one of two bad slots keeps the other slot until its own evidence appears', async t => {
+  const { f, first, second, secondId } = await repairFixture()
+  const counter = { calls: 0 }
+  const badOne = { ...threeScenes[1], heading: '', action: '第一个坏场。' }
+  const badTwo = { ...threeScenes[2], heading: '', action: '第二个坏场。' }
+  toolSupplementMock(t, [first, badOne, badTwo], '林舟进门。第一段。第二段。', counter)
+  const preview = await supplementDraft(f)
+  const tool = preview.tool_draft
+  assert.equal(tool.workflow.scene_issues.length, 2)
+  const documents = tool.documents.map(({ id, content }: any) => ({ id, content }))
+  const firstFixed = [tool.workflow.scenes[0], { ...badOne, heading: '第一修复', duration: 10 }]
+  const remaining = tool.workflow.scene_issues.filter((issue: any) => issue.index === 2)
+  const firstEdit = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: tool.version, documents,
+    scenes: firstFixed, scene_issues: remaining })
+  assert.equal(firstEdit.workflow.scene_issues.length, 1)
+  assert.deepEqual(firstEdit.workflow.scene_issues[0].raw, badTwo)
+  const before = f.formal()
+  const blocked = await app.inject({ method: 'POST', url: `${f.director}/tool-drafts/${tool.id}/commit`, payload: { version: firstEdit.version, approved: true, scene_coverage_confirmed: true } })
+  assert.ok(blocked.statusCode >= 400)
+  assert.deepEqual(f.formal(), before)
+  const secondFixed = [firstFixed[0], firstFixed[1], { ...badTwo, heading: '第二修复', duration: 10, source_scene_id: secondId }]
+  const final = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, { version: firstEdit.version, documents,
+    scenes: secondFixed, scene_issues: [] })
+  await api('POST', `${f.director}/tool-drafts/${tool.id}/commit`, { version: final.version, approved: true, scene_coverage_confirmed: true })
+  assert.deepEqual(f.formal().scenes.map(scene => scene.heading), [first.heading, '第一修复', '第二修复'])
+  assert.equal(counter.calls, 1)
+})
+
+test('check and save agree when an occupied episode omits the version', async () => {
+  const f = await fixture()
+  const first = threeScenes[0]!, second = threeScenes[2]!
+  const body = `第1场 ${first.heading}\n${first.action}\n第2场 ${second.heading}\n${second.action}`
+  await adopt(f, { draft: legacyDraft([first, second], body) }, 200, true)
+  const ids = f.formal().scenes.map(scene => scene.id)
+  const draft = { stage: 'episode', operation: 'generate', episode_number: 1, source_version: null,
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: body }],
+    scenes: [{ ...first, source_scene_id: ids[0] }, { ...second, source_scene_id: ids[1] }] }
+  const before = f.formal()
+  const check = await app.inject({ method: 'POST', url: `${f.director}/draft/check`, payload: draft })
+  assert.equal(check.statusCode, 409, check.body)
+  assert.match(check.body, /已有正文或场次/)
+  const save = await app.inject({ method: 'PUT', url: `${f.director}/draft`, payload: { ...draft, scene_coverage_confirmed: true } })
+  assert.equal(save.statusCode, 409, save.body)
+  assert.match(save.body, /已有正文或场次/)
+  assert.deepEqual(f.formal(), before)
+})
+
+test('a missing old scene gets an ordered insertion suggestion from the body', async t => {
+  const { f, first, second } = await repairFixture()
+  const counter = { calls: 0 }
+  const body = `第1场 ${first.heading}\n${first.action}\n第2场 ${second.heading}\n${second.action}`
+  toolSupplementMock(t, [second], body, counter)
+  const preview = await supplementDraft(f)
+  const review = preview.tool_draft.identity_review[0]
+  assert.equal(review.scene_index, null)
+  assert.equal(review.suggested_index, 0)
+  assert.deepEqual(preview.tool_draft.workflow.scenes.map((scene: typeof first) => scene.heading), [second.heading])
 })
 
 test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {

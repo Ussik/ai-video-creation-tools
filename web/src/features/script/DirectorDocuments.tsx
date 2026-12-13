@@ -169,8 +169,25 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
     <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}</span><span>{editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
     <div className="script-director-preview-scroll" key={`${activeKey}:${editing}`}>
     {!saved && identityReview.length > 0 && <div className="sd-revision-attention" role="alert"><strong>分场身份待核对</strong><ul>{identityReview.map((review, reviewIndex) => <li key={`${review.scene_index}:${reviewIndex}`}>
-      {review.message}{review.scene_index === null && review.candidates.map(candidate => <Button key={candidate.id} variant="subtle" size="compact-xs" disabled={busy || saved}
-        onClick={() => onChange({ ...draft, scenes: [...draft.scenes, { source_scene_id: candidate.id, heading: candidate.heading, location: candidate.location || '', time_of_day: candidate.time_of_day || '', characters: candidate.characters || '', action: candidate.action || '', dialogue: candidate.dialogue || '', narration: candidate.narration || '', duration: candidate.duration || 5, episode_number: draft.workflow?.episode_number }] })}>补回旧场「{candidate.heading}」</Button>)}
+      {review.message}{review.scene_index === null && review.candidates.map(candidate => {
+        const scene = { source_scene_id: candidate.id, heading: candidate.heading, location: candidate.location || '', time_of_day: candidate.time_of_day || '', characters: candidate.characters || '', action: candidate.action || '', dialogue: candidate.dialogue || '', narration: candidate.narration || '', duration: candidate.duration || 5, episode_number: draft.workflow?.episode_number }
+        const insertAt = (index: number) => {
+          const at = Math.max(0, Math.min(index, draft.scenes.length))
+          // Translate the valid-scene index into a slot position and shift
+          // existing unresolved slots so their originals stay in place.
+          let slot = 0, validSeen = 0
+          while (validSeen < at) { if (!(issues || []).some(item => item.index === slot)) validSeen++; slot++ }
+          const shifted = (issues || []).map(item => item.index >= slot ? { ...item, index: item.index + 1 } : item)
+          const scenes = [...draft.scenes]; scenes.splice(at, 0, scene)
+          onChange({ ...draft, scenes, scene_issues: shifted.length ? shifted : undefined })
+        }
+        return review.suggested_index === null || review.suggested_index === undefined
+          ? <Select key={candidate.id} aria-label={`补回旧场「${candidate.heading}」的位置`} placeholder="选择补回位置" disabled={busy || saved}
+            data={[...draft.scenes.map((item, index) => ({ value: String(index), label: `第 ${index + 1} 场前 · ${item.heading || '未命名'}` })), { value: String(draft.scenes.length), label: '追加到末尾' }]}
+            onChange={value => value !== null && insertAt(Number(value))} />
+          : <Button key={candidate.id} variant="subtle" size="compact-xs" disabled={busy || saved}
+            onClick={() => insertAt(review.suggested_index!)}>补回旧场「{candidate.heading}」{review.suggested_index! >= draft.scenes.length ? '到末尾' : `到第 ${review.suggested_index! + 1} 场前`}</Button>
+      })}
     </li>)}</ul><small>重新核对只更新草稿状态，不写入正式文档；确认保存才会写入。</small></div>}
     {!saved && coverage?.message && <p className="sd-revision-attention" role="alert">{coverage.message}
       {activeKey !== 'scene-list' && total > 0 && <Button variant="subtle" size="compact-sm" rightSection={<ChevronRight size={14} />} onClick={() => setSelection('scene-list')}>查看分场</Button>}

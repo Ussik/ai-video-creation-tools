@@ -22,6 +22,21 @@ type Coverage = { status: 'complete' | 'blocked' | 'review'; message: string }
 const marker = /^(?:【|\[)?(?:第\s*[零〇一二两三四五六七八九十百\d]+\s*场|场[景次]?\s*[零〇一二两三四五六七八九十百\d]+|\d{1,3}[-－—]\d{1,3}|INT\/EXT|INT|EXT|SCENE\s+\d+)(?=[\s、.．：:｜|】\]*\-—]|$)/i
 const clean = (value = '') => value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
 const blocked = (message: string): Coverage => ({ status: 'blocked', message })
+function sceneSections(body: string) {
+  const sections: { title: string; lines: string[] }[] = []
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[#*\s>]+/, '')
+    if (marker.test(line)) sections.push({ title: line.replace(marker, ''), lines: [] })
+    else sections.at(-1)?.lines.push(line)
+  }
+  return sections
+}
+
+/** Ordered section titles from the episode body. The server uses this only as
+ * insertion evidence for a missing old scene; free prose stays ambiguous. */
+export function episodeSceneSectionTitles(body: string) {
+  return sceneSections(body).map(section => section.title)
+}
 
 /** Match evidence within each numbered paragraph. Free prose and paraphrases
  * need a reader, and a known missing or swapped scene cannot be approved away. */
@@ -29,12 +44,7 @@ export function episodeSceneCoverage(body: string, scenes: readonly Scene[], iss
   if (issues?.length) return blocked(issues.map(issue =>
     `第 ${issue.index + 1} 场 · ${issue.problems.map(p => p.message).join('，')}`).join('。'))
   if (!scenes.length || !body.trim()) return blocked('请补全分集正文及分场')
-  const sections: { title: string; lines: string[] }[] = []
-  for (const raw of body.split(/\r?\n/)) {
-    const line = raw.trim().replace(/^[#*\s>]+/, '')
-    if (marker.test(line)) sections.push({ title: line.replace(marker, ''), lines: [] })
-    else sections.at(-1)?.lines.push(line)
-  }
+  const sections = sceneSections(body)
   if (sections.length && sections.length !== scenes.length) {
     return blocked(`正文标明 ${sections.length} 场，分场有 ${scenes.length} 场，请补全或修正对应关系`)
   }

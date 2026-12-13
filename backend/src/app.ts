@@ -3624,7 +3624,11 @@ export function buildApp(): FastifyInstance {
     if (data.stage !== 'episode') return { identity_review: [], scenes: data.scenes, coverage: null }
     if (data.operation === 'regenerate') invalid('分集重新设计须先生成可预览的版本草稿，再从草稿确认保存，不能直接覆盖正文与场次')
     const current = projectScript(id)
-    if (data.episode_version && !episodeVersionMatches(id, current, data, data.episode_version)) {
+    if (!data.episode_version) {
+      const occupied = current.artifacts?.some(doc => doc.artifact_type === 'episode_script' && doc.episode_number === data.episode_number) ||
+        current.scenes.some(scene => scene.episode_number === data.episode_number)
+      if (occupied) throw Object.assign(new Error('本集已有正文或场次，请刷新后选择局部修改或重新设计'), { statusCode: 409 })
+    } else if (!episodeVersionMatches(id, current, data, data.episode_version)) {
       throw Object.assign(new Error('本集已保存内容已变化，请重新核对完整草稿'), { statusCode: 409 })
     }
     // Temporary identity check only: no document, scene or task write.

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
 import { scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
-import { episodeSceneCoverage } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneCoverage, episodeSceneSectionTitles } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { all, one, run, db, newId, now, type Project, type ScriptArtifact, type ScriptScene, type Shot } from '../../infrastructure/database/db.js'
@@ -292,10 +292,10 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
   if (new Set(input.documents.map(item => item.id)).size !== input.documents.length || input.documents.some(item => !draft.documents.some(doc => doc.id === item.id))) problem('只能编辑当前草稿中的文档')
   draft.documents = draft.documents.map(doc => ({ ...doc, content: input.documents.find(item => item.id === doc.id)?.content || doc.content }))
   if (draft.workflow) {
-    // New clients send the exact remaining issue list. Legacy edits that omit
-    // it may clear resolved slots only when no missing-scene review is active;
-    // a restored old scene must not erase an unrelated bad slot.
-    const sceneIssues = input.scene_issues ?? (draft.identity_review?.length ? draft.workflow.scene_issues : [])
+    // A document-only edit, legacy omission, empty list or partial list cannot
+    // clear an unresolved slot. Only scenes plus an explicit issue list may
+    // replace/correct slots; deletion goes through the existing impact flow.
+    const sceneIssues = input.scene_issues ?? (input.scenes ? undefined : draft.workflow.scene_issues)
     draft.workflow = editedWorkflow(draft.workflow, draft.documents, input.scenes, sceneIssues)
   }
   else if (input.scenes) {
@@ -336,11 +336,14 @@ function editedWorkflow(workflow: WorkflowDraft, documents: ScriptToolDraft['doc
   const nextScenes = scenes ?? workflow.scenes
   // Only the author's explicit issue list may remove a bad slot. Adding a
   // missing old scene must not erase an unrelated unresolved slot.
-  const nextIssues = sceneIssues === undefined ? workflow.scene_issues : sceneIssues
+  const nextIssues = !scenes || sceneIssues === undefined ? workflow.scene_issues : sceneIssues
   const total = nextScenes.length + (nextIssues?.length || 0)
+  const previousTotal = workflow.scenes.length + (workflow.scene_issues?.length || 0)
   if (workflow.stage === 'episode' && scenes && total > 100) problem('分集场次超过当前数据结构允许的100场，草稿未修改')
-  if (workflow.stage === 'episode' && scenes && scenes.length < (workflow.scenes.length + (workflow.scene_issues?.length || 0)) && !sceneIssues) {
-    problem('请提交全部分场，包含本集全部已有场次；不能从草稿中直接删除场次')
+  // Count slots, not only valid scenes: one corrected slot keeps the total,
+  // while an unrelated edit or explicit empty list must not delete a slot.
+  if (workflow.stage === 'episode' && scenes && total < previousTotal) {
+    problem('不能从草稿中直接删除场次；请先使用现有删除与影响确认流程，并保留本集全部已有场次')
   }
   return workflowDraftSchema.parse({ ...workflow,
     artifacts: documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
@@ -383,7 +386,7 @@ function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: st
 }
 
 export type SceneIdentityCandidate = { id: string; heading: string; location?: string; time_of_day?: string; characters?: string; action?: string; dialogue?: string; narration?: string; duration?: number }
-export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[] }
+export type SceneIdentityReview = { scene_index: number | null; message: string; candidates: SceneIdentityCandidate[]; suggested_index?: number | null }
 function sourceCandidates(sources: ScriptScene[]): SceneIdentityCandidate[] {
   return sources.map(({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }) =>
     ({ id, heading, location, time_of_day, characters, action, dialogue, narration, duration }))
@@ -448,7 +451,15 @@ export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: Script
     const bad = draft.scene_issues?.find(issue => (issue.raw as { source_scene_id?: unknown } | null)?.source_scene_id === source.id)
     if (bad) { claimed.set(source.id, -1); continue }
     if (mentioned.has(source.id)) continue
-    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`, candidates: sourceCandidates([source]) })
+    const body = draft.artifacts.find(artifact => artifact.artifact_type === 'episode_script')?.content || ''
+    const titles = episodeSceneSectionTitles(body)
+    const wanted = normalizedIdentity(source.heading)
+    const sectionIndexes = titles.flatMap((title, index) => wanted && normalizedIdentity(title).includes(wanted) ? [index] : [])
+    const sectionIndex = sectionIndexes.length === 1 ? sectionIndexes[0]! : null
+    const suggested_index = sectionIndex === null ? null
+      : Math.max(0, sectionIndex - (draft.scene_issues || []).filter(issue => issue.index < sectionIndex).length)
+    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`,
+      candidates: sourceCandidates([source]), suggested_index })
   }
   draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
   if (issues.length && !options.allowReview) {
