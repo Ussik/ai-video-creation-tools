@@ -364,6 +364,58 @@ try {
         confirmation: proposalView?.confirmation, persistence: proposalView?.persistence,
         proposalDispatch: proposalView?.model?.dispatch_count, nodeWrites: nodeCount })
     } finally { await candidateApp.close() }
+
+    // 7. Source delivery enums: not_sent counts as neither dispatch nor
+    //    settlement; rejected is classified by the delivery fact; a failed
+    //    attempt with no delivery evidence only raises an evidence gap.
+    const deliveryProject = traceProject(), deliveryRun = `source-delivery-${randomUUID().slice(0, 8)}`, deliveryStamp = new Date().toISOString()
+    let deliveryView, deliveryError
+    try {
+      db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(`revision-${deliveryRun}`, deliveryProject, '{}', '正文', 'd'.repeat(64), 'v1', '{}', '{}', deliveryStamp)
+      db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,'failed','{}',?,?)`).run(deliveryRun, deliveryProject, `revision-${deliveryRun}`, '{}', 'cfg', 'v1', 'p', 's', 'v', deliveryStamp, deliveryStamp)
+      db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+        VALUES (?,?,?,'source',?,'hash','[]','{}',0,'failed','{}',?,?)`).run(`task-${deliveryRun}`, deliveryRun, 'story:delivery', '{}', deliveryStamp, deliveryStamp)
+      const rows = [['not-sent', 'failed', 'not_sent'], ['rejected', 'failed', 'rejected'], ['accepted', 'failed', 'accepted'],
+        ['completed', 'completed', null], ['failed-no-evidence', 'failed', null], ['dispatched', 'dispatched', null], ['settled', 'settled', null]]
+      rows.forEach(([name, status, delivery], index) => db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,status,delivery,trace_context,created_at,updated_at)
+        VALUES (?,?,?,?,?,'model','contract-v1',?,?,'{}',?,?)`).run(`delivery-${deliveryRun}-${name}`, `task-${deliveryRun}`, index + 1, '{}', `hash-${name}`, status, delivery, deliveryStamp, deliveryStamp))
+      const deliveryRoot = correlation.beginBusinessOperation({ id: `source-delivery-root-${deliveryRun}`, projectId: deliveryProject, domain: 'source' })
+      correlation.linkOperationAlias(deliveryRoot.id, `source:${deliveryRun}`)
+      correlation.recordOperationOutcome(deliveryRoot.id, { terminalState: 'running', termination: 'unknown' })
+      deliveryView = correlation.reconcileOperationCorrelation(deliveryRoot.id)
+    } catch (error) { deliveryError = error instanceof Error ? error.message : String(error) }
+    const deliveryFacts = deliveryView?.unknown_facts || []
+    record('source-delivery-classification', { attempts: 7, dispatch: 5, settlement: 3, unknownDispatch: 1, modelSuccess: 1, rejectedFact: 'provider_rejected', gapFact: 'dispatch_evidence_missing' },
+    { ok: !deliveryError && deliveryView?.model?.attempt_count === 7 && deliveryView?.model?.dispatch_count === 5
+        && deliveryView?.model?.settlement_count === 3 && deliveryView?.model?.unknown_dispatch_count === 1
+        && deliveryView?.model?.model_success_count === 1 && deliveryFacts.includes('provider_rejected')
+        && deliveryFacts.includes('dispatch_evidence_missing'),
+      error: deliveryError, attempts: deliveryView?.model?.attempt_count, dispatch: deliveryView?.model?.dispatch_count,
+      settlement: deliveryView?.model?.settlement_count, unknownDispatch: deliveryView?.model?.unknown_dispatch_count,
+      modelSuccess: deliveryView?.model?.model_success_count, rejectedFact: deliveryFacts.includes('provider_rejected'),
+      gapFact: deliveryFacts.includes('dispatch_evidence_missing') })
+
+    // 8. A stop is its own operation_stop stage, records local_stop_requested,
+    //    and does not rewrite the parent success.
+    const stopApp = Fastify(); correlation.registerOperationCorrelation(stopApp)
+    stopApp.post('/api/ai-operations/:operationId/stop', async () => ({ stopped: true, remote_cancelled: false }))
+    const stopProject = traceProject(), stopOperation = `stop-operation-${randomUUID().slice(0, 8)}`, stopStamp = new Date().toISOString()
+    db.prepare(`INSERT INTO ai_operations (id,project_id,route,fingerprint,state,owner,lease_until,created_at,updated_at)
+      VALUES (?,?,?,'hash','running','owner',0,?,?)`).run(stopOperation, stopProject, `/api/projects/${stopProject}/generate`, stopStamp, stopStamp)
+    const stopRoot = correlation.beginBusinessOperation({ id: stopOperation, projectId: stopProject, domain: 'other' })
+    correlation.recordOperationOutcome(stopRoot.id, { terminalState: 'succeeded' })
+    try {
+      const stopped = await stopApp.inject({ method: 'POST', url: `/api/ai-operations/${stopOperation}/stop`, payload: {} })
+      const stopRound = correlation.listOperationCorrelations(stopProject).find(item => item.parent_id === stopRoot.id)
+      const stopParent = correlation.reconcileOperationCorrelation(stopRoot.id)
+      record('stop-operation-stage', { status: 200, stage: 'operation_stop', fact: 'local_stop_requested', parent: 'succeeded' },
+      { ok: stopped.statusCode === 200 && stopRound?.stage === 'operation_stop'
+          && (stopRound?.unknown_facts || []).includes('local_stop_requested') && stopParent?.terminal?.state === 'succeeded',
+        status: stopped.statusCode, stage: stopRound?.stage,
+        fact: (stopRound?.unknown_facts || []).includes('local_stop_requested'), parent: stopParent?.terminal?.state })
+    } finally { await stopApp.close() }
   }
 
   console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true, checks }, null, 2))

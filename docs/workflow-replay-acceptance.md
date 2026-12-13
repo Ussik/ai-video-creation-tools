@@ -179,6 +179,7 @@ BASE=7a9d735257e7fb1faa35e25406d67ff8564fd01b
 OLD=2dcadd7b902c169ec9e777704acda890a5518000
 NEW=0a9cc75030a882f8f2e69557495dedbb38bdb0d9
 TRACE=9865b8150604da93cb42e6f8ea0a47f402733fbe
+TRACE2=c319e4873d7d6540e2f4d5affd5526a96f95d380
 
 # 旧分镜副本
 git archive "$BASE" | tar -x -C "$TMP/old"
@@ -190,6 +191,8 @@ git -C "$REPO" diff "$BASE" "$NEW" | git -C "$TMP/new" apply
 git archive "$BASE" | tar -x -C "$TMP/trace"
 git -C "$REPO" diff "$BASE" "$NEW" | git -C "$TMP/trace" apply
 git -C "$REPO" diff "$BASE" "$TRACE" | git -C "$TMP/trace" apply
+# 再叠加增量
+git -C "$REPO" diff "$TRACE" "$TRACE2" | git -C "$TMP/trace" apply
 
 # 每个副本复制本 PR #27 的 scripts/ 与 backend/test/ 后，单进程串行运行：
 node --import tsx scripts/workflow-replay-gaps.mjs
@@ -204,6 +207,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | + 旧分镜 `2dcadd7` | 12/12 | 28 项：26 pass / 2 红 | 1 | 不适用 | — |
 | + 新分镜 `0a9cc75` | 12/12 | 28/28 | 0 | 不适用 | — |
 | + 新分镜 + 指定追踪 `9865b81` | 12/12 | 28/28 | 0 | 11/11 | 0 |
+| + 新分镜 + 追踪增量 `c319e48` | 12/12 | 28/28 | 0 | 13/13 | 0 |
 
 差异原因：
 
@@ -211,12 +215,13 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 - 新分镜 `0a9cc75` 在 `backend/src/modules/storyboard/storyboard-plan-credential.ts` 的 `assertStoryboardPlanAcceptance` 中加入 `shot_durations`、丢镜头/时长专用错误，并让 `hasSavedStoryboardCredentialForSceneScope` 按“相关已保存凭据”判定；`backend/src/modules/storyboard/storyboard-planning.ts` 的画布入口传入逐镜时长与来源。因此四项恢复为 pass。
 - 基线三个固定时长红项来自 review/commit 仍用候选自身合计；`2dcadd7` 起改为 target-bound 复核，三个转绿。
 - 追踪 11 项只在 `9865b81` 通过；同一脚本在旧 `3b8c286` 上 `recovery-child-terminal`、`parent-success-commit-409`、`candidate-not-dispatch` 三项失败，说明新断言有判错力，不是随版本自动全绿。
+- 叠加 `c319e48` 后追踪增至 13 项：`source-delivery-classification`（`not_sent` 不计派发/结算、`rejected` 计派发计结算但不计成功并产生 `provider_rejected`、无证据 `failed` 只计 `dispatch_evidence_missing`）与 `stop-operation-stage`（stop 子轮 `stage=operation_stop`、`local_stop_requested`、父级仍 `succeeded`）；在 `9865b81` 上这两项分别为 `dispatch=6/settlement=5` 和 `stage=canvas_preparation`，正好判错。
 
 新合同能力按明确版本边界识别：凭据模块文件不存在才视为已知旧基线；文件存在但加载失败直接报错，不降级成旧合同。缺能力或断言未执行必须非零，不计为通过。
 
 ## 追踪分支最小集成验证
 
-追踪能力不在当前基线，因此作为可单列验证，不进入默认测试，也不对未合并生产实现加硬依赖。本轮固定追踪版本为 `9865b8150604da93cb42e6f8ea0a47f402733fbe`，不等未固定的下一版。
+追踪能力不在当前基线，因此作为可单列验证，不进入默认测试，也不对未合并生产实现加硬依赖。本轮先固定追踪 `9865b8150604da93cb42e6f8ea0a47f402733fbe`，再叠加 PR #28 的增量 `c319e4873d7d6540e2f4d5affd5526a96f95d380`；两版分列，不互相替代，也不等未固定的下一版。
 
 命令（在一次性组合副本中执行；与 `0a9cc75` 一起）：
 
@@ -225,7 +230,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs
 node --import tsx scripts/workflow-replay-correlation.mjs --strict
 ```
 
-临时组合：本 PR #27 验收文件 + 新分镜 `0a9cc75030a882f8f2e69557495dedbb38bdb0d9` + 追踪 `9865b8150604da93cb42e6f8ea0a47f402733fbe`，仅本地、未改任何对方文件或分支。
+临时组合：本 PR #27 验收文件 + 新分镜 `0a9cc75030a882f8f2e69557495dedbb38bdb0d9` + 追踪 `9865b8150604da93cb42e6f8ea0a47f402733fbe`；同一副本再 `git apply` 增量 `c319e4873d7d6540e2f4d5affd5526a96f95d380`，仅本地、未改任何对方文件或分支。
 
 结果（11 项全部 pass，strict 退出 0）：
 
@@ -245,6 +250,20 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | 假绿负向控制 | 双空、单空、串单操作、列表外 unknown 都判定失败；缺能力 strict 非零；普通报告保留 `supported=false` 与原因 |
 
 版本差异：同一脚本在旧追踪 `3b8c286` 上 `recovery-child-terminal`、`parent-success-commit-409`、`candidate-not-dispatch` 三项失败，`9865b81` 全部通过。这说明新断言确实能判错，不是缺少能力也算绿。对应责任模块为 `backend/src/modules/observability/operation-correlation.ts`（业务身份/导出/候选语义）与 `backend/src/infrastructure/observability/operation-correlation-store.ts`（子轮与 commit 回执持久化）。
+
+### 增量追踪 `c319e48`
+
+在同一 `0a9cc75` 组合副本上再叠加 `c319e48`，追踪脚本在既有 11 项之上增加两项断言、共 13 项，全部 pass，strict 退出 0；同组合 `workflow-replay-gaps.mjs --strict` 仍退出 0，既有 11 项追踪断言全部保持 pass。另直接复用并实跑该版本自带的 `backend/test/operation-correlation.test.ts`：34/34 通过。
+
+| 检查 | 结果 |
+| --- | --- |
+| `not_sent` 不计派发/结算 | 7 条 attempt 中 `dispatch=5`、`settlement=3`、`unknown_dispatch=1`、`model_success=1`；`not_sent` 既不计派发也不计结算 |
+| `rejected` 按交付事实分类 | `delivery=rejected` 计派发与结算，但不算模型成功，并产生 `provider_rejected`；不接受“failed 状态即失败事实”的粗略推断 |
+| 无证据 `failed` 只计缺口 | 无 `delivery` 且未派发的 `failed` 进入 `unknown_dispatch`，产生 `dispatch_evidence_missing`，不冒充结算或成功 |
+| `stop` 属于 `operation_stop` | `/api/ai-operations/:id/stop` 的子轮 `stage=operation_stop`，unknown 含 `local_stop_requested`，父级仍 `succeeded` |
+| 版本对照 | 同一脚本在 `9865b81` 上这两项失败：`dispatch=6`、`settlement=5`、无 `provider_rejected`；stop 子轮 `stage=canvas_preparation`。`c319e48` 修正为上述结果 |
+
+责任模块仍是 `backend/src/modules/observability/operation-correlation.ts`：`sourceFacts` 的 delivery 枚举分类与 `stageForRoute` 的 `other`/stop 分支。
 
 脱敏最小复现：执行上面的 strict 命令；查看 `checks[]`。成功回执仍有 `storyboard_snapshot_unknown` 等 expected unknown，缺少 planning snapshot 与版本/环境关联；这是追踪链缺口，不是验收脚本放宽。
 
