@@ -16,6 +16,7 @@ const { registerStoryboardPlanningRoutes } = await import('../src/modules/storyb
 const { registerScriptCanvasRoutes } = await import('../src/modules/canvas/script-canvas-preparation.js')
 const { composeStoryboardProduction, findStoryboardCredential, retainStoryboardCredential } = await import('../src/modules/storyboard/storyboard-plan-credential.js')
 const { retainCandidateReview } = await import('../src/modules/generation/candidate-review-evidence.js')
+const { installSkillBundle, configureSkill, removeInstalledSkill, setSkillDefault } = await import('../src/modules/skills/skills.js')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
 
@@ -113,6 +114,13 @@ function seedVideoModel() {
 }
 function draftScenes(result: { scenes: Array<Record<string, unknown>> }) {
   return result.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
+}
+function storyboardSkill(name: string) {
+  const installed = installSkillBundle({ repo: 'qa/storyboard', path: name, name, description: name, license: 'MIT', revision: 'a'.repeat(40),
+    tool_requirements: [], suggested_stages: ['storyboard'], url: '',
+    files: [{ path: `${name}/SKILL.md`, content: `---\nname: ${name}\ndescription: 分镜规则\n---\n${name.toUpperCase()}_RULE` }] })
+  configureSkill(installed.id, true, ['storyboard'])
+  return installed.id
 }
 
 test('a first draft reports rules and outline review only, saves without a paid finished-draft review, and creates no pass evidence', async t => {
@@ -1913,4 +1921,137 @@ test('legacy inconclusive evidence survives save, restart and handoff without be
   assert.equal(afterRestart.json().plan_acceptance.review_status, 'inconclusive')
   assert.notEqual(afterRestart.json().plan_acceptance.review_status, 'not_reviewed')
   assert.notEqual(afterRestart.json().plan_acceptance.review_status, 'passed')
+})
+
+test('a provider-only change recovers an editable preview only for the recorded shot-count intent', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+  const planned = await f.invoke('plan', { ...input, shots_per_scene: 2 })
+  assert.equal(planned.scenes[0].shots.length, 2)
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  const savedShots = all<{ id: string; duration: number }>('SELECT id,duration FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+  const savedAcceptances = all<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  assert.equal(savedShots.length, 2); assert.equal(savedAcceptances.length, 1)
+
+  // A new unsaved draft after the save, so the preview is bound to the current state.
+  const savedCtx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const redesign = await f.invoke('plan', { ...input, signature: savedCtx.signature, mode: 'redesign', shots_per_scene: 2 })
+  const redesignInput = { ...input, signature: savedCtx.signature, mode: 'redesign' }
+  const callsBefore = f.calls.length
+  run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed.invalid/v1', 'provider-model')
+  const changedCount = await f.invoke('preview', { ...redesignInput, shots_per_scene: 8 })
+  assert.equal(changedCount.preview, null, 'a changed shot count is a different planning intent, even after only a provider change')
+  const changedTarget = await f.invoke('preview', { ...redesignInput, shots_per_scene: 2, target_duration: 31 })
+  assert.equal(changedTarget.preview, null, 'a changed explicit total duration is a different planning intent')
+  const restored = await f.invoke('preview', { ...redesignInput, shots_per_scene: 2, target_duration: 30 })
+  assert.ok(restored.preview, 'the same intent recovers after a provider-only change')
+  assert.equal(restored.preview.scenes[0].shots.length, 2)
+  assert.equal(restored.preview.directing_review.status, 'edited')
+  assert.equal(restored.preview.directing_review.independent_review, 'invalidated')
+  assert.equal(restored.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.ok(restored.preview.plan_credential_id)
+  assert.equal(f.calls.length, callsBefore, 'recovery and rejection dispatch no extra model request')
+  assert.deepEqual(all<{ id: string; duration: number }>('SELECT id,duration FROM shots WHERE project_id=? ORDER BY position', f.project.id), savedShots)
+  assert.deepEqual(all<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id), savedAcceptances)
+  assert.equal(redesign.scenes.length, 1)
+})
+
+test('preview recovery distinguishes omitted skills from an explicit empty list', async t => {
+  seedTextModel()
+  const skillId = storyboardSkill('identity-skill')
+  t.after(() => {
+    removeInstalledSkill(skillId)
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  setSkillDefault('storyboard', { primary_id: skillId, auxiliary_ids: [] }, f.project.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  assert.deepEqual(ctx.default_skill_ids, [skillId])
+  const base = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text',
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+
+  const explicitEmpty = await f.invoke('plan', { ...base, skill_ids: [] })
+  assert.deepEqual(explicitEmpty.used_skills, [])
+  const callsBefore = f.calls.length
+  run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed.invalid/v1', 'provider-model')
+  const emptyRecovered = await f.invoke('preview', { ...base, skill_ids: [] })
+  assert.ok(emptyRecovered.preview, 'the recorded explicit empty list matches itself')
+  assert.equal(emptyRecovered.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal((await f.invoke('preview', base)).preview, null, 'omitting skills now means the project defaults, not the empty list')
+
+  const defaulted = await f.invoke('plan', base)
+  assert.deepEqual(defaulted.used_skills.map((item: { id: string }) => item.id), [skillId])
+  run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed-again.invalid/v1', 'provider-model')
+  const defaultRecovered = await f.invoke('preview', base)
+  assert.ok(defaultRecovered.preview, 'the recorded omitted list matches the defaults after a provider-only change')
+  assert.equal(defaultRecovered.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal((await f.invoke('preview', { ...base, skill_ids: [] })).preview, null, 'an explicit empty list is not the omitted default intent')
+  assert.equal(f.calls.length, callsBefore + 3, 'only the second plan dispatched; preview lookups add nothing')
+})
+
+test('an old preview payload without request identity recovers only the default intent and survives restart', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+  await f.invoke('plan', input)
+  const row = one<{ payload: string }>("SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace='storyboard-planning-preview'", f.project.id)!
+  const stored = JSON.parse(row.payload)
+  delete stored.shots_per_scene
+  delete stored.requested_skill_ids
+  run("UPDATE script_step_checkpoints SET payload=? WHERE project_id=? AND namespace='storyboard-planning-preview'", JSON.stringify(stored), f.project.id)
+  const callsBefore = f.calls.length
+  run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed.invalid/v1', 'provider-model')
+  assert.equal((await f.invoke('preview', { ...input, shots_per_scene: 8 })).preview, null,
+    'an old payload cannot prove the requested shot count')
+  const restarted = Fastify(); t.after(() => restarted.close())
+  registerStoryboardPlanningRoutes(restarted, f.context)
+  const afterRestart = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/preview`, payload: input })
+  assert.equal(afterRestart.statusCode, 200, afterRestart.body)
+  assert.ok(afterRestart.json().preview, 'the default intent stays recoverable after restart')
+  assert.equal(afterRestart.json().preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal(f.calls.length, callsBefore)
+})
+
+test('preview recovery is independent of scene order and keeps two-scene drafts intact', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] },
+    { scene_id: f.other.id, scene_duration: 20, shots: [shot(10), shot(10, '回头反应')] },
+  ] })
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id, f.other.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id, f.other.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '', shots_per_scene: 2 }
+  const planned = await f.invoke('plan', input)
+  assert.deepEqual(planned.scenes.map((scene: { shots: unknown[] }) => scene.shots.length), [2, 2])
+  const callsBefore = f.calls.length
+  run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed.invalid/v1', 'provider-model')
+  const reversed = await f.invoke('preview', { ...input, scene_ids: [...input.scene_ids].reverse() })
+  assert.ok(reversed.preview)
+  assert.deepEqual(reversed.preview.scenes.map((scene: { scene_id: string; shots: unknown[] }) => [scene.scene_id, scene.shots.length]),
+    [[f.scene.id, 2], [f.other.id, 2]])
+  assert.equal(reversed.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal(f.calls.length, callsBefore)
 })

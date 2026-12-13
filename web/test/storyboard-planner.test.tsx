@@ -111,6 +111,7 @@ test('an explicit start restores a matching completed preview and regeneration s
     await act(async () => button('开始规划').click())
     assert.deepEqual(requests.map(request => request.path.split('/').at(-1)), ['context', 'preview'])
     assert.equal(requests[1].body.instructions, '保留完整对白')
+    assert.equal(Object.hasOwn(requests[1].body, 'skill_ids'), false, 'automatic skills stay omitted on the preview request instead of becoming an empty list')
     assert.match(document.querySelector('.storyboard-planner-preview')!.textContent!, /已完成的镜头/)
     assert.equal(button('保存分镜方案').disabled, false)
     assert.deepEqual(notices, ['已恢复上次完成的分镜预览，可继续修改和保存'])

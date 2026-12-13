@@ -100,7 +100,7 @@ plan_acceptance?: {
 - 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
 - 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
 - `review_inconclusive_no_action`、`review_inconclusive_needs_user` 和旧 `inconclusive` 都表示成稿独立评审没有结论，不表示通过；制作提示分别说明“无结论（无需进一步处理）”“无结论，需要作者核对”和“无结论”，并继续使用既有确认弹窗，不新增付费复查或硬门槛。`needs_work` 单独提示需修改；只有 `passed` 显示独立评审通过，`warnings` 显示有提醒。
-- `intent=canvas` 的嵌入规划页在 no_action、needs_user、旧 inconclusive 或 needs_work 时不直接提交会被拒绝的加入画布请求：显示“保存草稿，稍后复核”并禁用直接加入；保存使用 `save_only`，之后从已保存方案走现有预检/确认/取消。未明确点击保存不会静默写入。
+- `intent=canvas` 的嵌入规划页在 no_action、needs_user 或旧 inconclusive 时不直接提交会被拒绝的加入画布请求：显示“保存草稿，稍后复核”并禁用直接加入；保存使用 `save_only`，之后从已保存方案走现有预检/确认/取消。`needs_work` 的保存与直接提交都被拒绝，页面只提供“仅修复已确认问题”，须先修复并复查。`not_reviewed` 表示成稿独立评审未运行，不表示已通过。未明确点击保存不会静默写入。
 - 历史 `candidate_review_evidence` 为 `inconclusive`/两类无结论时，保存后 acceptance 仍记录该无结论状态（`credential_id` 仍为 null）；重启、按场复验和 handoff 都显示“无结论”，不会降级为 `not_reviewed` 或 `passed`。历史 passed/warnings 的兼容路径保持不变。
 - 操作记录复用同一状态映射，`not_reviewed` 显示“成稿独立评审未进行”，两类新无结论分别显示无需处理/需作者核对；其他追踪逻辑不在本 PR 范围。
 - 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
@@ -119,7 +119,7 @@ plan_acceptance?: {
 ## 预览过期与重新打开
 
 - 显式复核得到 `needs_work` 后，重新打开同一候选/来源的预览会恢复最新独立结论和问题清单，草稿仍可编辑，保存继续被 `needs_work` 拒绝。
-- 文本模型或供应商配置变化后，预览不会返回 `preview:null` 并悄悄启动新的付费规划；服务端按规划身份找到草稿，返回 `directing_review.status='edited'`、`error.code='storyboard_credential_expired'`，清空 `review_id`，保留上次问题作为参考。旧 `candidate_review_evidence` 预览在模型配置变化后同样保留可编辑内容，并按证据的旧问题标记过期。作者只能继续编辑或显式复查；复查请求会携带原 `plan_credential_id` 复用目标。
+- 文本模型或供应商配置变化后，只要规划意图不变（选场、参考文档、镜头数、技能、时长方式、明确给出的总时长和推理等级一致），预览不会返回 `preview:null` 并悄悄启动新的付费规划；服务端按规划身份找到草稿，返回 `directing_review.status='edited'`、`error.code='storyboard_credential_expired'`，清空 `review_id`，保留上次问题作为参考。镜头数或技能选择变化不属于同一意图，不会自动恢复，旧预览仍保留。旧 `candidate_review_evidence` 预览在模型配置变化后同样保留可编辑内容，并按证据的旧问题标记过期。作者只能继续编辑或显式复查；复查请求会携带原 `plan_credential_id` 复用目标。
 - 旧结论不会套到新草稿：任何手改仍把状态标成未复核，必须重新复查；不会自动重规划或新增默认收费步骤。
 
 ## 现有数据能证明到的边界
@@ -131,6 +131,7 @@ plan_acceptance?: {
 ## 兼容与边界
 
 - 旧分镜结果、旧预览和旧任务在读取时会把旧代码记录的“规则通过”改写为 `not_reviewed`，不再显示为模型复核通过。
+- 升级后旧标签页可能不认识新的评审状态，请刷新页面再继续；未经端到端实测，不把旧页面与新服务端的组合写成已验证的故障。
 - 旧的分镜复核凭据仍可用于兼容保存；旧凭据表升级时补 `model_signature` 空值并按显式历史路径处理，新凭据始终写入模型签名。
 - 新规划会签发绑定目标、模型和供应商配置的新凭据；缺少凭据、目标或模型变化会给出可处理原因，不写入镜头或验收记录。
 - `target_duration` 未记录的历史方案无法重建固定总时长，按明确的兼容路径处理。

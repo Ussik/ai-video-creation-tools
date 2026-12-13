@@ -97,6 +97,9 @@ const previewSkill = z.object({ id: z.string(), name: z.string(), revision: z.st
 const preview = draft.extend({ signature: z.string().length(64), mode: z.enum(['update', 'redesign']), instructions: z.string(),
   text_generation_options: textGenerationOptionsInput,
   duration_mode: z.enum(['preserve', 'reestimate']).optional(), target_video_model_id: z.string().optional(),
+  // Request identity retained with the draft. `undefined` means a payload
+  // written before these fields existed; `null` means the request omitted it.
+  shots_per_scene: z.number().int().min(2).max(8).nullish(), requested_skill_ids: z.array(z.string()).nullable().optional(),
   scenes: z.array(sceneDraft.extend({ scene_heading: z.string() })).min(1).max(10),
   used_skills: z.array(previewSkill), skill_assignment: z.unknown().optional(),
   motion_skills: z.array(previewSkill).optional(), motion_skill_assignment: z.unknown().optional(), plan_credential_id: z.string().optional(),
@@ -179,10 +182,28 @@ function reviewIssues(report: unknown): z.infer<typeof storyboardDirectingReview
   return storyboardDirectingReviewSchema.shape.issues.safeParse(value).data || []
 }
 const previewLifetimeMs = 24 * 60 * 60_000
+const sameSelection = (left: string[], right: string[]) => {
+  const a = [...new Set(left)].sort(), b = [...new Set(right)].sort()
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+/** An explicit planning constraint must be provable before a preview is
+ * recovered; an omitted one imposes nothing. Skills are compared as the
+ * effective selection so an omitted list (project defaults) and an explicit
+ * empty list remain different intents. */
+function matchesRequestedPlan(data: z.infer<typeof preview>, input: z.infer<typeof planning>, defaultSkillIds: string[]) {
+  if (input.shots_per_scene != null && (data.shots_per_scene ?? null) !== input.shots_per_scene) return false
+  const wantedSkills = input.skill_ids ?? defaultSkillIds
+  // Old payloads predate the retained request. Only the skills they actually
+  // used can be compared, so an unprovable intent is not treated as the same.
+  const storedSkills = data.requested_skill_ids === undefined
+    ? data.used_skills.map(skill => skill.id)
+    : data.requested_skill_ids ?? defaultSkillIds
+  return sameSelection(storedSkills, wantedSkills)
+}
 /** When the model/provider key changed, the exact preview cache key no longer
  * matches. Recover the same planning draft by plan identity so the creator can
  * keep editing and explicitly re-review instead of auto-starting paid work. */
-function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, target: ReturnType<typeof storyboardTargetModel>) {
+function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, target: ReturnType<typeof storyboardTargetModel>, defaultSkillIds: string[]) {
   const rows = all<{ payload: string; updated_at: string }>(`SELECT payload,updated_at FROM script_step_checkpoints
     WHERE project_id=? AND namespace='storyboard-planning-preview' ORDER BY updated_at DESC LIMIT 80`, id)
   const wantedScenes = [...input.scene_ids].sort().join(',')
@@ -201,8 +222,8 @@ function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, 
     if ([...data.source_documents.map(document => document.id)].sort().join(',') !== wantedDocuments) continue
     if ((data.text_generation_options?.reasoning || '') !== (input.text_generation_options?.reasoning || '')) continue
     // Only a changed planning model/provider may bypass the model-specific
-    // cache key. Other changed settings (skills, shot count, etc.) keep the
-    // existing invalidation behavior.
+    // cache key. Every other recorded business input must still match.
+    if (!matchesRequestedPlan(data, input, defaultSkillIds)) continue
     const reviewId = data.directing_review.review_id
     const credential = reviewId ? findStoryboardCredential(id, reviewId) : undefined
     const evidence = !credential && reviewId ? findStoryboardLegacyEvidence(id, reviewId) : undefined
@@ -211,7 +232,6 @@ function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, 
     const modelSignature = credential?.model_signature ?? evidence!.model_signature
     const modelChanged = modelId !== input.model_id || (modelSignature !== '' && modelSignature !== reviewModelSignature(modelId))
     if (!modelChanged) continue
-    if (input.skill_ids?.length && !input.skill_ids.every(skillId => data.used_skills.some(skill => skill.id === skillId))) continue
     if (input.target_duration !== undefined && data.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0) !== input.target_duration) continue
     return data
   }
@@ -438,7 +458,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       && exactStored.data.mode === input.mode && exactStored.data.instructions === input.instructions
       && (exactStored.data.duration_mode || 'preserve') === input.duration_mode
       && exactStored.data.target_video_model_id === input.target_video_model_id
-    const fallback = exactMatches ? undefined : findPreviewByPlanIdentity(id, input, target)
+    const fallback = exactMatches ? undefined : findPreviewByPlanIdentity(id, input, target, defaults)
     if (!exactMatches && !fallback) return { preview: null }
     const stored = exactMatches && exactStored.success ? exactStored : { success: true as const, data: fallback! }
     const reviewedScenes = stored.data.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
@@ -509,7 +529,9 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     }
     try { validatePlan(stored.data, state, targetDuration, input.mode, input.instructions, input.duration_mode) }
     catch { return { preview: null } }
-    return { preview: { ...stored.data, directing_review: directingReview, ...(planCredentialId ? { plan_credential_id: planCredentialId } : {}) } }
+    // Request identity is internal matching metadata, not part of the preview contract.
+    const { shots_per_scene: _shotsPerScene, requested_skill_ids: _requestedSkillIds, ...recovered } = stored.data
+    return { preview: { ...recovered, directing_review: directingReview, ...(planCredentialId ? { plan_credential_id: planCredentialId } : {}) } }
   })
   function planningIdentity(id: string, raw: unknown) {
     const input = planning.parse(raw), state = snapshot(id, input.scene_ids, context), target = storyboardTargetModel(input.target_video_model_id)
@@ -798,7 +820,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     })
     checkCurrent()
     const defaults = state.policy.primary_id ? [state.policy.primary_id, ...state.policy.auxiliary_ids] : []
-    saveStoryboardPlanningPreview(id, storyboardPlanningPreviewKey(input, defaults, target?.signature,id), completed,previewScopeVersion)
+    saveStoryboardPlanningPreview(id, storyboardPlanningPreviewKey(input, defaults, target?.signature,id),
+      { ...completed, shots_per_scene: input.shots_per_scene ?? null, requested_skill_ids: input.skill_ids ?? null }, previewScopeVersion)
     return completed
   }
   const tasks = createStoryboardPlanningTasks({ identity: planningIdentity, execute: (id, raw, control) => {
