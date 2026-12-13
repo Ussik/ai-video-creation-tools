@@ -288,6 +288,12 @@ test('historical overview uses one exact dispatched limit, GET is read-only and 
   assert.deepEqual(f.load().state, f.state)
   await assert.rejects(f.read(), TextOutputLimitError)
   const input = f.localInput(), resolved = reconcileSourceRequestRecovery(f.id, input, f.load)
+  const { sourceStoryProgress } = await import('../src/modules/script/script-source-story-progress.js')
+  const projected = sourceStoryProgress(resolved.analysis)!.pending.find(item => item.key === 'overview')!
+  assert.equal(projected.status, 'truncated')
+  assert.equal(projected.truncation?.body, 'partial')
+  assert.ok((projected.truncation?.retained_count || 0) >= 1)
+  assert.ok(projected.truncation?.gaps.includes('结局'))
   const cp = f.load().state.story_work!.tasks[0]!.output_candidate!.checkpoint
   assert.equal(cp.initial_started, undefined)
   assert.equal(cp.raw, f.raw)

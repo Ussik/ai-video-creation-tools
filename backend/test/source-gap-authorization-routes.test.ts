@@ -311,6 +311,7 @@ test('a gap-only confirmation preserves a saved sibling answer for local validat
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   assert.equal(timelineCalls, 0, 'the saved sibling is validated locally, never re-purchased by the gap round')
+  assert.equal(calls.includes('characters_merge'), false, 'dynamic character merge is not attached to the gap round')
   const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
   const afterTimeline = after.story_work?.tasks?.find((task: { key: string }) => task.key === 'timeline:0')
   assert.ok(afterTimeline?.result !== undefined || afterTimeline?.output_candidate?.checkpoint?.raw, 'saved bytes are preserved')
