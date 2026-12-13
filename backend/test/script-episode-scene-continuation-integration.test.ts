@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { scriptArtifactLabels, scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
+import { episodeSceneInsertionIndexes } from '@video-studio/shared/script/episode-scene-coverage'
 import { draftCompletenessFixtureResponse } from './fixtures/script-draft-completeness.js'
 
 const directory = await mkdtemp(join(tmpdir(), 'studio-episode-scene-continuation-'))
 process.env.VIDEO_STUDIO_DATA_DIR = directory
 const { buildApp } = await import('../src/app.js')
 const { db, all } = await import('../src/infrastructure/database/db.js')
-const { episodeVersion } = await import('../src/modules/script/script-document-tools.js')
+const { episodeVersion, bindEpisodeSceneIdentities } = await import('../src/modules/script/script-document-tools.js')
 const { stageContinuationStateSchema } = await import('../src/modules/script/script-stage-continuation.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'episode continuation regression uses an isolated database')
 const app = buildApp()
@@ -726,6 +727,128 @@ test('a missing old scene gets an ordered insertion suggestion from the body', a
   assert.equal(review.scene_index, null)
   assert.equal(review.suggested_index, 0)
   assert.deepEqual(preview.tool_draft.workflow.scenes.map((scene: typeof first) => scene.heading), [second.heading])
+})
+
+test('real binding keeps valid-scene anchors across missing subsets and every click order', async () => {
+  const makeScene = (heading: string) => ({ ...scene, heading, action: `${heading}动作。`, dialogue: `${heading}对白。`, narration: '', duration: 10 })
+  const permutations = (items: string[]): string[][] => items.length < 2 ? [items]
+    : items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(rest => [item, ...rest]))
+  for (const scenario of [
+    { titles: ['甲', '乙', '丙', '丁'], cases: [
+      { present: ['甲', '丙'], missing: ['乙', '丁'] },
+      { present: ['乙', '丁'], missing: ['甲', '丙'] },
+      { present: ['甲', '丁'], missing: ['乙', '丙'] },
+    ] },
+    { titles: ['甲', '乙', '丙', '丁', '戊'], cases: [
+      { present: ['甲', '丙', '戊'], missing: ['乙', '丁'] },
+    ] },
+  ]) {
+    const f = await fixture(), titles = scenario.titles
+    const body = titles.map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。\n${heading}对白。`).join('\n')
+    await adopt(f, { draft: legacyDraft(titles.map(makeScene), body) }, 200)
+    const saved = f.formal().scenes
+    assert.deepEqual(saved.map(scene => scene.heading), titles)
+    const shots = await api<{ shots: Array<{ id: string; source_scene_id: string }> }>('POST',
+      `/api/projects/${f.project.id}/script/convert-to-shots`, { scene_ids: saved.map(scene => scene.id) })
+    const snapshot = () => { const formal = f.formal(); return { outline: formal.script[0]?.outline || '', characters: formal.script[0]?.characters || '',
+      generation_options: {}, artifacts: formal.documents, scenes: formal.scenes } }
+    const draftBase = (scenes: unknown[]) => ({ stage: 'episode', operation: 'generate', episode_number: 1, source_version: null,
+      artifacts: [{ ...artifacts[0]!, content: body }], scenes })
+    const version = episodeVersion(f.project.id, snapshot() as never, draftBase([]) as never)
+    const beforeChecks = f.formal()
+    let finalScenes: any[] = []
+    for (const item of scenario.cases) for (const order of permutations(item.missing)) {
+      const draft = draftBase(item.present.map(makeScene))
+      const reviews = bindEpisodeSceneIdentities(draft as never, snapshot() as never, { allowReview: true })
+      assert.deepEqual(reviews.map(review => review.candidates[0]!.heading).sort(), [...item.missing].sort())
+      let scenes = draft.scenes, pending = reviews
+      for (const heading of order) {
+        const review = pending.find(item => item.scene_index === null && item.candidates[0]?.heading === heading)
+        assert.ok(review, `${order.join('→')} ${heading}`)
+        assert.equal(typeof review.suggested_index, 'number', `${item.present.join('')} / ${heading} has a valid-scene anchor`)
+        const { id, ...fields } = review.candidates[0]!
+        scenes = [...scenes]
+        scenes.splice(review.suggested_index!, 0, { ...fields, source_scene_id: id })
+        pending = pending.filter(item => item !== review)
+        const suggestions = episodeSceneInsertionIndexes(body, scenes, pending.map(item => item.candidates[0]?.heading || ''))
+        pending = pending.map((item, index) => ({ ...item, suggested_index: suggestions[index] ?? null }))
+      }
+      assert.deepEqual(scenes.map(scene => scene.heading), titles, `${item.present.join('')} → ${order.join('→')}`)
+      assert.deepEqual(scenes.map(scene => scene.source_scene_id), saved.map(scene => scene.id))
+      const checked = await api('POST', `${f.director}/draft/check`, { ...draft, scenes, episode_version: version })
+      assert.deepEqual(checked.identity_review || [], [])
+      finalScenes = scenes
+    }
+    assert.deepEqual(f.formal(), beforeChecks, 'temporary checks write nothing')
+    const finalDraft = { ...draftBase(finalScenes), episode_version: version }
+    await adopt(f, { draft: finalDraft }, 200, true)
+    const written = f.formal().scenes
+    assert.deepEqual(written.map(scene => scene.heading), titles)
+    assert.deepEqual(written.map(scene => scene.id), saved.map(scene => scene.id))
+    const savedShots = all<{ id: string; source_scene_id: string }>('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+    assert.deepEqual(savedShots.map(shot => [shot.id, shot.source_scene_id]), shots.shots.map(shot => [shot.id, shot.source_scene_id]))
+    await adopt(f, { draft: finalDraft }, 409, true)
+  }
+})
+
+test('a missing old scene keeps a legal new scene and a duplicate title waits for the author', async () => {
+  const f = await fixture()
+  const old = ['甲', '乙', '丙'].map(heading => ({ ...scene, heading, action: `${heading}动作。`, dialogue: `${heading}对白。`, narration: '', duration: 10 }))
+  const firstBody = old.map((item, index) => `第${index + 1}场 ${item.heading}\n${item.action}\n${item.dialogue}`).join('\n')
+  await adopt(f, { draft: legacyDraft(old, firstBody) }, 200)
+  const ids = Object.fromEntries(f.formal().scenes.map(item => [item.heading, item.id]))
+  const snapshot = () => { const formal = f.formal(); return { outline: formal.script[0]?.outline || '', characters: formal.script[0]?.characters || '',
+    generation_options: {}, artifacts: formal.documents, scenes: formal.scenes } }
+  const body = ['甲', '乙', '新', '丙'].map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。\n${heading}对白。`).join('\n')
+  const draft = { stage: 'episode', operation: 'generate', episode_number: 1, source_version: null,
+    artifacts: [{ ...artifacts[0]!, content: body }], scenes: [old[0]!, { ...scene, heading: '新', action: '新动作。', dialogue: '新对白。' }, old[2]!] }
+  const reviews = bindEpisodeSceneIdentities(draft as never, snapshot() as never, { allowReview: true })
+  assert.deepEqual(reviews.map(review => [review.candidates[0]!.heading, review.suggested_index]), [['乙', 1]])
+  const restored = [...draft.scenes]
+  restored.splice(1, 0, { heading: '乙', location: scene.location, time_of_day: scene.time_of_day, characters: scene.characters,
+    action: '乙动作。', dialogue: '乙对白。', narration: '', duration: 10, source_scene_id: ids['乙']! })
+  const version = episodeVersion(f.project.id, snapshot() as never, draft as never)
+  const checked = await api('POST', `${f.director}/draft/check`, { ...draft, scenes: restored, episode_version: version })
+  assert.deepEqual(checked.identity_review || [], [])
+  await adopt(f, { draft: { ...draft, scenes: restored, episode_version: version } }, 200, true)
+  const written = all<{ id: string; heading: string; source_scene_id: string | null }>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', f.project.id)
+  assert.deepEqual(written.map(item => item.heading), ['甲', '乙', '新', '丙'])
+  assert.equal(written[1]!.id, ids['乙'])
+  assert.ok(!written[2]!.source_scene_id, 'the new scene keeps its own identity')
+  const duplicateBody = '第1场 同名\n同名动作。\n第2场 同名\n同名动作。'
+  const duplicate = bindEpisodeSceneIdentities({ stage: 'episode', operation: 'generate', episode_number: 1,
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: duplicateBody }],
+    scenes: [{ ...scene, heading: '甲', action: '甲动作。' }] } as never,
+  { outline: '', characters: '', generation_options: {}, artifacts: [], scenes: [{ ...old[0]!, id: 'same-id', episode_number: 1, heading: '同名', action: '旧同名动作。' }] } as never,
+  { allowReview: true })
+  assert.deepEqual(duplicate.map(review => review.suggested_index), [null])
+})
+
+test('a malformed old slot does not duplicate the missing scene or change restore order', async () => {
+  const f = await fixture()
+  const titles = ['甲', '乙', '丙', '丁']
+  const makeScene = (heading: string) => ({ ...scene, heading, action: `${heading}动作。`, dialogue: `${heading}对白。`, narration: '', duration: 10 })
+  const body = titles.map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。\n${heading}对白。`).join('\n')
+  await adopt(f, { draft: legacyDraft(titles.map(makeScene), body) }, 200)
+  const saved = f.formal().scenes
+  const shots = await api<{ shots: Array<{ id: string; source_scene_id: string }> }>('POST',
+    `/api/projects/${f.project.id}/script/convert-to-shots`, { scene_ids: saved.map(scene => scene.id) })
+  const snapshot = () => { const formal = f.formal(); return { outline: formal.script[0]?.outline || '', characters: formal.script[0]?.characters || '',
+    generation_options: {}, artifacts: formal.documents, scenes: formal.scenes } }
+  const draft = { stage: 'episode', operation: 'generate', episode_number: 1, source_version: null,
+    artifacts: [{ ...artifacts[0]!, content: body }], scenes: [makeScene('甲'), makeScene('丙')],
+    scene_issues: [{ index: 1, raw: { ...makeScene('乙'), location: 12 }, problems: [{ field: 'location', message: '地点须为字符串' }] }] }
+  const version = episodeVersion(f.project.id, snapshot() as never, draft as never)
+  const checked = await api('POST', `${f.director}/draft/check`, { ...draft, episode_version: version })
+  assert.deepEqual(checked.identity_review.map((review: any) => [review.candidates[0].heading, review.suggested_index]), [['丁', 2]],
+    'the malformed slot keeps the old identity instead of offering it as a second restore entry')
+  const fixed = titles.map((heading, index) => ({ ...makeScene(heading), source_scene_id: saved[index]!.id }))
+  const finalDraft = { ...draft, scenes: fixed, scene_issues: undefined, episode_version: version }
+  await adopt(f, { draft: finalDraft }, 200, true)
+  assert.deepEqual(f.formal().scenes.map(scene => [scene.heading, scene.id]), titles.map((heading, index) => [heading, saved[index]!.id]))
+  const savedShots = all<{ id: string; source_scene_id: string }>('SELECT * FROM shots WHERE project_id=? ORDER BY position', f.project.id)
+  assert.deepEqual(savedShots.map(shot => [shot.id, shot.source_scene_id]), shots.shots.map(shot => [shot.id, shot.source_scene_id]))
+  await adopt(f, { draft: finalDraft }, 409, true)
 })
 
 test('an episode envelope without scenes names the gap and does not start a scene-repair call', async t => {

@@ -1,5 +1,5 @@
 import { WorkspaceDisclosure } from '../../shared/ui/WorkspaceDisclosure'
-import { useId, useMemo, useState } from 'react'
+import { useId, useMemo, useRef, useState } from 'react'
 import { Progress, TextInput, NumberInput, Textarea, Button, ActionIcon, UnstyledButton, Select } from '@mantine/core'
 import { CheckCircle2, ChevronDown, ChevronRight, CircleAlert, FileText, LoaderCircle, PenLine, X } from 'lucide-react'
 import type { ScriptGenerationOptions } from '../../shared/api/api'
@@ -11,7 +11,7 @@ import type { WorkflowArtifact, WorkflowRequest, WorkflowScene } from './script-
 import type { ScriptToolDraft } from './script-tools'
 import { documentChangePreview, editedToolDraft } from './script-tools'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
-import { episodeSceneCoverage, type EpisodeSceneIssue, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, type EpisodeSceneIssue, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
@@ -25,6 +25,20 @@ type DirectorDraft = {
   tool_draft?: ScriptToolDraft
   resource_changes?: ResourceChange[]
   outline: string; characters: string; scenes: WorkflowScene[]; artifacts: WorkflowArtifact[]
+}
+
+function applyIdentityReview(draft: DirectorDraft, reviews: SceneIdentityReview[]): DirectorDraft {
+  const identity_review = reviews.length ? reviews : undefined
+  return { ...draft, identity_review,
+    ...(draft.tool_draft ? { tool_draft: { ...draft.tool_draft, identity_review } } : {}) }
+}
+
+function recomputeIdentityReview(body: string, scenes: WorkflowScene[], reviews: SceneIdentityReview[]) {
+  const missing = reviews.filter(review => review.scene_index === null)
+  const suggestions = episodeSceneInsertionIndexes(body, scenes, missing.map(review => review.candidates[0]?.heading || ''))
+  let cursor = 0
+  return reviews.map(review => review.scene_index === null
+    ? { ...review, suggested_index: suggestions[cursor++] ?? null } : review)
 }
 
 export function DirectorDocumentBody({ text, title }: { text: string; title?: string }) {
@@ -130,6 +144,9 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
 }) {
   const [selection, setSelection] = useState('')
   const [editing, setEditing] = useState(false)
+  // Guard a double click that arrives before the parent re-renders the list.
+  const inserted = useRef<{ draft: DirectorDraft; ids: Set<string> }>({ draft, ids: new Set() })
+  if (inserted.current.draft !== draft) inserted.current = { draft, ids: new Set() }
   const stageDocuments = draft.workflow || draft.tool_draft ? draft.artifacts.map(artifact => ({ key: artifactKey(artifact), title: artifact.title, content: artifact.content })) : [
     { key: 'legacy-outline', title: '故事大纲', content: draft.outline },
     { key: 'legacy-characters', title: '人物设定', content: draft.characters },
@@ -141,13 +158,20 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
   const total = draft.scenes.length + (issues?.length || 0)
   const redesign = draft.workflow?.stage === 'episode' && draft.workflow.operation === 'regenerate'
   const added = redesign ? draft.scenes.filter(scene => !scene.source_scene_id).length : 0
-  const identityReview = draft.identity_review ?? draft.tool_draft?.identity_review ?? []
-  const coverage = draft.workflow?.stage === 'episode' ? episodeSceneCoverage(
-    draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || '', draft.scenes, issues) : undefined
+  const episodeBody = draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || ''
+  // Re-derive every missing-scene anchor from the current valid scenes. This
+  // also normalises a pending draft created by an older suggestion formula.
+  const identityReview = recomputeIdentityReview(episodeBody, draft.scenes, draft.identity_review ?? draft.tool_draft?.identity_review ?? [])
+  const coverage = draft.workflow?.stage === 'episode' ? episodeSceneCoverage(episodeBody, draft.scenes, issues) : undefined
   const resolveScene = (issue: EpisodeSceneIssue, index: number, scene: WorkflowScene) => {
     const scenes = [...draft.scenes]
     scenes.splice(index, 0, { ...scene, episode_number: draft.workflow?.episode_number })
-    onChange({ ...draft, scenes, scene_issues: issues?.filter(item => item.index !== issue.index) })
+    const reviews = identityReview
+      .filter(review => !(review.scene_index === null && review.candidates.some(candidate =>
+        candidate.id === scene.source_scene_id || episodeSceneIdentityMatch(scene, candidate))))
+      .map(review => review.scene_index !== null && review.scene_index >= index ? { ...review, scene_index: review.scene_index + 1 } : review)
+    const next = recomputeIdentityReview(episodeBody, scenes, reviews)
+    onChange(applyIdentityReview({ ...draft, scenes, scene_issues: (issues || []).filter(item => item.index !== issue.index) }, next))
   }
   const entries = [...documents.map(document => ({ value: document.key, label: document.title })), ...resources.map((change, index) => ({ value: `resource:${index}`, label: change.title })), ...(total ? [{ value: 'scene-list', label: `分场信息 · ${total} 场` }] : [])]
   const activeKey = entries.some(entry => entry.value === selection) ? selection : entries[0]?.value || ''
@@ -175,22 +199,20 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
       {review.message}{review.scene_index === null && review.candidates.map(candidate => {
         const scene = { source_scene_id: candidate.id, heading: candidate.heading, location: candidate.location || '', time_of_day: candidate.time_of_day || '', characters: candidate.characters || '', action: candidate.action || '', dialogue: candidate.dialogue || '', narration: candidate.narration || '', duration: candidate.duration || 5, episode_number: draft.workflow?.episode_number }
         const insertAt = (index: number) => {
+          if (inserted.current.ids.has(candidate.id) || draft.scenes.some(item => item.source_scene_id === candidate.id)) return
+          inserted.current.ids.add(candidate.id)
           const at = Math.max(0, Math.min(index, draft.scenes.length))
           // Translate the valid-scene index into a slot position and shift
           // existing unresolved slots so their originals stay in place.
           let slot = 0, validSeen = 0
           while (validSeen < at) { if (!(issues || []).some(item => item.index === slot)) validSeen++; slot++ }
           const shifted = (issues || []).map(item => item.index >= slot ? { ...item, index: item.index + 1 } : item)
-          // Remaining missing-scene suggestions are valid-scene indexes; move
-          // them after this insertion so clicking in any order keeps order.
-          const reviews = (draft.identity_review || []).map(item => ({
-            ...item,
-            ...(item.scene_index !== null && item.scene_index >= at ? { scene_index: item.scene_index + 1 } : {}),
-            ...(item.scene_index === null && typeof item.suggested_index === 'number' && item.suggested_index >= at
-              ? { suggested_index: item.suggested_index + 1 } : {}),
-          }))
           const scenes = [...draft.scenes]; scenes.splice(at, 0, scene)
-          onChange({ ...draft, scenes, scene_issues: shifted.length ? shifted : undefined, ...(reviews.length ? { identity_review: reviews } : {}) })
+          const reviews = identityReview
+            .filter(review => !(review.scene_index === null && review.candidates.some(source => source.id === candidate.id)))
+            .map(item => item.scene_index !== null && item.scene_index >= at ? { ...item, scene_index: item.scene_index + 1 } : item)
+          const next = recomputeIdentityReview(episodeBody, scenes, reviews)
+          onChange(applyIdentityReview({ ...draft, scenes, scene_issues: shifted }, next))
         }
         return review.suggested_index === null || review.suggested_index === undefined
           ? <Select key={candidate.id} aria-label={`补回旧场「${candidate.heading}」的位置`} placeholder="选择补回位置" disabled={busy || saved}

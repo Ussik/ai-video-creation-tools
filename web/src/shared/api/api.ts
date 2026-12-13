@@ -1,10 +1,11 @@
 import type { HandoffConflict } from '@video-studio/shared/media/video-handoff-conflict'
+import type { SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { VisualReferenceAssetInput, VisualReferenceAssetPatch, VisualReferenceCropInput, VisualReferencePreviewInput, VisualReferencePreview, VisualReferenceGenerationInput, VisualReferenceGenerationResult, VisualProfile } from '@video-studio/shared/api/contracts'
 export type * from '@video-studio/shared/api/contracts'
 import { aiOperationHeader, isAiOperationRoute } from '@video-studio/shared/api/ai-operations'
 import { operationResponse } from './ai-operation-api'
 export type ApiError = Error & { handoff_conflict?: HandoffConflict; status: number; raw_output?: string; diagnostics?: string;
-  identity_review?: Array<{ scene_index: number | null; message: string; candidates: Array<{ id: string; heading: string; [key: string]: unknown }> }>;
+  identity_review?: SceneIdentityReview[];
   code?: string; category?: string; operation_id?: string; task_id?: string; trace_id?: string;
   retryable?: boolean; retry_after_ms?: number; outcome_certainty?: string;
   recovery?: { kind: string; operation_id?: string; task_id?: string; candidate_id?: string; candidate_version?: string };

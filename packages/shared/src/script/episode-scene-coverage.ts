@@ -27,7 +27,9 @@ export type SceneIdentityReview = { scene_index: number | null; message: string;
 type Scene = { heading: string; action?: string; narration?: string; dialogue?: string; source_scene_id?: string }
 type Coverage = { status: 'complete' | 'blocked' | 'review'; message: string }
 const marker = /^(?:【|\[)?(?:第\s*[零〇一二两三四五六七八九十百\d]+\s*场|场[景次]?\s*[零〇一二两三四五六七八九十百\d]+|\d{1,3}[-－—]\d{1,3}|INT\/EXT|INT|EXT|SCENE\s+\d+)(?=[\s、.．：:｜|】\]*\-—]|$)/i
-const clean = (value = '') => value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
+/** Shared comparison form for scene titles and evidence. */
+export const normalizeEpisodeSceneText = (value = '') => value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
+const clean = normalizeEpisodeSceneText
 const blocked = (message: string): Coverage => ({ status: 'blocked', message })
 function sceneSections(body: string) {
   const sections: { title: string; lines: string[] }[] = []
@@ -43,6 +45,67 @@ function sceneSections(body: string) {
  * insertion evidence for a missing old scene; free prose stays ambiguous. */
 export function episodeSceneSectionTitles(body: string) {
   return sceneSections(body).map(section => section.title)
+}
+
+function sectionIndexForHeading(sections: ReturnType<typeof sceneSections>, heading: string) {
+  const wanted = clean(heading)
+  if (!wanted) return null
+  const matches = sections.flatMap((section, index) => clean(section.title).includes(wanted) ? [index] : [])
+  return matches.length === 1 ? matches[0]! : null
+}
+
+/** Map each current valid scene to its unique numbered body section. Ties and
+ * free prose stay null: insertion must not guess or reorder authored scenes. */
+function sceneBodyPositions(sections: ReturnType<typeof sceneSections>, scenes: readonly Scene[]) {
+  const positions = scenes.map(scene => {
+    const heading = clean(scene.heading)
+    const passages = [scene.action, scene.dialogue, scene.narration].map(value => clean(value || '')).filter(value => value.length >= 4)
+    const text = clean([scene.action, scene.dialogue, scene.narration].filter(Boolean).join('\n'))
+    const scored = sections.map((section, index) => {
+      const title = clean(section.title), sectionText = clean(section.lines.join('\n'))
+      const titleMatch = !!heading && (title.includes(heading) || heading.includes(title))
+      const passageMatch = passages.length > 0 && passages.every(passage => sectionText.includes(passage))
+      return { index, score: (titleMatch ? 4 : 0) + (passageMatch ? 3 : 0) }
+    }).filter(item => item.score > 0).sort((a, b) => b.score - a.score)
+    return !scored.length || scored.length > 1 && scored[0]!.score === scored[1]!.score ? null : scored[0]!.index
+  })
+  const counts = new Map<number, number>()
+  for (const position of positions) if (position !== null) counts.set(position, (counts.get(position) || 0) + 1)
+  return positions.map(position => position !== null && counts.get(position)! > 1 ? null : position)
+}
+
+/** True when a draft or malformed slot already carries this saved scene's
+ * title or body evidence. Used to keep one editable slot from also appearing
+ * as a second "restore this old scene" entry. */
+export function episodeSceneIdentityMatch(scene: { heading?: string; action?: string; narration?: string; dialogue?: string }, candidate: SceneIdentityCandidate) {
+  const heading = clean(scene.heading || '')
+  const candidatePassages = [candidate.action, candidate.dialogue, candidate.narration]
+    .map(value => clean(value || '')).filter(value => value.length >= 4)
+  const text = clean([scene.action, scene.dialogue, scene.narration].filter(Boolean).join('\n'))
+  return (!!heading && heading === clean(candidate.heading)) ||
+    (candidatePassages.length > 0 && candidatePassages.every(passage => text.includes(passage)))
+}
+
+/** Suggested insertion points are indexes into the current valid scenes, never
+ * into the combined slot list. A missing old scene lands after every known
+ * body section before it; unknown or tied scenes in that gap need the author. */
+export function episodeSceneInsertionIndexes(body: string, scenes: readonly Scene[], headings: readonly string[]): Array<number | null> {
+  const sections = sceneSections(body)
+  if (!sections.length) return headings.map(() => null)
+  const positions = sceneBodyPositions(sections, scenes)
+  return headings.map(heading => {
+    const sectionIndex = sectionIndexForHeading(sections, heading)
+    if (sectionIndex === null || positions.some(position => position === sectionIndex)) return null
+    let lastBefore = -1, firstAfter = positions.length
+    for (const [index, position] of positions.entries()) {
+      if (position === null) continue
+      if (position < sectionIndex) lastBefore = index
+      else if (position > sectionIndex && firstAfter === positions.length) firstAfter = index
+    }
+    // An unknown current scene inside the target gap could be either side.
+    for (let index = lastBefore + 1; index < firstAfter; index++) if (positions[index] === null) return null
+    return lastBefore + 1
+  })
 }
 
 /** Match evidence within each numbered paragraph. Free prose and paraphrases

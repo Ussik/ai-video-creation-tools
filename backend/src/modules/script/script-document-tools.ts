@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
 import { scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
-import { episodeSceneCoverage, episodeSceneSectionTitles, type SceneIdentityCandidate, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
+import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, normalizeEpisodeSceneText, type SceneIdentityCandidate, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { all, one, run, db, newId, now, type Project, type ScriptArtifact, type ScriptScene, type Shot } from '../../infrastructure/database/db.js'
@@ -379,9 +379,7 @@ export function episodeVersionMatches(projectId: string, script: ScriptSnapshot,
   return expected === episodeVersion(projectId, script, draft) || expected === legacyEpisodeVersion(projectId, script, draft)
 }
 
-function normalizedIdentity(value: string) {
-  return value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
-}
+const normalizedIdentity = normalizeEpisodeSceneText
 
 function sceneEvidence(scene: { heading?: string; action?: string; dialogue?: string; narration?: string }) {
   return {
@@ -450,21 +448,22 @@ export function bindEpisodeSceneIdentities(draft: WorkflowDraft, current: Script
     }
   }
   const mentioned = new Set(issues.flatMap(issue => issue.candidates.map(candidate => candidate.id)))
+  const missing: ScriptScene[] = []
   for (const source of sources) {
     if (claimed.has(source.id)) continue
-    const bad = draft.scene_issues?.find(issue => (issue.raw as { source_scene_id?: unknown } | null)?.source_scene_id === source.id)
+    const candidate = sourceCandidates([source])[0]!
+    const bad = draft.scene_issues?.find(issue => {
+      const raw = issue.raw as ({ source_scene_id?: unknown } & Parameters<typeof episodeSceneIdentityMatch>[0]) | null
+      return raw?.source_scene_id ? raw.source_scene_id === source.id : episodeSceneIdentityMatch(raw || {}, candidate)
+    })
     if (bad) { claimed.set(source.id, -1); continue }
     if (mentioned.has(source.id)) continue
-    const body = draft.artifacts.find(artifact => artifact.artifact_type === 'episode_script')?.content || ''
-    const titles = episodeSceneSectionTitles(body)
-    const wanted = normalizedIdentity(source.heading)
-    const sectionIndexes = titles.flatMap((title, index) => wanted && normalizedIdentity(title).includes(wanted) ? [index] : [])
-    const sectionIndex = sectionIndexes.length === 1 ? sectionIndexes[0]! : null
-    const suggested_index = sectionIndex === null ? null
-      : Math.max(0, sectionIndex - (draft.scene_issues || []).filter(issue => issue.index < sectionIndex).length)
-    issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`,
-      candidates: sourceCandidates([source]), suggested_index })
+    missing.push(source)
   }
+  const body = draft.artifacts.find(artifact => artifact.artifact_type === 'episode_script')?.content || ''
+  const suggestions = episodeSceneInsertionIndexes(body, draft.scenes, missing.map(source => source.heading))
+  for (const [index, source] of missing.entries()) issues.push({ scene_index: null, message: `旧场「${source.heading}」尚未在草稿中保留，请补回或填写其原场次ID`,
+    candidates: sourceCandidates([source]), suggested_index: suggestions[index] ?? null })
   draft.scenes = draft.scenes.map((scene, index) => assigned.has(index) ? { ...scene, source_scene_id: assigned.get(index) } : scene)
   if (issues.length && !options.allowReview) {
     const first = issues[0]!, partial = issues.some(issue => issue.message.includes('部分场次带ID'))

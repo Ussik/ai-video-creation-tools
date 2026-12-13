@@ -12,6 +12,7 @@ import { directorStreamIdleTimeoutMs, directorStreamTotalTimeoutMs } from '@vide
 import type { ScriptCreationState, CreationNextStep } from '@video-studio/shared/script/script-creation-state-types'
 import { scriptStageArtifacts, scriptArtifactLabels } from '@video-studio/shared/script/script-stage-content'
 import { creativeReviewCategories, documentFindingLabels } from '@video-studio/shared/script/script-quality'
+import { episodeSceneInsertionIndexes } from '@video-studio/shared/script/episode-scene-coverage'
 import { skillStageOptions } from '../src/shared/api/skills-api'
 register(`data:text/javascript,${encodeURIComponent(`export async function load(url, context, nextLoad) { return url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : nextLoad(url, context) }`)}`, import.meta.url)
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
@@ -199,13 +200,14 @@ test('a missing old scene is visible and restored at first, middle or tail posit
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']
   const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  const body = '第1场 甲\n甲动作。\n第2场 乙\n乙动作。\n第3场 丙\n丙动作。'
   for (const [label, missing, scenes, suggested, expected] of [
     ['first', '甲', [scene('乙'), scene('丙')], 0, ['甲', '乙', '丙']],
     ['middle', '乙', [scene('甲'), scene('丙')], 1, ['甲', '乙', '丙']],
     ['tail', '丙', [scene('甲'), scene('乙')], 2, ['甲', '乙', '丙']],
   ] as const) {
     let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
-      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文' }], scenes: [...scenes],
+      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }], scenes: [...scenes],
       identity_review: [{ scene_index: null, message: `旧场「${missing}」尚未在草稿中保留，请补回或填写其原场次ID`, suggested_index: suggested,
         candidates: [{ id: `old-${missing}`, heading: missing, action: `${missing}动作。`, duration: 10 }] }] }
     const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
@@ -227,7 +229,7 @@ test('restoring a missing first scene keeps an unrelated bad slot after it', asy
   type Candidate = React.ComponentProps<typeof Review>['draft']
   const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
   let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
-    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文' }], scenes: [scene('乙')],
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 甲\n甲动作。\n第2场 乙\n乙动作。\n第3场 坏场\n坏场动作。' }], scenes: [scene('乙')],
     scene_issues: [{ index: 1, raw: { ...scene('坏场'), heading: '' }, problems: [{ field: 'heading', message: '标题不能为空' }] }],
     identity_review: [{ scene_index: null, message: '旧场「甲」尚未在草稿中保留', suggested_index: 0, candidates: [{ id: 'old-a', heading: '甲', action: '甲动作。', duration: 10 }] }] }
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
@@ -242,18 +244,28 @@ test('restoring a missing first scene keeps an unrelated bad slot after it', asy
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
-test('multiple missing scenes restore in either click order using live anchors', async () => {
+test('missing old scenes restore in every click order across deterministic body gaps', async () => {
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']
   const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
-  for (const order of [['乙', '丁'], ['丁', '乙']]) {
+  const permutations = (items: string[]): string[][] => items.length < 2 ? [items]
+    : items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(rest => [item, ...rest]))
+  const cases = [
+    { body: ['甲', '乙', '丙', '丁'], present: ['甲', '丙'], missing: ['乙', '丁'] },
+    { body: ['甲', '乙', '丙', '丁'], present: ['乙', '丁'], missing: ['甲', '丙'] },
+    { body: ['甲', '乙', '丙', '丁'], present: ['甲', '丁'], missing: ['乙', '丙'] },
+    { body: ['甲', '乙', '丙', '丁', '戊'], present: ['甲', '丙', '戊'], missing: ['乙', '丁'] },
+  ]
+  for (const item of cases) for (const order of permutations(item.missing)) {
+    const body = item.body.map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。`).join('\n')
+    const suggestions = episodeSceneInsertionIndexes(body, item.present.map(scene), item.missing)
+    assert.ok(suggestions.every(index => index !== null), `${item.body.join('')} / ${item.missing.join('')} stays deterministic`)
     let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
-      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 甲\n第2场 乙\n第3场 丙\n第4场 丁' }],
-      scenes: [scene('甲'), scene('丙')],
-      identity_review: [
-        { scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: 1, candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] },
-        { scene_index: null, message: '旧场「丁」尚未在草稿中保留', suggested_index: 2, candidates: [{ id: 'old-d', heading: '丁', action: '丁动作。', duration: 10 }] },
-      ] }
+      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }],
+      scenes: item.present.map(scene),
+      identity_review: item.missing.map((heading, index) => ({ scene_index: null,
+        message: `旧场「${heading}」尚未在草稿中保留`, suggested_index: suggestions[index]!,
+        candidates: [{ id: `old-${heading}`, heading, action: `${heading}动作。`, duration: 10 }] })) }
     const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
     const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
       onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
@@ -263,10 +275,136 @@ test('multiple missing scenes restore in either click order using live anchors',
         const target = [...container.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes(`补回旧场「${heading}」`))!
         assert.ok(target, `${order.join('→')} ${heading}`)
         await act(() => target.click())
+        assert.ok(!container.textContent?.includes(`旧场「${heading}」尚未在草稿中保留`), 'a restored review disappears')
+        assert.ok(![...container.querySelectorAll<HTMLButtonElement>('button')].some(node => node.textContent?.includes(`补回旧场「${heading}」`)),
+          'a restored scene has no duplicate insertion entry')
       }
-      assert.deepEqual(state.scenes.map(item => item.heading), ['甲', '乙', '丙', '丁'], order.join('→'))
+      assert.deepEqual(state.scenes.map(scene => scene.heading), item.body, `${item.present.join('')} → ${order.join('→')}`)
+      assert.equal(state.identity_review, undefined)
     } finally { await act(() => root.unmount()); container.remove() }
   }
+})
+
+test('restoring a missing old scene keeps a legal new scene in its authored body position', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  const body = ['甲', '乙', '新', '丙'].map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。`).join('\n')
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }],
+    scenes: [{ ...scene('甲'), action: '作者手改的甲动作。' }, scene('新'), scene('丙')],
+    identity_review: [{ scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: 1,
+      candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    await act(() => button('补回旧场「乙」到第 2 场前').click())
+    assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '乙', '新', '丙'])
+    assert.equal(state.scenes[0]!.action, '作者手改的甲动作。', 'a manual edit is never rewritten')
+    assert.equal(state.scenes[2]!.source_scene_id, undefined, 'the legal new scene keeps no old identity')
+    assert.equal(state.scenes[1]!.source_scene_id, 'old-b')
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a duplicate body title waits for an explicit position instead of guessing', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  const body = '第1场 同名\n同名动作。\n第2场 同名\n同名动作。'
+  assert.deepEqual(episodeSceneInsertionIndexes(body, [scene('甲')], ['同名']), [null])
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }], scenes: [scene('甲')],
+    identity_review: [{ scene_index: null, message: '旧场「同名」尚未在草稿中保留', suggested_index: null,
+      candidates: [{ id: 'old-same', heading: '同名', action: '同名动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    assert.ok(container.querySelector('input[aria-label="补回旧场「同名」的位置"]'))
+    assert.ok(![...container.querySelectorAll('button')].some(node => node.textContent?.includes('补回旧场「同名」')))
+    assert.equal(state.scenes.length, 1)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('fixing a malformed old slot and restoring a missing scene agree in either order', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  const body = ['甲', '乙', '丙', '丁'].map((heading, index) => `第${index + 1}场 ${heading}\n${heading}动作。`).join('\n')
+  for (const order of ['fix-first', 'restore-first'] as const) {
+    let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+      artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }], scenes: [scene('甲'), scene('丙')],
+      scene_issues: [{ index: 1, raw: { ...scene('乙'), location: 12 }, problems: [{ field: 'location', message: '地点须为字符串' }] }],
+      identity_review: [{ scene_index: null, message: '旧场「丁」尚未在草稿中保留', suggested_index: 2,
+        candidates: [{ id: 'old-d', heading: '丁', action: '丁动作。', duration: 10 }] }] }
+    const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+    const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+      onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+    try {
+      await act(() => render(state))
+      await act(() => button('查看分场').click())
+      await act(() => button('编辑').click())
+      const fix = () => button('补全此场').click()
+      const restore = () => [...container.querySelectorAll<HTMLButtonElement>('button')]
+        .find(node => node.textContent?.includes('补回旧场「丁」'))!.click()
+      if (order === 'fix-first') {
+        await act(fix)
+        assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '乙', '丙'])
+        assert.equal(state.identity_review?.[0]?.suggested_index, 3, 'remaining insertion re-anchors after the fix')
+        await act(restore)
+      } else {
+        await act(restore)
+        assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '丙', '丁'])
+        assert.equal(state.scene_issues?.[0]?.index, 1, 'the malformed slot keeps its original position')
+        await act(fix)
+      }
+      assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '乙', '丙', '丁'], order)
+      assert.equal(state.scene_issues?.length, 0)
+      assert.equal(state.identity_review, undefined)
+    } finally { await act(() => root.unmount()); container.remove() }
+  }
+})
+
+test('a pending draft with a stale insertion anchor is normalised before rendering', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  const body = '第1场 甲\n甲动作。\n第2场 乙\n乙动作。\n第3场 丙\n丙动作。'
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: body }], scenes: [scene('甲'), scene('丙')],
+    identity_review: [{ scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: 2,
+      candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    await act(() => button('补回旧场「乙」到第 2 场前').click())
+    assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '乙', '丙'])
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a double click before rerender inserts a missing old scene only once', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = (heading: string) => ({ heading, location: '', time_of_day: '', characters: '', action: `${heading}动作。`, dialogue: '', narration: '', duration: 10 })
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'supplement', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '第1场 甲\n第2场 乙\n第3场 丙' }], scenes: [scene('甲'), scene('丙')],
+    identity_review: [{ scene_index: null, message: '旧场「乙」尚未在草稿中保留', suggested_index: 1,
+      candidates: [{ id: 'old-b', heading: '乙', action: '乙动作。', duration: 10 }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    const target = button('补回旧场「乙」到第 2 场前')
+    await act(() => { target.click(); target.click() })
+    assert.deepEqual(state.scenes.map(scene => scene.heading), ['甲', '乙', '丙'])
+    assert.equal(state.scenes.filter(scene => scene.source_scene_id === 'old-b').length, 1)
+  } finally { await act(() => root.unmount()); container.remove() }
 })
 
 test('a missing old scene without body evidence waits for an explicit position', async () => {
