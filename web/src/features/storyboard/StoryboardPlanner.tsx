@@ -28,6 +28,21 @@ type Props = {
 }
 const batchLimit = 10
 type PlanningResult = StoryboardPlanningResult & { skill_assignment?: SkillAssignment; motion_skill_assignment?: SkillAssignment }
+type DirectingReview = NonNullable<PlanningResult['directing_review']>
+/** Distinguish deterministic draft rules, the independently reviewed outline
+ * and the finished-draft independent review. Only the last may say "通过". */
+function reviewBasis(review: DirectingReview) {
+  const outline = review.outline_reviewed === true ? '大纲已独立审查' : review.outline_reviewed === false ? '大纲审查未记录' : '大纲审查状态未知'
+  const independent = review.independent_review === 'not_performed' || review.status === 'not_reviewed' ? '成稿独立评审未进行'
+    : review.independent_review === 'invalidated' || review.status === 'edited' ? '手改后成稿复核失效'
+      : review.independent_review === 'inconclusive' || review.status === 'inconclusive'
+        || review.status === 'review_inconclusive_no_action' || review.status === 'review_inconclusive_needs_user' ? '成稿独立评审无结论'
+        : review.independent_review === 'needs_work' || review.status === 'needs_work' ? '成稿独立评审需修改'
+          : review.status === 'pending_review' ? '成稿独立评审进行中'
+            : review.independent_review === 'warnings' || review.status === 'warnings' ? '成稿独立评审判定有提醒'
+              : '成稿独立评审通过'
+  return [review.rules_passed === false ? '成稿规则未通过' : '成稿规则通过', outline, independent]
+}
 type PlanningError = { message: string; raw_output?: string; diagnostics?: string; code?: string; retryable?: boolean; recovery?: ApiError['recovery'] }
 const blockedVisualHistory = (error: PlanningError) => error.retryable === false && /^(?:visual_profile_|visual_catalog_legacy_response_preserved$)/.test(error.code || '')
 const toggle = (values: string[], id: string, checked: boolean) => checked ? [...values, id] : values.filter(value => value !== id)
@@ -216,7 +231,7 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
   const reviewStatus = result?.directing_review?.status
   const reviewDeliveryPending = ['structured_initial_delivery_pending', 'storyboard_review_timeout'].includes(result?.directing_review?.error?.code || '')
   const needsManualReview = reviewStatus === 'review_inconclusive_needs_user' || reviewStatus === 'inconclusive'
-  const saveableReview = ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'].includes(reviewStatus || '')
+  const saveableReview = ['not_reviewed', 'passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'].includes(reviewStatus || '')
   const issue = result && !applied.current && resultModelId !== modelId ? '文本模型已切换，当前分镜预览仍保留，请重新规划后保存。'
     : result ? planIssue(result) || (!applied.current && !awaitingReview && (!result.directing_review?.review_id || !saveableReview) ?
       reviewStatus === 'needs_work' ? '复核发现待修复问题，请先修复并复查当前草稿。' : '当前草稿尚未完成复核，请先复查后保存。' : '') : ''
@@ -474,7 +489,8 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
   function editResult(edit: (current: PlanningResult) => PlanningResult) {
     setPlanningTask(current => current && { ...current, can_resume: false })
     setResult(current => current && { ...edit(current), directing_review: current.directing_review
-      ? { ...current.directing_review, status: 'edited', review_id: undefined, error: undefined } : undefined })
+      ? { ...current.directing_review, status: 'edited', review_id: undefined,
+        independent_review: 'invalidated', error: undefined } : undefined })
   }
   async function reviewDraft(repair = false) {
     if (!result || pending || reviewLock.current || guarding || applied.current || result.directing_review?.status === 'pending_review' || planIssue(result)) return
@@ -490,7 +506,7 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
       abort = new AbortController(); controller.current = abort
       setPending(repair ? 'repair' : 'review'); setError(null)
       const response = await api<NonNullable<PlanningResult['directing_review']> | Pick<PlanningResult, 'scenes' | 'directing_review'>>(`/projects/${detail.id}/script/storyboard/${repair ? 'repair' : 'review'}`, { ...json('POST', {
-        ...(repair ? { review_id: candidate.directing_review?.review_id } : {}),
+        ...(repair ? { review_id: candidate.directing_review?.review_id } : candidate.plan_credential_id ? { plan_credential_id: candidate.plan_credential_id } : {}),
         signature: candidate.signature, model_id: modelId, mode: candidate.mode || 'update', instructions: candidate.instructions || '',
         ...((candidate.text_generation_options ?? taskInputRef.current?.text_generation_options) ? { text_generation_options: candidate.text_generation_options ?? taskInputRef.current?.text_generation_options } : {}),
         ...(candidate.duration_mode ? { duration_mode: candidate.duration_mode } : {}),
@@ -498,7 +514,15 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
         scenes: candidate.scenes.map(({ scene_id, scene_duration, shots }) => ({ scene_id, scene_duration, shots })),
       }), signal: abort.signal })
       if (turn === serial.current && !abort.signal.aborted) {
-        setResult(current => current === candidate ? { ...current, ...('scenes' in response ? response : { directing_review: response }) } : current)
+        const responseCredential = 'review_id' in response ? response.review_id
+          : 'directing_review' in response ? response.directing_review?.review_id : undefined
+        const reviewPatch = ('scenes' in response ? response.directing_review : response) as DirectingReview | undefined
+        setResult(current => current === candidate ? ('scenes' in response
+          ? { ...current, scenes: response.scenes,
+            directing_review: { ...(current.directing_review || {}), ...reviewPatch } as DirectingReview,
+            ...(responseCredential ? { plan_credential_id: responseCredential } : {}) }
+          : { ...current, directing_review: { ...(current.directing_review || {}), ...reviewPatch } as DirectingReview,
+            ...(responseCredential ? { plan_credential_id: responseCredential } : {}) }) : current)
         setPlanningTask(current => current && { ...current, can_resume: false })
       }
     } catch (issue) { if (turn === serial.current && !abort?.signal.aborted) setError(planningError(issue)) }
@@ -825,11 +849,15 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
               {result.motion_skills && <div className="storyboard-planner-used-details"><p>视频运动说明：{result.motion_skills.length ? result.motion_skills.map(skill => skill.name).join(' · ') : '基础运动规则'}</p>{result.motion_skill_assignment?.reason && <p>{result.motion_skill_assignment.reason}</p>}{result.motion_skills.map(skill => <p key={skill.id}><strong>{skill.name}</strong><small>版本 {skill.revision.slice(0, 8)} · {skill.files.join(' · ')}</small></p>)}</div>}
             </WorkspaceDisclosure>}
             {result?.directing_review && <div className="storyboard-planner-note" role="status">
+              <p className="storyboard-planner-review-basis" data-review-status={result.directing_review.status}>
+                {reviewBasis(result.directing_review).map((label, index) => <span key={label}>{index > 0 && <i aria-hidden="true"> · </i>}{label}</span>)}
+              </p>
               {result.directing_review.status === 'pending_review' ? '分镜生成已完成，导演复核仍在进行；草稿已保留。'
                 : result.directing_review.status === 'edited' ? '分镜已修改，当前版本尚未复核运镜与接镜；以下保留上次问题供修改参考。'
-                : result.directing_review.status === 'review_inconclusive_no_action' ? `分镜生成已完成，复核未定且没有待处理问题；可以保存草稿。${result.directing_review.error?.message || ''}`
-                : result.directing_review.status === 'review_inconclusive_needs_user' || result.directing_review.status === 'inconclusive' ? `分镜生成已完成，复核未定，存在待确认问题；草稿已保留，可以保存草稿或稍后复核。${result.directing_review.error?.message || ''}`
-                : result.directing_review.status === 'needs_work' ? `分镜生成已完成，复核发现待修复问题。${result.directing_review.error?.message || '请查看问题并修复当前草稿。'}`
+                : result.directing_review.status === 'not_reviewed' ? `分镜生成已完成，成稿规则通过；${result.directing_review.outline_reviewed ? '大纲已完成独立审查' : '大纲审查记录缺失'}，成稿的独立导演评审尚未进行。可以直接保存，也可先复查当前草稿。`
+                : result.directing_review.status === 'review_inconclusive_no_action' ? `分镜生成已完成，独立评审未得出结论（无结论），且没有待处理问题；可以保存草稿。${result.directing_review.error?.message || ''}`
+                : result.directing_review.status === 'review_inconclusive_needs_user' || result.directing_review.status === 'inconclusive' ? `分镜生成已完成，独立评审未得出结论（无结论），存在待确认问题；草稿已保留，可以保存草稿或稍后复核。${result.directing_review.error?.message || ''}`
+                : result.directing_review.status === 'needs_work' ? `分镜生成已完成，独立评审发现待修复问题。${result.directing_review.error?.message || '请查看问题并修复当前草稿。'}`
                 : result.directing_review.status === 'warnings' ? '分镜生成已完成，导演复核通过，但有以下节奏或动机提醒。'
                   : `分镜生成已完成，导演复核通过${result.directing_review.repaired ? '，已自动修订并复查' : ''}。`}
               {result.directing_review.issues.map((item, index) => {

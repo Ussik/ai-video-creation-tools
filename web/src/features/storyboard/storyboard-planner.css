@@ -43,6 +43,8 @@
 .storyboard-planner-section-title h3 { margin: 0; color: var(--fc-text); font-size: 15px; font-weight: 550; line-height: 1.6; overflow-wrap: anywhere; }
 .storyboard-planner-section-title p { margin: 6px 0 0; color: var(--fc-text-subtle); font-size: 12px; line-height: 1.75; }
 .storyboard-planner-note { margin: 0; color: var(--fc-text-subtle); font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.storyboard-planner-review-basis { display: flex; flex-wrap: wrap; gap: 2px 4px; margin: 0 0 4px; color: var(--fc-text-muted); font-size: 11px; }
+.storyboard-planner-review-basis i { color: var(--fc-border-strong); font-style: normal; }
 .storyboard-planner-skill-card { min-width: 0; padding: 10px 12px; border: 1px solid var(--fc-border); border-radius: 10px; background: var(--fc-panel); }
 .storyboard-planner-skill-card > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--fc-text-subtle); font-size: 11px; line-height: 1.6; }
 .storyboard-planner-skill-card > header small { flex: none; font-size: 10px; }

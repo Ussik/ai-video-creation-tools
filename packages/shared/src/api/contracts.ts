@@ -484,6 +484,8 @@ export interface ScriptCanvasResult {
   created_profiles: number
   created_shots: number
   updated_shot_ids?: string[]
+  /** Present on storyboard handoff: server revalidation of the original plan target. */
+  plan_acceptance?: import('../storyboard/storyboard-planning-types.js').StoryboardProductionJudgment
 }
 export interface VisualBoardPreview {
   prompt_document?: boolean

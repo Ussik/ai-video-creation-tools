@@ -1,5 +1,6 @@
 import { generationScopeVersion } from '../generation/generation-scope-lifecycle.js'
 import { pendingOutlineDelivery, storyboardOutlineExecution } from './storyboard-outline-execution.js'
+import { normalizeLegacyStoryboardReview } from './storyboard-plan-credential.js'
 import { z } from 'zod'
 import { now, one, run } from '../../infrastructure/database/db.js'
 import { withDetachedTextRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
@@ -111,6 +112,10 @@ function pendingExpansionDelivery(steps: Record<string, unknown>) {
 }
 function snapshot(state: RecordState): StoryboardPlanningTask {
   const result = structuredClone(state.snapshot)
+  // Older tasks recorded a deterministic rule pass as a model review. Report
+  // it honestly as "independent review not performed" without another request.
+  if (result.result) result.result = normalizeLegacyStoryboardReview(result.result)
+  if (result.candidate) result.candidate = normalizeLegacyStoryboardReview(result.candidate)
   // Historical errors had no stage/code or retained answer. Do not infer a culprit or buy a fresh outline.
   if (result.error && legacyStructuralBoundaryFailure(result.error)) {
     result.error.failure_type = 'invalid_business'
@@ -225,7 +230,8 @@ export function createStoryboardPlanningTasks(options: Options) {
           const reviewCode = result.directing_review?.error?.code || ''
           const keepUnsettledReview = ['structured_initial_delivery_pending', 'storyboard_review_timeout'].includes(reviewCode)
           state.steps = { [storyboardPlanningBudgetKey]: state.steps[storyboardPlanningBudgetKey],
-            ...Object.fromEntries(Object.entries(state.steps).filter(([key]) => /:quality:v1:.*:(?:report|recheck|repair)(?::(?:relation_rejected|relation_correction|structured_output:v[12]))?$/.test(key) ||
+            ...Object.fromEntries(Object.entries(state.steps).filter(([key]) => key === 'storyboard_outline_review_status:v1'
+              || /:quality:v1:.*:(?:report|recheck|repair)(?::(?:relation_rejected|relation_correction|structured_output:v[12]))?$/.test(key) ||
               keepUnsettledReview && /^(?:director_review|recheck):structured_output:v1:/.test(key))) }
         }
       } catch (issue) {

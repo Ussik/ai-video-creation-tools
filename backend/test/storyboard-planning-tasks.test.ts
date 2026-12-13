@@ -21,7 +21,8 @@ const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const projection = { signature: 'a'.repeat(64), scenes: [], used_skills: [], source_documents: [],
-  directing_review: { status: 'pending_review', repaired: false, issues: [] } } as StoryboardPlanningResult
+  directing_review: { status: 'not_reviewed', rules_passed: true, outline_reviewed: true,
+    independent_review: 'not_performed', repaired: false, issues: [] } } as StoryboardPlanningResult
 async function project() {
   const response = await app.inject({ method: 'POST', url: '/api/projects', payload: { name: '隔离任务断点测试' } })
   assert.equal(response.statusCode, 200); return response.json().id as string
@@ -40,7 +41,8 @@ test('server shutdown and restart retain candidate and timings without replay un
       generate: async () => { calls.push('generate'); return 'candidate' }, restoreCandidate: String,
       review: async () => { calls.push('review'); if (interrupted) await new Promise((_, reject) => control.signal.addEventListener('abort', () => reject(control.signal.reason), { once: true })); return 'passed' },
       restoreReport: String, hasErrors: () => false, repair: async () => 'repaired', projection: () => projection,
-      finish: () => ({ ...projection, directing_review: { status: 'passed' as const, repaired: false, issues: [] } }),
+      finish: () => ({ ...projection, directing_review: { status: 'passed' as const, rules_passed: true, outline_reviewed: true,
+        independent_review: 'passed' as const, repaired: false, issues: [] } }),
     }) }
   const first = createStoryboardPlanningTasks(options), task = first.start(projectId, { source: 'same' }, randomUUID())
   await until(() => first.read(projectId, task.id).stage === 'reviewing')

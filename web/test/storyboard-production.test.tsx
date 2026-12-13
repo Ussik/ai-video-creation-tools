@@ -40,7 +40,7 @@ async function mount(options: { models?: Model[]; complete?: (result: ScriptCanv
   return { render, destroy: async () => { await act(() => root.unmount()); container.remove() } }
 }
 type Request = { path: string; body?: any }
-function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysis?: boolean; project?: ProjectDetail; prepare?: (init?: RequestInit) => Promise<Response>; referenceCommit?: () => Response; management?: ShotManagementSnapshot } = {}) {
+function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysis?: boolean; project?: ProjectDetail; prepare?: (init?: RequestInit) => Promise<Response>; referenceCommit?: () => Response; management?: ShotManagementSnapshot; handoff?: () => Response } = {}) {
   const requests: Request[] = []
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     const path = String(url), body = init?.body ? JSON.parse(String(init.body)) : undefined
@@ -51,7 +51,7 @@ function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysi
     if (path.endsWith('/script/canvas/check')) return Response.json({ signature, scene_ids: body.scene_ids, needs_analysis: options.needsAnalysis ? body.scene_ids : [] })
     if (path.endsWith('/script/canvas/prepare')) return options.prepare ? options.prepare(init) : Response.json({ signature, scene_ids: body.scene_ids, profiles: [], reference_usage_version: 1 })
     if (path.endsWith('/script/canvas/commit')) return options.referenceCommit ? options.referenceCommit() : Response.json(result)
-    if (path.endsWith('/storyboard/canvas')) return Response.json(result)
+    if (path.endsWith('/storyboard/canvas')) return options.handoff ? options.handoff() : Response.json(result)
     throw new Error(`Unexpected ${path}`)
   })
   return requests
@@ -743,5 +743,19 @@ test('known running preparation keeps polling past twelve reads without overlap 
     await act(async () => { tick(); tick() }); assert.equal(reads, 15, 'one pending read only')
     await act(async () => release(Response.json(snapshot('complete'))))
     await act(async () => tick()); assert.equal(reads, 15, 'completed tasks stop automatic polling')
+  } finally { await view.destroy() }
+})
+
+test('production surfaces a lost-shot target revalidation failure and does not claim a canvas import', async t => {
+  let completed = 0
+  const requests = mockRequests(t, { handoff: () => Response.json({ code: 'storyboard_production_shots_lost',
+    detail: '已保存分镜的原有镜头已丢失，请从回收站恢复或重新保存分镜后再加入画布。' }, { status: 409 }) })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.ok(requests.some(request => request.path.endsWith('/storyboard/canvas')))
+    assert.match(document.querySelector('[role="alert"]')!.textContent!, /原有镜头已丢失/)
+    assert.equal(completed, 0)
+    assert.equal(button('加入画布').disabled, false, 'the creator can recover the shot and retry')
   } finally { await view.destroy() }
 })

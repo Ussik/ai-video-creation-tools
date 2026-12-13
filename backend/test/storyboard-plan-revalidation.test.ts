@@ -1,0 +1,276 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import Fastify from 'fastify'
+import type { ScriptArtifact, ScriptScene } from '../src/infrastructure/database/db.js'
+import { withStoryboardDirecting, storyboardOutlineFixture, storyboardBatchFixture, storyboardScopeReviewFixture } from './helpers/storyboard-directing.js'
+import { withFixtureVisualCoverage } from './helpers/visual-coverage.js'
+
+const directory = await mkdtemp(join(tmpdir(), 'storyboard-plan-revalidation-'))
+process.env.VIDEO_STUDIO_DATA_DIR = directory
+const { buildApp } = await import('../src/app.js')
+const { all, db, one, run } = await import('../src/infrastructure/database/db.js')
+const { registerStoryboardPlanningRoutes } = await import('../src/modules/storyboard/storyboard-planning.js')
+const { registerScriptCanvasRoutes } = await import('../src/modules/canvas/script-canvas-preparation.js')
+const { findStoryboardCredential, retainStoryboardCredential } = await import('../src/modules/storyboard/storyboard-plan-credential.js')
+const { retainCandidateReview } = await import('../src/modules/generation/candidate-review-evidence.js')
+const app = buildApp()
+after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
+
+async function call(method: 'GET' | 'POST', url: string, payload?: object, status = 200) {
+  const response = await app.inject({ method, url, ...(payload === undefined ? {} : { payload }) })
+  assert.equal(response.statusCode, status, response.body)
+  return response.json()
+}
+const shot = (duration: number, title = '推近镜头') => ({ shot_id: null, title, duration, prompt: '人物沿通道移动',
+  image_prompt: '日漫，人物站在通道左侧，近景', video_prompt: '人物向前移动，镜头跟随',
+  audio_plan: { version: 1 as const, speech: [], sound_effects: [], music: '', silent: true },
+  start_state: '在通道左侧', end_state: '走到门口', cut_note: '接前一镜' })
+
+type PlanValue = { scenes: Array<{ scene_id: string; scene_duration: number; shots: Array<ReturnType<typeof shot>> }> }
+async function setup() {
+  const project = await call('POST', '/api/projects', { name: '分镜复验', brief: '沿海车站救援' })
+  const scene = await call('POST', `/api/projects/${project.id}/script/scenes`, { heading: '车站场次', duration: 30, action: '人物走向出口', dialogue: '快走', episode_number: 1 }) as ScriptScene
+  const other = await call('POST', `/api/projects/${project.id}/script/scenes`, { heading: '码头场次', duration: 20, action: '人物回头', episode_number: 2 }) as ScriptScene
+  run('INSERT INTO scripts (project_id, outline, characters, updated_at) VALUES (?, ?, ?, ?)', project.id, '大纲', '人物', new Date().toISOString())
+  const routes = Fastify(); let planValue: PlanValue = { scenes: [] }, lastPlan: PlanValue | undefined
+  let reviewResult: { issues: unknown[] } = { issues: [] }, reviewThrows = false
+  const calls: string[] = []
+  const context = {
+    selectSkills: async () => { throw new Error('fixed bindings') },
+    script: (id: string) => ({ ...one<{ outline: string; characters: string }>('SELECT * FROM scripts WHERE project_id=?', id)!, generation_options: {},
+      scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', id),
+      artifacts: all<ScriptArtifact>('SELECT * FROM script_artifacts WHERE project_id=? ORDER BY position', id) }),
+    scenePrompt: (value: ScriptScene) => `${value.heading}\n${value.action}\n${value.dialogue}`,
+    generateText: async (_id: string, modelId: string, prompt: string, contract?: import('../src/modules/generation/model-output.js').OutputContract) => {
+      assert.equal(modelId, 'mock-text')
+      const name = contract?.name || ''; calls.push(name)
+      if (name === 'storyboard_outline_review') return JSON.stringify({ issues: [] })
+      if (name === 'storyboard_repair_scope_review') return storyboardScopeReviewFixture(prompt)
+      if (name === 'visual_profiles') return withFixtureVisualCoverage(JSON.stringify({ profiles: [] }), prompt)
+      if (name === 'storyboard_directing_review') {
+        if (reviewThrows) throw Object.assign(new Error('复查连接中断'), { code: 'stream_read_error' })
+        return JSON.stringify(reviewResult)
+      }
+      if (name === 'storyboard_scene_plan' || name.endsWith('_structure_repair')) {
+        lastPlan = withStoryboardDirecting(structuredClone(planValue)) as unknown as PlanValue
+        const outline = storyboardOutlineFixture(lastPlan)
+        return JSON.stringify(name.endsWith('_structure_repair') ? structuralReply(outline, prompt) : outline)
+      }
+      if (name === 'storyboard_shot_batch') return JSON.stringify(storyboardBatchFixture(lastPlan, contract!))
+      throw new Error(`unexpected ${name}`)
+    },
+  }
+  registerStoryboardPlanningRoutes(routes, context)
+  registerScriptCanvasRoutes(routes, context)
+  const invoke = async (action: string, payload: object, status = 200) => {
+    const response = await routes.inject({ method: 'POST', url: `/api/projects/${project.id}/script/storyboard/${action}`, payload })
+    assert.equal(response.statusCode, status, response.body); return response.json()
+  }
+  const canvasInvoke = async (action: string, payload: object, status = 200) => {
+    const response = await routes.inject({ method: 'POST', url: `/api/projects/${project.id}/script/canvas/${action}`, payload })
+    assert.equal(response.statusCode, status, response.body); return response.json()
+  }
+  const planningContext = (sceneIds = [scene.id]) => invoke('context', { scene_ids: sceneIds })
+  return { project, scene, other, routes, calls,
+    setPlan: (value: PlanValue) => { planValue = value },
+    setReview: (value: { issues: unknown[] }, throws = false) => { reviewResult = value; reviewThrows = throws },
+    plan: async (extra: object = {}, status = 200) => {
+      const ctx = await planningContext((extra as { scene_ids?: string[] }).scene_ids || [scene.id])
+      return invoke('plan', { signature: ctx.signature, scene_ids: [scene.id], model_id: 'mock-text', skill_ids: [], ...extra }, status)
+    },
+    invoke, canvasInvoke,
+    async prepareReferences(sceneIds = [scene.id]) {
+      const checked = await canvasInvoke('check', { scene_ids: sceneIds })
+      const prepared = await canvasInvoke('prepare', { signature: checked.signature, scene_ids: sceneIds, model_id: 'mock-text' })
+      return canvasInvoke('commit', { signature: prepared.signature, scene_ids: sceneIds, profiles: prepared.profiles,
+        coverage_version: prepared.coverage_version, visual_coverage: prepared.visual_coverage })
+    },
+    close: () => routes.close(),
+  }
+}
+function structuralReply(value: unknown, prompt: string) {
+  const targets = JSON.parse(prompt.split('目标由程序指定：')[1]!.split('\n')[0]!) as Array<{ key: string; path: Array<string | number> }>
+  return { repairs: Object.fromEntries(targets.map(({ key, path }) => {
+    let selected: any = value
+    for (const item of path) selected = selected?.[item]
+    return [key, selected]
+  })) }
+}
+function draftScenes(result: { scenes: Array<Record<string, unknown>> }) {
+  return result.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
+}
+
+test('a first draft reports rules and outline review only, saves without a paid finished-draft review, and creates no pass evidence', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan()
+  assert.deepEqual(f.calls, ['storyboard_scene_plan', 'storyboard_outline_review', 'storyboard_shot_batch'])
+  assert.equal(f.calls.filter(name => name === 'storyboard_directing_review').length, 0)
+  assert.equal(planned.directing_review.status, 'not_reviewed')
+  assert.equal(planned.directing_review.rules_passed, true)
+  assert.equal(planned.directing_review.outline_reviewed, true)
+  assert.equal(planned.directing_review.independent_review, 'not_performed')
+  assert.ok(planned.plan_credential_id)
+  assert.equal(planned.plan_credential_id, planned.directing_review.review_id)
+  assert.equal(one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_review_evidence'"), undefined,
+    'a deterministic rule pass is not retained as an independent review')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 2)
+  assert.ok(saved.created_shots >= 0)
+  assert.equal(f.calls.filter(name => name === 'storyboard_directing_review').length, 0, 'saving adds no model call')
+  const acceptance = one<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  assert.ok(acceptance)
+  assert.equal(JSON.parse(acceptance.payload).credential_id, planned.plan_credential_id)
+})
+
+test('a fixed total duration is server-owned: a changed sum and a reset mode cannot reuse the draft credential', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan({ target_duration: 30 })
+  assert.equal(planned.directing_review.status, 'not_reviewed')
+  // Simulate a candidate whose own sum disagrees with the server target. The
+  // credential still carries 30 seconds, so commit must use that, not 40.
+  const changed = structuredClone(draftScenes(planned))
+  changed[0]!.scene_duration = 40
+  changed[0]!.shots[0]!.duration = 20
+  changed[0]!.shots[1]!.duration = 20
+  const draftCredential = findStoryboardCredential(f.project.id, planned.plan_credential_id)!
+  const mismatched = retainStoryboardCredential({ projectId: f.project.id, candidate: changed, target: draftCredential.target,
+    kind: 'draft', status: 'not_reviewed', report: { issues: [] }, modelId: 'mock-text' })
+  const rejected = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: mismatched.credential_id, mode: planned.mode, instructions: planned.instructions, scenes: changed }, 422)
+  assert.match(rejected.message, /总时长必须为 30 秒/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  const reset = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, duration_mode: 'reestimate', scenes: draftScenes(planned) }, 409)
+  assert.match(reset.message, /时长方式|目标/)
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(saved.created_shots, 2)
+})
+
+test('a stale candidate cannot be saved after its source scene changes', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan()
+  run('UPDATE script_scenes SET action=? WHERE id=?', '人物改从另一侧出口离开', f.scene.id)
+  const stale = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) }, 409)
+  assert.match(stale.message, /已更新|过期/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+})
+
+test('planning rejects a candidate that omits one of two selected scenes without writing shots', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id, f.other.id] })
+  const failed = await f.invoke('plan', { signature: ctx.signature, scene_ids: [f.scene.id, f.other.id], model_id: 'mock-text', skill_ids: [] }, 422)
+  assert.match(failed.message, /本次选择 2 场，返回 1 场|缺少场次|恰好返回 2 个所选场次|Too small/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+})
+
+test('save-only then existing production is revalidated against the original target, including lost shots', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan({ mode: 'redesign' })
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: 'redesign', instructions: planned.instructions, scenes: draftScenes(planned) })
+  const acceptedRows = all<{ payload: string }>('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  assert.equal(acceptedRows.length, 1)
+  await f.prepareReferences()
+  const imported = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(imported.plan_acceptance.status, 'verified')
+  assert.equal(imported.plan_acceptance.target_duration, null)
+  const shots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND deleted_at IS NULL ORDER BY position', f.project.id)
+  assert.equal(shots.length, 2)
+  run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), shots[1]!.id)
+  const blocked = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
+  assert.match(blocked.message, /镜头|已保存|目标/)
+  run('UPDATE shots SET deleted_at=NULL WHERE id=?', shots[1]!.id)
+  const repeated = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(repeated.plan_acceptance.status, 'verified')
+  // Historical projects have no acceptance row. They remain usable, but the
+  // response explicitly says that the original target was not verified.
+  run('DELETE FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)
+  const legacy = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(legacy.plan_acceptance.status, 'legacy_unverified')
+  assert.match(legacy.plan_acceptance.reason, /历史分镜/)
+})
+
+test('a needs-work review cannot be bypassed and manual edits invalidate its credential', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan()
+  f.setReview({ issues: [{ code: 'action_mismatch', scene_id: f.scene.id, shot_index: 1, related_scene_id: f.scene.id, related_shot_index: 0,
+    severity: 'error', message: '后一镜不能再次走到门口', evidence: '走到门口', repair: '后一镜从已经停住的状态开始',
+    evidence_refs: [{ scene_id: f.scene.id, shot_index: 0, field: 'end_state', quote: '走到门口' },
+      { scene_id: f.scene.id, shot_index: 1, field: 'start_state', quote: '在通道左侧' }],
+    repair_scope: [{ scene_id: f.scene.id, shot_index: 0, operation: 'replace', fields: ['end_state'] },
+      { scene_id: f.scene.id, shot_index: 1, operation: 'replace', fields: ['start_state'] }] }] })
+  const reviewed = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes: draftScenes(planned) })
+  assert.equal(reviewed.status, 'needs_work')
+  const blocked = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: reviewed.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) }, 409)
+  assert.match(blocked.message, /待修复|复查/)
+  assert.equal(all('SELECT id FROM shots WHERE project_id=?', f.project.id).length, 0)
+  const edited = structuredClone(draftScenes(planned)); edited[0]!.shots[0]!.prompt = '人物先停顿再移动'
+  const changed = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: reviewed.review_id, mode: planned.mode, instructions: planned.instructions, scenes: edited }, 409)
+  assert.match(changed.message, /已修改|不再适用/)
+  f.setReview({ issues: [] })
+  const reReviewed = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes: edited })
+  assert.equal(reReviewed.status, 'passed')
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: reReviewed.review_id, mode: planned.mode, instructions: planned.instructions, scenes: edited })
+  assert.equal(saved.created_shots, 2)
+})
+
+test('an unreviewed draft is not reported as an inconclusive review', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  f.setReview({ issues: [] }, true)
+  const planned = await f.plan()
+  assert.equal(planned.directing_review.status, 'not_reviewed')
+  const failed = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes: draftScenes(planned) })
+  assert.equal(failed.status, 'review_inconclusive_no_action')
+  assert.notEqual(failed.status, planned.directing_review.status)
+  assert.equal(failed.independent_review, 'inconclusive')
+  const normal = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: false,
+    review_id: failed.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) }, 409)
+  assert.match(normal.message, /尚未获得|复查/)
+  const draftSave = await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.directing_review.review_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  assert.equal(draftSave.created_shots, 2)
+})
+
+test('a legacy preview is shown as unreviewed and still saves through explicit legacy evidence', async t => {
+  const f = await setup(); t.after(() => f.close())
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 30, shots: [shot(15), shot(15, '出口反应')] }] })
+  const planned = await f.plan()
+  const scenes = draftScenes(planned)
+  const legacy = retainCandidateReview({ projectId: f.project.id, family: 'storyboard', candidate: scenes,
+    source: planned.signature, modelId: 'mock-text', status: 'passed', report: { issues: [] } })
+  const rows = all<{ payload: string }>("SELECT payload FROM script_step_checkpoints WHERE project_id=? AND namespace='storyboard-planning-preview'", f.project.id)
+  assert.equal(rows.length, 1)
+  const stored = JSON.parse(rows[0]!.payload)
+  stored.directing_review = { status: 'passed', review_id: legacy.review_id, repaired: false, issues: [], content_signature: planned.directing_review.content_signature }
+  run("UPDATE script_step_checkpoints SET payload=? WHERE project_id=? AND namespace='storyboard-planning-preview'", JSON.stringify(stored), f.project.id)
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const preview = (await f.invoke('preview', { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' })).preview
+  assert.ok(preview)
+  assert.equal(preview.directing_review.status, 'not_reviewed')
+  assert.equal(preview.directing_review.rules_passed, true)
+  assert.equal(preview.directing_review.independent_review, 'not_performed')
+  assert.doesNotMatch(JSON.stringify(preview.directing_review), /"status":"passed"/)
+  const saved = await f.invoke('commit', { signature: preview.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: preview.directing_review.review_id, mode: preview.mode, instructions: preview.instructions, scenes: draftScenes(preview) })
+  assert.equal(saved.created_shots, 2)
+})

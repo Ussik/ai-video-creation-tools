@@ -33,6 +33,7 @@ flowchart LR
 | 从创意开始写剧本 | [阶段创作](model-intent-workflow.md) | 确认保存的大纲、设定和分集正文 |
 | 上传已有剧本，讨论或修改 | [原稿上传与修订](script-source-context.md) | 保留原稿的讨论、分析和待确认修订 |
 | 修改镜头、调整顺序、回收恢复 | [分镜管理](shot-management.md) | 整理好的镜头与画布引用 |
+| 核对分镜评审状态或只保存后加入画布 | [分镜评审与转制作复验](storyboard-review-revalidation.md) | 可区分的评审状态和原始目标复验结果 |
 | 用多张画布整理或比较方案 | [项目多画布](project-canvases.md) | 分开的工作区域或独立分镜方案 |
 | 给角色、场景和道具选择参考图 | [多视角参考](multi-angle-reference-workflow.md) | 已确认并绑定到镜头的参考图 |
 | 制作对白与旁白 | [配音制作与入片](tts-standard-voice-workflow.md) | 选好的音频及成片中的播放位置 |

@@ -36,14 +36,17 @@ import { retainCandidateReview, readCandidateReview, reviewModelSignature } from
 import { repairStoryboardTargets } from './storyboard-targeted-repair.js'
 import { completeStoryboardRepairScope } from './storyboard-repair-scope-review.js'
 import { generateStoryboardPlanningBatches } from './storyboard-planning-batches.js'
-import type { StoryboardPlanningResult } from '@video-studio/shared/storyboard/storyboard-planning-types'
-import { ensureStoryboardOutlineQuality } from './storyboard-outline-quality.js'
+import type { StoryboardPlanningResult, StoryboardProductionJudgment } from '@video-studio/shared/storyboard/storyboard-planning-types'
+import { ensureStoryboardOutlineQuality, storyboardOutlineReviewStatusKey } from './storyboard-outline-quality.js'
 import { storyboardIssueFingerprint, storyboardValueSignature, storyboardRepairEffect } from './storyboard-review-scope.js'
 import { reportModelResult, withModelOperationStage } from '../generation/model-result-observation.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext } from '../generation/model-task-policy.js'
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
+import { assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, normalizeLegacyStoryboardReview,
+  readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
+  storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
 const repairHistorySchema = z.object({ attempted: z.array(z.string().length(64)).max(3) }).strict()
 type RepairHistory = z.infer<typeof repairHistorySchema>
@@ -96,11 +99,13 @@ const preview = draft.extend({ signature: z.string().length(64), mode: z.enum(['
   duration_mode: z.enum(['preserve', 'reestimate']).optional(), target_video_model_id: z.string().optional(),
   scenes: z.array(sceneDraft.extend({ scene_heading: z.string() })).min(1).max(10),
   used_skills: z.array(previewSkill), skill_assignment: z.unknown().optional(),
-  motion_skills: z.array(previewSkill).optional(), motion_skill_assignment: z.unknown().optional(),
-  directing_review: z.object({ status: z.enum(['passed', 'warnings', 'needs_work', 'inconclusive', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'pending_review', 'edited']), repaired: z.boolean(),
+  motion_skills: z.array(previewSkill).optional(), motion_skill_assignment: z.unknown().optional(), plan_credential_id: z.string().optional(),
+  directing_review: z.object({ status: z.enum(['not_reviewed', 'passed', 'warnings', 'needs_work', 'inconclusive', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'pending_review', 'edited']), repaired: z.boolean(),
     review_id: z.string().optional(), source_signature: z.string().optional(), reviewed_at: z.string().optional(),
     error: z.object({ code: z.string(), message: z.string(), retryable: z.boolean().optional() }).optional(),
-    content_signature: z.string().length(64), issues: storyboardDirectingReviewSchema.shape.issues }),
+    content_signature: z.string().length(64), issues: storyboardDirectingReviewSchema.shape.issues,
+    outline_reviewed: z.boolean().optional(), outline_issues: z.number().int().min(0).optional(), rules_passed: z.boolean().optional(),
+    independent_review: z.enum(['not_performed', 'passed', 'warnings', 'needs_work', 'inconclusive', 'invalidated']).optional() }),
   source_documents: z.array(z.object({ id: z.string(), title: z.string() })),
 }).strict()
 const commit = draft.extend({ signature: z.string().length(64), request_id: z.uuid(), mode: designMode, instructions: designInstructions,
@@ -154,6 +159,19 @@ async function withDirectorReviewDeadline<T>(parent: AbortSignal, review: (signa
 function planSignature(source: string, mode: DesignMode, instructions: string, target?: string, duration: DurationMode = 'preserve') {
   if (duration === 'reestimate') return hash({ source, mode, instructions, target, duration_mode: duration })
   return target ? hash({ source, mode, instructions, target }) : mode === 'update' && !instructions ? source : hash({ source, mode, instructions })
+}
+/** The target is derived from server state and the original request, never
+ * from the candidate's own duration sum. */
+function planningTarget(state: ReturnType<typeof snapshot>, input: { mode: DesignMode; duration_mode: DurationMode;
+  target_duration?: number; instructions: string }, targetSignature?: string) {
+  return storyboardTargetFromState({ scenes: state.scenes, shots: state.shots, sourceFingerprints: state.sourceFingerprints,
+    signature: planSignature(state.signature, input.mode, input.instructions, targetSignature, input.duration_mode),
+    mode: input.mode, durationMode: input.duration_mode, targetDuration: input.target_duration, targetVideoModel: targetSignature })
+}
+function outlineReviewFromSteps(steps: Record<string, unknown>) {
+  const value = steps[storyboardOutlineReviewStatusKey] as { reviewed?: boolean; status?: string; issue_count?: number } | undefined
+  return { reviewed: value?.reviewed === true, status: value?.status === 'warnings' ? 'warnings' as const : value?.reviewed ? 'passed' as const : 'unknown' as const,
+    issue_count: typeof value?.issue_count === 'number' ? value.issue_count : 0 }
 }
 
 function snapshot(projectId: string, sceneIds: string[], context: Context, designId?: string | null) {
@@ -373,9 +391,21 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     const reviewedScenes = stored.data.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
     if (stored.data.directing_review.content_signature !== hash(reviewedScenes)
       || stored.data.directing_review.issues.some(issue => issue.severity === 'error')) return { preview: null }
-    try { validatePlan(stored.data, state, input.target_duration, input.mode, input.instructions, input.duration_mode) }
+    const expectedTarget = planningTarget(state, input, target?.signature)
+    let credential
+    try {
+      credential = readStoryboardCredential({ projectId: id, credentialId: stored.data.directing_review.review_id,
+        candidate: reviewedScenes, target: expectedTarget, accepted: ['not_reviewed', 'passed', 'warnings',
+          'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] })
+    } catch { return { preview: null } }
+    // A legacy preview may only carry the old rule-pass evidence. Never present
+    // that as an independent model review; the credential is issued on commit.
+    const directingReview = credential ? stored.data.directing_review
+      : normalizeLegacyStoryboardReview(stored.data).directing_review!
+    try { validatePlan(stored.data, state, credential?.target.target_duration ?? input.target_duration,
+      input.mode, input.instructions, input.duration_mode) }
     catch { return { preview: null } }
-    return { preview: stored.data }
+    return { preview: { ...stored.data, directing_review: directingReview, ...(credential ? { plan_credential_id: credential.credential_id } : {}) } }
   })
   function planningIdentity(id: string, raw: unknown) {
     const input = planning.parse(raw), state = snapshot(id, input.scene_ids, context), target = storyboardTargetModel(input.target_video_model_id)
@@ -574,30 +604,34 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         finalize: value => { checkCurrent(); return compilePlan(schema.parse(value)) },
       })
     }
+    // The outline already received an independent action/cut review. The
+    // finished image/video draft is checked by deterministic rules only, so the
+    // default path must not pretend that a model reviewed it.
     const reviewPlan = async () => storyboardDirectingReviewSchema.parse({ issues: [] })
     const projectCandidate = (prepared: Preparation, candidate: ReturnType<typeof compilePlan>, repaired: boolean,
-      report?: z.infer<typeof storyboardDirectingReviewSchema>, error?: unknown): StoryboardPlanningResult => {
+      _report?: z.infer<typeof storyboardDirectingReviewSchema>, error?: unknown): StoryboardPlanningResult => {
       const { value } = candidate
       const source = planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
-      const status = error ? report?.issues.length ? 'review_inconclusive_needs_user' : 'review_inconclusive_no_action'
-        : report ? report.issues.some(issue => issue.severity === 'error') ? 'needs_work' : report.issues.length ? 'warnings' : 'passed' : 'pending_review'
-      const repeated = report?.issues.some(issue => issue.severity === 'error') && stoppedRepair(repairHistory, report.issues)
+      const outline = outlineReviewFromSteps(control.steps)
+      const status: StoryboardCredentialStatus = error ? 'review_inconclusive_no_action' : 'not_reviewed'
       const diagnostic = error ? { code: String((error as { code?: string })?.code || 'candidate_review_inconclusive'), message: error instanceof Error ? error.message : String(error) }
-        : repeated ? repeatedRepairDiagnostic : undefined
-      if (report || error) reportModelResult({ stage: 'director_review', phase: 'quality',
-        status: error ? 'inconclusive' : status === 'needs_work' ? 'needs_work' : 'passed', business_result: 'generated',
-        review_status: status as 'passed' | 'warnings' | 'needs_work' | 'review_inconclusive_no_action' | 'review_inconclusive_needs_user',
-        issue_count: report?.issues.length || 0, ...(diagnostic ? { failure_code: diagnostic.code } : {}) })
-      const evidence = report || error ? retainCandidateReview({ projectId: id, family: 'storyboard', candidate: value.scenes, source,
-        modelId: input.model_id, status, report: { report, error: diagnostic, repair_history: repairHistory, text_generation_options: input.text_generation_options } }) : undefined
-      return { signature: planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode), mode: input.mode, instructions: input.instructions,
+        : undefined
+      if (error) reportModelResult({ stage: 'director_review', phase: 'quality', status: 'inconclusive', business_result: 'generated',
+        review_status: 'review_inconclusive_no_action', issue_count: 0, failure_code: diagnostic!.code })
+      const credential = retainStoryboardCredential({ projectId: id, candidate: value.scenes, target: planningTarget(state, input, target?.signature),
+        kind: 'draft', status, modelId: input.model_id,
+        report: { issues: [], outline_review: outline, error: diagnostic, text_generation_options: input.text_generation_options } })
+      return { signature: source, mode: input.mode, instructions: input.instructions, plan_credential_id: credential.credential_id,
       ...(input.text_generation_options?.reasoning ? { text_generation_options: input.text_generation_options } : {}),
       ...(input.duration_mode === 'reestimate' ? { duration_mode: input.duration_mode } : {}),
       ...(target ? { target_video_model_id: target.id } : {}),
       scenes: state.scenes.map(scene => ({ ...value.scenes.find(item => item.scene_id === scene.id)!, scene_heading: scene.heading })),
       used_skills: prepared.rules.skills, skill_assignment: prepared.rules.assignment,
       motion_skills: prepared.motionRules.skills, motion_skill_assignment: prepared.motionRules.assignment,
-      directing_review: { ...evidence, status, repaired, issues: report?.issues || [], content_signature: hash(value.scenes), ...(diagnostic ? { error: diagnostic } : {}) },
+      directing_review: { review_id: credential.credential_id, status, repaired: false, issues: [], content_signature: hash(value.scenes),
+        source_signature: credential.source_signature, reviewed_at: credential.created_at, rules_passed: true,
+        outline_reviewed: outline.reviewed, outline_issues: outline.issue_count,
+        independent_review: error ? 'inconclusive' : 'not_performed', ...(diagnostic ? { error: diagnostic } : {}) },
       source_documents: sources.map(({ id, title }) => ({ id, title })) }
     }
     const completed = await runStoryboardPlanningWorkflow(control, {
@@ -703,12 +737,30 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
   })
   app.post('/api/projects/:id/script/storyboard/review', async (request, reply) => {
     const { id } = z.object({ id: z.string().min(1) }).parse(request.params)
-    const input = commit.omit({ request_id: true, save_only: true, review_id: true }).extend({ model_id: z.string().min(1), text_generation_options: textGenerationOptionsInput, document_ids: ids.default([]) }).parse(request.body)
+    const input = commit.omit({ request_id: true, save_only: true, review_id: true }).extend({ model_id: z.string().min(1),
+      text_generation_options: textGenerationOptionsInput, document_ids: ids.default([]),
+      plan_credential_id: z.string().min(1).optional() }).parse(request.body)
     const withReasoning = bindTaskReasoningById(input.model_id, input.text_generation_options)
     const sceneIds = input.scenes.map(scene => scene.scene_id), state = snapshot(id, sceneIds, context)
     const target = storyboardTargetModel(input.target_video_model_id), reviewRuntime = reviewModelSignature(input.model_id)
     if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料、时长方式或目标视频模型已更新，请重新规划后复核', 409)
-    validatePlan(input, state, input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions)
+    // Reuse the original draft target. A fixed total duration is server-owned
+    // and is never recovered from the candidate's own sum.
+    const draftCredential = input.plan_credential_id ? findStoryboardCredential(id, input.plan_credential_id) : undefined
+    let targetDuration: number | undefined
+    let reviewTarget: ReturnType<typeof planningTarget>
+    if (draftCredential) {
+      if (draftCredential.target.mode !== input.mode || draftCredential.target.duration_mode !== input.duration_mode) {
+        fail('分镜方案方式或时长方式已变化，请重新规划后复核', 409)
+      }
+      reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+        target_duration: draftCredential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
+      if (draftCredential.target.target_duration !== null && reviewTarget.target_duration !== draftCredential.target.target_duration) {
+        fail('原规划的总时长目标已变化，请重新规划后复核', 409)
+      }
+      targetDuration = draftCredential.target.target_duration ?? undefined
+    } else reviewTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+    validatePlan(input, state, draftCredential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids), sourceTexts = sources.map(source => source.content)
     const repairHistory = unchangedCandidateHistory(id, input.scenes, input.signature, input.model_id)
@@ -735,8 +787,18 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const status = report.issues.some(issue => issue.severity === 'error') ? 'needs_work' : report.issues.length ? 'warnings' : 'passed'
       const diagnostic = status === 'needs_work' && stoppedRepair(repairHistory, report.issues) ? repeatedRepairDiagnostic : undefined
       reportModelResult({ stage: 'director_review', phase: 'quality', status: status === 'needs_work' ? 'needs_work' : 'passed', issue_count: report.issues.length })
-      return { ...retainCandidateReview({ projectId: id, family: 'storyboard', candidate: input.scenes, source: input.signature,
-        modelId: input.model_id, status, report: { report, repair_history: repairHistory, text_generation_options: input.text_generation_options, ...(diagnostic ? { error: diagnostic } : {}) } }), repaired: false, issues: report.issues, ...(diagnostic ? { error: diagnostic } : {}) }
+      // Retain legacy evidence for compatibility and repair history, then issue
+      // the target-bound credential used by commit.
+      retainCandidateReview({ projectId: id, family: 'storyboard', candidate: input.scenes, source: input.signature,
+        modelId: input.model_id, status, report: { report, repair_history: repairHistory, text_generation_options: input.text_generation_options, ...(diagnostic ? { error: diagnostic } : {}) } })
+      const credential = retainStoryboardCredential({ projectId: id, candidate: input.scenes, target: reviewTarget,
+        kind: 'independent', status, modelId: input.model_id,
+        report: { report, repair_history: repairHistory, text_generation_options: input.text_generation_options, ...(diagnostic ? { error: diagnostic } : {}) } })
+      return { review_id: credential.credential_id, content_signature: credential.candidate_signature,
+        source_signature: credential.source_signature, status, reviewed_at: credential.created_at, repaired: false, issues: report.issues,
+        rules_passed: true,
+        independent_review: status === 'warnings' ? 'warnings' as const : status === 'needs_work' ? 'needs_work' as const : 'passed' as const,
+        ...(diagnostic ? { error: diagnostic } : {}) }
     } catch (error) {
       if (controller.signal.aborted) fail('分镜复核已取消', 499)
       const failure = error as { statusCode?: number; code?: string } | undefined
@@ -744,8 +806,14 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       if (snapshot(id, sceneIds, context).signature !== state.signature || reviewModelSignature(input.model_id) !== reviewRuntime || target && storyboardTargetModel(target.id)?.signature !== target.signature) fail('复核期间资料或模型已更新，请重新复核', 409)
       const diagnostic = { code: String((error as { code?: string })?.code || 'candidate_review_inconclusive'), message: error instanceof Error ? error.message : String(error) }
       const status = reviewAttempt?.issues.length ? 'review_inconclusive_needs_user' : 'review_inconclusive_no_action'
-      return { ...retainCandidateReview({ projectId: id, family: 'storyboard', candidate: input.scenes, source: input.signature,
-        modelId: input.model_id, status, report: { report: reviewAttempt, error: diagnostic, repair_history: repairHistory, text_generation_options: input.text_generation_options } }),
+      retainCandidateReview({ projectId: id, family: 'storyboard', candidate: input.scenes, source: input.signature,
+        modelId: input.model_id, status, report: { report: reviewAttempt, error: diagnostic, repair_history: repairHistory, text_generation_options: input.text_generation_options } })
+      const credential = retainStoryboardCredential({ projectId: id, candidate: input.scenes, target: reviewTarget,
+        kind: 'independent', status, modelId: input.model_id,
+        report: { report: reviewAttempt, error: diagnostic, repair_history: repairHistory, text_generation_options: input.text_generation_options } })
+      return { review_id: credential.credential_id, content_signature: credential.candidate_signature,
+        source_signature: credential.source_signature, status, reviewed_at: credential.created_at,
+        rules_passed: true, independent_review: 'inconclusive' as const,
         repaired: false, issues: reviewAttempt?.issues || [], error: diagnostic }
     } finally { request.raw.off('aborted', abort); reply.raw.off('close', abort) }
   })
@@ -755,8 +823,24 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     const withRequestedReasoning = bindTaskReasoningById(input.model_id, input.text_generation_options)
     const sceneIds = input.scenes.map(scene => scene.scene_id), state = snapshot(id, sceneIds, context), target = storyboardTargetModel(input.target_video_model_id), reviewRuntime = reviewModelSignature(input.model_id)
     if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料或模型已变化，请重新复查当前草稿', 409)
-    validatePlan(input, state, input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
-    const saved = readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature })
+    // Prefer the target-bound credential; fall back to legacy review evidence
+    // for candidates reviewed before credentials existed.
+    const credential = findStoryboardCredential(id, input.review_id)
+    let targetDuration: number | undefined, repairTarget: ReturnType<typeof planningTarget>
+    let saved: { status: string; report: unknown; model_id: string }
+    if (credential) {
+      repairTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+        target_duration: credential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
+      readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: repairTarget,
+        accepted: [...storyboardCredentialStatuses] })
+      targetDuration = credential.target.target_duration ?? undefined
+      saved = { status: credential.status, report: credential.report, model_id: credential.model_id }
+    } else {
+      const legacy = readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature })
+      repairTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+      saved = { status: legacy.status, report: legacy.report, model_id: legacy.model_id }
+    }
+    validatePlan(input, state, credential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
     if (saved.status !== 'needs_work') fail('当前草稿没有可用于修复的已核实问题，请先独立复查当前候选', 409)
     if (input.document_ids.some(id => !state.documents.some(document => document.id === id))) fail('所选参考文档已不可用')
     const sources = storyboardSources(state, input.document_ids)
@@ -818,7 +902,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           return targeted ? composeDirectedShot(shot, scene_direction) : structuredClone(original)
         }),
       })) }).scenes
-      validatePlan({ scenes }, state, input.duration_mode === 'reestimate' ? undefined : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
+      validatePlan({ scenes }, state, credential ? targetDuration : (input.duration_mode === 'reestimate' ? undefined : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0)),
+        input.mode, input.instructions, input.duration_mode)
       const checked = await withModelOperationStage('recheck', () => withDirectorReviewDeadline(controller.signal, signal =>
         generateStructuredOutput('storyboard_directing_review', storyboardDirectingReviewSchema,
         (prompt, contract) => withReasoning(() => context.generateText(id, input.model_id, prompt + (state.manuscript?.forScenes(state.scenes.map(scene => scene.id)) || ''), contract, signal)),
@@ -832,9 +917,16 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const status = checked.issues.some(issue => issue.severity === 'error') ? 'needs_work' : checked.issues.length ? 'warnings' : 'passed'
       const diagnostic = status === 'needs_work' && stoppedRepair(repairHistory, checked.issues) ? repeatedRepairDiagnostic : undefined
       reportModelResult({ stage: 'recheck', phase: 'quality', status: status === 'needs_work' ? 'needs_work' : 'passed', issue_count: checked.issues.length, repaired: true, repair_effect: storyboardRepairEffect(report.issues, checked.issues) })
+      retainCandidateReview({ projectId: id, family: 'storyboard', candidate: scenes, source: input.signature,
+        modelId: input.model_id, status, report: { report: checked, repair_history: repairHistory, text_generation_options: selection, ...(diagnostic ? { error: diagnostic } : {}) } })
+      const credentialAfterRepair = retainStoryboardCredential({ projectId: id, candidate: scenes, target: repairTarget,
+        kind: 'independent', status, modelId: input.model_id,
+        report: { report: checked, repair_history: repairHistory, text_generation_options: selection, ...(diagnostic ? { error: diagnostic } : {}) } })
       return { scenes: scenes.map(scene => ({ ...scene, scene_heading: state.scenes.find(source => source.id === scene.scene_id)!.heading })),
-        directing_review: { ...retainCandidateReview({ projectId: id, family: 'storyboard', candidate: scenes, source: input.signature,
-          modelId: input.model_id, status, report: { report: checked, repair_history: repairHistory, text_generation_options: selection, ...(diagnostic ? { error: diagnostic } : {}) } }), repaired: true, issues: checked.issues, ...(diagnostic ? { error: diagnostic } : {}) } }
+        directing_review: { review_id: credentialAfterRepair.credential_id, status, content_signature: credentialAfterRepair.candidate_signature,
+          source_signature: credentialAfterRepair.source_signature, reviewed_at: credentialAfterRepair.created_at, rules_passed: true,
+          independent_review: status === 'warnings' ? 'warnings' as const : status === 'needs_work' ? 'needs_work' as const : 'passed' as const,
+          repaired: true, issues: checked.issues, ...(diagnostic ? { error: diagnostic } : {}) } }
     } catch (error) {
       if (controller.signal.aborted) fail('局部修复已取消，原草稿仍保留', 499)
       const failure = error as { statusCode?: number; code?: string } | undefined
@@ -842,9 +934,13 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       if (snapshot(id, sceneIds, context).signature !== state.signature || reviewModelSignature(input.model_id) !== reviewRuntime || target && storyboardTargetModel(target.id)?.signature !== target.signature) fail('修复期间资料或模型已更新，请重新复查', 409)
       const diagnostic = { code: String((error as { code?: string })?.code || 'candidate_repair_inconclusive'), message: error instanceof Error ? error.message : String(error) }
       const status = report.issues.length ? 'review_inconclusive_needs_user' : 'review_inconclusive_no_action'
+      retainCandidateReview({ projectId: id, family: 'storyboard', candidate: scenes, source: input.signature,
+        modelId: input.model_id, status, report: { report, error: diagnostic, repair_history: repairHistory, text_generation_options: selection } })
+      // A failed repair must never turn the known needs-work draft into a
+      // saveable inconclusive candidate. Keep the original receipt.
       return { scenes: scenes.map(scene => ({ ...scene, scene_heading: state.scenes.find(source => source.id === scene.scene_id)!.heading })),
-        directing_review: { ...retainCandidateReview({ projectId: id, family: 'storyboard', candidate: scenes, source: input.signature,
-          modelId: input.model_id, status, report: { report, error: diagnostic, repair_history: repairHistory, text_generation_options: selection } }), repaired: contentRepairStarted, issues: report.issues, error: diagnostic } }
+        directing_review: { review_id: input.review_id, status: 'needs_work' as const, rules_passed: true, independent_review: 'needs_work' as const,
+          repaired: contentRepairStarted, issues: report.issues, error: diagnostic } }
     } finally { request.raw.removeListener('aborted', abort); reply.raw.removeListener('close', abort) }
   })
   app.post('/api/projects/:id/script/storyboard/commit', async request => {
@@ -870,9 +966,27 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const target = storyboardTargetModel(input.target_video_model_id)
       if (planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode) !== input.signature) fail('资料、方案模式、时长方式、目标视频模型或规划要求已更新，请重新规划后保存', 409)
       requireAvailableCanvas(state, input.mode)
-      validatePlan(input, state, input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions)
-      readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
-        accepted: input.save_only ? ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] : true })
+      // Resolve the server-owned target first. An unmodified draft still needs
+      // its original target; a changed candidate or target cannot reuse it.
+      const credential = input.review_id ? findStoryboardCredential(id, input.review_id) : undefined
+      let targetDuration: number | undefined
+      let originalTarget: ReturnType<typeof planningTarget>
+      if (credential) {
+        const currentTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
+          target_duration: credential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
+        readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: currentTarget,
+          accepted: input.save_only ? ['not_reviewed', 'passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive']
+            : ['not_reviewed', 'passed', 'warnings'] })
+        targetDuration = credential.target.target_duration ?? undefined
+        originalTarget = credential.target
+      } else {
+        // Explicit compatibility for candidates reviewed before target-bound
+        // credentials existed. The client cannot mint this evidence itself.
+        readCandidateReview({ projectId: id, family: 'storyboard', reviewId: input.review_id, candidate: input.scenes, source: input.signature,
+          accepted: input.save_only ? ['passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] : true })
+        originalTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode, instructions: input.instructions }, target?.signature)
+      }
+      validatePlan(input, state, credential ? targetDuration : input.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0), input.mode, input.instructions, input.duration_mode)
       const existing = all<Shot>('SELECT * FROM shots WHERE project_id=? AND deleted_at IS NULL AND superseded_by IS NULL ORDER BY position, id', id), ordered = existing.map(shot => shot.id)
       let design: StoryboardDesign | undefined
       if (input.mode === 'redesign') {
@@ -959,6 +1073,16 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         const designId = committed.sceneDesigns.get(scene.id)
         if (designId) saveDesignStoryboardSource(id, designId, scene.id, fingerprint)
       }
+      // Bind the saved result to the original target so a later save-only
+      // transfer-to-production can be revalidated without trusting the client.
+      saveStoryboardPlanAcceptance({ projectId: id, sceneIds, shotIds: saved,
+        shotScenes: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.source_scene_id || ''])), designId: design?.id || null,
+        mode: input.mode, durationMode: input.duration_mode, targetDuration: targetDuration ?? null,
+        sourceSignature: originalTarget.source_signature,
+        sourceFingerprints: Object.fromEntries(committed.scenes.map(scene => [scene.id, committed.sourceFingerprints.get(scene.id)!])),
+        sceneDurations: Object.fromEntries(committed.scenes.map(scene => [scene.id, scene.duration])),
+        originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
+        saveOnly: input.save_only })
       run('INSERT INTO shot_plan_requests VALUES (?, ?, ?, ?, ?)', input.request_id, id, payloadHash, JSON.stringify(saved), now())
       run('UPDATE projects SET updated_at=? WHERE id=?', now(), id)
       reportModelResult({ stage: 'canvas_adjustment', phase: 'structure', status: 'valid', task_id: 'storyboard_save',
@@ -983,13 +1107,25 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
       if (outdated) fail(state.replanReasons.get(outdated.id)!)
       if (state.scenes.some(scene => !state.plannedScenes.has(scene.id))) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
+      // Revalidate the saved plan against the target captured at commit before
+      // reference preparation changes anything. A missing acceptance is an
+      // explicit legacy state, never a fresh pass.
+      const shotIds = state.shots.map(shot => shot.id)
+      const acceptance = findStoryboardPlanAcceptance({ projectId: id, sceneIds: input.scene_ids, shotIds, designId: input.design_id ?? null })
+      const production: StoryboardProductionJudgment = acceptance
+        ? assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids, shotIds,
+          sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
+          sourceDurations: acceptance.original_target.scene_durations })
+        : { status: 'legacy_unverified', reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
+          mode: null, duration_mode: null, target_duration: null, scene_ids: input.scene_ids, shot_ids: shotIds, credential_id: null, review_status: null }
       if (checkScriptCanvasPreparation(id, input.scene_ids, context, input.design_id).needs_analysis.length) {
         fail('所选场次的分镜参考设定尚未整理，请先整理人物、场景与道具引用后加入画布')
       }
       createPendingDesignCanvas(id, state.shots)
       reportModelResult({ stage: 'canvas_adjustment', phase: 'structure', status: 'valid', task_id: 'canvas_handoff',
         is_new_model_call: false, request_category: 'local_reuse', reused_items: input.shot_ids?.length ?? state.shots.length })
-      return canvasResult(id, input.scene_ids, undefined, input.shot_ids || (input.design_id ? state.shots.map(shot => shot.id) : undefined))
+      return { ...canvasResult(id, input.scene_ids, undefined, input.shot_ids || (input.design_id ? state.shots.map(shot => shot.id) : undefined)),
+        plan_acceptance: production }
     }).immediate()
   })
 }

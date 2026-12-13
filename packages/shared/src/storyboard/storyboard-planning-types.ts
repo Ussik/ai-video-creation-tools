@@ -57,24 +57,53 @@ export interface StoryboardPlanningResult {
   duration_mode?: 'preserve' | 'reestimate'
   instructions?: string
   target_video_model_id?: string
+  /** Server-issued credential for the current draft. Manual edits keep it so a
+   * later independent review can reuse the original planning target; it never
+   * authorizes a changed candidate by itself. */
+  plan_credential_id?: string
   scenes: StoryboardSceneDraft[]
   used_skills: Array<{ id: string; name: string; revision: string; files: string[] }>
   motion_skills?: StoryboardPlanningResult['used_skills']
   skill_assignment?: unknown
   motion_skill_assignment?: unknown
-  /** Text design review only; manual preview edits invalidate this snapshot. */
+  /** Text design review only; manual preview edits invalidate this snapshot.
+   * `not_reviewed` means the draft passed deterministic rules and the outline
+   * received an independent model review, but the finished draft did not. */
   directing_review?: {
-    status: 'passed' | 'warnings' | 'edited' | 'needs_work' | 'pending_review' | 'inconclusive' | 'review_inconclusive_no_action' | 'review_inconclusive_needs_user'
+    status: 'not_reviewed' | 'passed' | 'warnings' | 'edited' | 'needs_work' | 'pending_review' | 'inconclusive' | 'review_inconclusive_no_action' | 'review_inconclusive_needs_user'
     review_id?: string
     source_signature?: string
     reviewed_at?: string
     error?: { code: string; message: string; retryable?: boolean }
     repaired: boolean
     content_signature?: string
+    /** Distinguishes outline review, deterministic draft rules and the
+     * independent finished-draft review without implying extra model work. */
+    outline_reviewed?: boolean
+    outline_issues?: number
+    rules_passed?: boolean
+    independent_review?: 'not_performed' | 'passed' | 'warnings' | 'needs_work' | 'inconclusive' | 'invalidated'
     issues: Array<{ code: string; scene_id: string; shot_index: number; related_scene_id: string | null;
       related_shot_index: number | null; timing_change?: boolean; severity: 'error' | 'warning'; message: string; evidence: string; repair: string }>
   }
   source_documents: Array<{ id: string; title: string }>
+}
+
+/** Result of revalidating a saved storyboard plan against its original
+ * server-owned target before production. Canvas development can switch on
+ * `status` instead of trusting a client-supplied pass flag. */
+export interface StoryboardProductionJudgment {
+  status: 'verified' | 'legacy_unverified'
+  reason: string
+  mode: 'update' | 'redesign' | null
+  duration_mode: 'preserve' | 'reestimate' | null
+  target_duration: number | null
+  scene_ids: string[]
+  shot_ids: string[]
+  credential_id: string | null
+  /** Server-recorded review status of the accepted draft, if any. */
+  review_status: 'not_reviewed' | 'passed' | 'warnings' | 'needs_work' | 'review_inconclusive_no_action'
+    | 'review_inconclusive_needs_user' | 'inconclusive' | null
 }
 
 export type StoryboardPlanningStage = 'preparing' | 'generating' | 'reviewing' | 'repairing' | 'rechecking' | 'completed'

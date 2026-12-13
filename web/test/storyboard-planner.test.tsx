@@ -1681,7 +1681,7 @@ test('a complete no-action inconclusive candidate can be saved and edits still r
   const view = await mount({ intent: 'plan' })
   try {
     await act(async () => button('开始规划').click())
-    assert.match(document.body.textContent!, /复核未定且没有待处理问题；可以保存草稿/)
+    assert.match(document.body.textContent!, /独立评审未得出结论（无结论），且没有待处理问题；可以保存草稿/)
     assert.equal((document.querySelector('fieldset.storyboard-planner-preview') as HTMLFieldSetElement).disabled, false)
     assert.equal(button('保存分镜方案').disabled, false)
     await fillTextarea('镜头描述', '完整候选人工修改'); assert.equal(button('保存分镜方案').disabled, true)
@@ -1730,7 +1730,7 @@ test('invalid review evidence with issues keeps an explicit save-draft path whil
   const view = await mount({ intent: 'plan' })
   try {
     await act(async () => button('开始规划').click())
-    assert.match(document.body.textContent!, /复核未定，存在待确认问题；草稿已保留，可以保存草稿或稍后复核/)
+    assert.match(document.body.textContent!, /独立评审未得出结论（无结论），存在待确认问题；草稿已保留，可以保存草稿或稍后复核/)
     assert.match(document.body.textContent!, /动作起点需要人工确认/)
     assert.equal(button('保存分镜方案').disabled, false)
     assert.equal([...document.querySelectorAll('button')].some(item => item.textContent === '仅修复已确认问题'), false)
@@ -1955,5 +1955,56 @@ test('historical visual conflicts block repeated preparation until model or refe
     assert.equal(button('加入画布').disabled, true, 'refreshing unchanged sources does not unlock the same failed input')
     await chooseSkill('visual_assets', '__base__')
     assert.equal(button('加入画布').disabled, false, 'explicit reference input change permits backend revalidation')
+  } finally { await view.destroy() }
+})
+
+test('a first draft shows rule and outline review without claiming a finished-draft pass', async t => {
+  const credential = 'draft-credential', reviewBodies: any[] = []
+  const notReviewed = { ...draft, plan_credential_id: credential,
+    directing_review: { status: 'not_reviewed', review_id: credential, repaired: false, issues: [], content_signature: 'b'.repeat(64),
+      rules_passed: true, outline_reviewed: true, outline_issues: 0, independent_review: 'not_performed' } }
+  mockPlanningFetch(t, async (url, init) => {
+    const path = String(url)
+    if (path.endsWith('/context')) return Response.json(context)
+    if (path.endsWith('/plan')) return Response.json(notReviewed)
+    if (path.endsWith('/review')) { reviewBodies.push(JSON.parse(String(init?.body))); return Response.json(acceptedReview) }
+    throw new Error(`Unexpected ${path}`)
+  }, true)
+  const view = await mount({ intent: 'plan' })
+  try {
+    await act(async () => button('开始规划').click())
+    const basis = document.querySelector('.storyboard-planner-review-basis')!
+    assert.equal(basis.getAttribute('data-review-status'), 'not_reviewed')
+    assert.match(basis.textContent!, /成稿规则通过/)
+    assert.match(basis.textContent!, /大纲已独立审查/)
+    assert.match(basis.textContent!, /成稿独立评审未进行/)
+    assert.match(document.body.textContent!, /成稿的独立导演评审尚未进行/)
+    assert.doesNotMatch(document.body.textContent!, /导演复核通过/)
+    assert.equal(button('保存分镜方案').disabled, false)
+    await act(async () => { button('复查当前草稿').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(reviewBodies[0].plan_credential_id, credential)
+    assert.equal(button('保存分镜方案').disabled, false)
+  } finally { await view.destroy() }
+})
+
+test('an inconclusive finished-draft review is shown as no conclusion, not as unreviewed', async t => {
+  mockPlanningFetch(t, async url => {
+    const path = String(url)
+    if (path.endsWith('/context')) return Response.json(context)
+    if (path.endsWith('/plan')) return Response.json({ ...draft, plan_credential_id: 'review-credential',
+      directing_review: { status: 'review_inconclusive_no_action', review_id: 'review-credential', repaired: false, issues: [],
+        content_signature: 'b'.repeat(64), rules_passed: true, outline_reviewed: true, independent_review: 'inconclusive',
+        error: { code: 'review_unavailable', message: '复查连接中断' } } })
+    throw new Error(`Unexpected ${path}`)
+  }, true)
+  const view = await mount({ intent: 'plan' })
+  try {
+    await act(async () => button('开始规划').click())
+    const basis = document.querySelector('.storyboard-planner-review-basis')!
+    assert.equal(basis.getAttribute('data-review-status'), 'review_inconclusive_no_action')
+    assert.match(basis.textContent!, /成稿独立评审无结论/)
+    assert.doesNotMatch(basis.textContent!, /未进行/)
+    assert.match(document.body.textContent!, /独立评审未得出结论（无结论）/)
+    assert.equal(button('保存分镜方案').disabled, false)
   } finally { await view.destroy() }
 })

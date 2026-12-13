@@ -15,6 +15,11 @@ import type { StoryboardPlanningControl } from './storyboard-planning-tasks.js'
 
 type Outline = { scenes: Array<{ scene_id: string; scene_direction: unknown; shots: unknown[] }> }
 
+/** Durable fact for the storyboard result: the outline (not the finished
+ * image/video draft) received an independent review. */
+export const storyboardOutlineReviewStatusKey = 'storyboard_outline_review_status:v1'
+type OutlineReviewStatus = { reviewed: true; status: 'passed' | 'warnings'; issue_count: number }
+
 /** Extract editable fields from schema dynamically to avoid hardcoded whitelist.
  * Industry best practice: avoid hardcoded whitelists that require manual maintenance.
  * Based on successful script-source-map optimization. */
@@ -192,7 +197,11 @@ export async function ensureStoryboardOutlineQuality<T extends Outline>(input: {
     return accept(report)
   }
   const initial = await review(input.outline, `${prefix}:report`, 'outline_review')
-  if (!initial.issues.some(issue => issue.severity === 'error')) return input.outline
+  if (!initial.issues.some(issue => issue.severity === 'error')) {
+    control.retain(storyboardOutlineReviewStatusKey, { reviewed: true,
+      status: initial.issues.length ? 'warnings' : 'passed', issue_count: initial.issues.length } satisfies OutlineReviewStatus)
+    return input.outline
+  }
   const repairKey = `${prefix}:repair`
   let revised: T
   if (restore(repairKey) !== undefined) { revised = input.schema.parse(restore(repairKey)); input.validate(revised) }
@@ -253,5 +262,7 @@ export async function ensureStoryboardOutlineQuality<T extends Outline>(input: {
   if (errors.length) throw Object.assign(new Error(unchanged ? '大纲修复后相同问题仍存在，已停止重复请求并保留检查点' : '大纲经过一次受限修复仍有动作或状态冲突，已保留检查点，尚未扩写'), {
     statusCode: 422, code: unchanged ? 'storyboard_outline_repeated_issues' : 'storyboard_outline_needs_work', diagnostics: errors.map(issue => issue.message).join('\n'),
   })
+  control.retain(storyboardOutlineReviewStatusKey, { reviewed: true,
+    status: checked.issues.length ? 'warnings' : 'passed', issue_count: checked.issues.length } satisfies OutlineReviewStatus)
   return revised
 }

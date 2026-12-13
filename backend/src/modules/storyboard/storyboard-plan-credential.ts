@@ -1,0 +1,316 @@
+import { randomUUID } from 'node:crypto'
+import { db, now, one, run } from '../../infrastructure/database/db.js'
+import type { StoryboardProductionJudgment } from '@video-studio/shared/storyboard/storyboard-planning-types'
+import { storyboardValueSignature } from './storyboard-review-scope.js'
+
+/** The finished-draft review is optional. These values never mean that a model
+ * independently reviewed the finished draft. */
+export const storyboardCredentialStatuses = ['not_reviewed', 'passed', 'warnings', 'needs_work',
+  'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] as const
+export type StoryboardCredentialStatus = typeof storyboardCredentialStatuses[number]
+export type StoryboardCredentialKind = 'draft' | 'independent'
+
+/** Server-owned planning target. It is captured from the project state at
+ * planning/review time and is never derived from the candidate sum. */
+export type StoryboardPlanTarget = {
+  version: 1
+  scene_ids: string[]
+  scene_durations: Record<string, number>
+  source_fingerprints: Record<string, string>
+  /** Existing shot identities per scene before this target is saved. */
+  old_shots: Array<{ scene_id: string; shot_ids: string[] }>
+  mode: 'update' | 'redesign'
+  duration_mode: 'preserve' | 'reestimate'
+  target_duration: number | null
+  source_signature: string
+  target_video_model?: string
+}
+export type StoryboardCredentialRecord = {
+  credential_id: string
+  project_id: string
+  candidate_signature: string
+  source_signature: string
+  target_signature: string
+  target: StoryboardPlanTarget
+  kind: StoryboardCredentialKind
+  status: StoryboardCredentialStatus
+  report: unknown
+  model_id: string
+  created_at: string
+}
+export type StoryboardPlanAcceptance = {
+  acceptance_id: string
+  project_id: string
+  scene_ids: string[]
+  shot_ids: string[]
+  shot_scenes: Record<string, string>
+  design_id: string | null
+  mode: 'update' | 'redesign'
+  duration_mode: 'preserve' | 'reestimate'
+  target_duration: number | null
+  source_signature: string
+  source_fingerprints: Record<string, string>
+  scene_durations: Record<string, number>
+  original_target: StoryboardPlanTarget
+  credential_id: string | null
+  credential_status: StoryboardCredentialStatus | null
+  save_only: boolean
+  created_at: string
+}
+const problem = (message: string, code = 'storyboard_target_changed'): never => {
+  throw Object.assign(new Error(message), { statusCode: 409, code })
+}
+const sorted = (values: Iterable<string>) => [...new Set(values)].sort()
+export const storyboardTargetSignature = (target: StoryboardPlanTarget) => storyboardValueSignature(target)
+
+export function storyboardTargetFromState(input: {
+  scenes: Array<{ id: string; duration: number }>
+  shots: Array<{ id: string; source_scene_id: string | null }>
+  sourceFingerprints: Map<string, string>
+  signature: string
+  mode: 'update' | 'redesign'
+  durationMode: 'preserve' | 'reestimate'
+  targetDuration?: number
+  targetVideoModel?: string
+}): StoryboardPlanTarget {
+  const sceneIds = sorted(input.scenes.map(scene => scene.id))
+  return { version: 1, scene_ids: sceneIds,
+    scene_durations: Object.fromEntries(input.scenes.map(scene => [scene.id, scene.duration])),
+    source_fingerprints: Object.fromEntries(sceneIds.flatMap(id => {
+      const fingerprint = input.sourceFingerprints.get(id)
+      return fingerprint ? [[id, fingerprint] as const] : []
+    })),
+    old_shots: sorted(sceneIds).map(sceneId => ({ scene_id: sceneId,
+      shot_ids: sorted(input.shots.filter(shot => shot.source_scene_id === sceneId).map(shot => shot.id)) })),
+    mode: input.mode, duration_mode: input.durationMode,
+    target_duration: input.targetDuration ?? null,
+    source_signature: input.signature,
+    ...(input.targetVideoModel ? { target_video_model: input.targetVideoModel } : {}) }
+}
+
+/** Explain the first target fact that changed, so the creator is not asked to
+ * guess why an old draft or credential no longer applies. */
+export function storyboardTargetDifference(stored: StoryboardPlanTarget, current: StoryboardPlanTarget): { code: string; message: string } | null {
+  if (sorted(stored.scene_ids).join(',') !== sorted(current.scene_ids).join(',')) {
+    return { code: 'storyboard_target_scenes_changed', message: '原规划所选场次已变化，请重新规划后保存。' }
+  }
+  for (const sceneId of sorted(stored.scene_ids)) {
+    if (stored.source_fingerprints[sceneId] !== undefined && stored.source_fingerprints[sceneId] !== current.source_fingerprints[sceneId]) {
+      return { code: 'storyboard_target_source_changed', message: '剧本正文、场次或项目设定已更新，原分镜草稿已过期，请重新规划后保存。' }
+    }
+    if (stored.scene_durations[sceneId] !== current.scene_durations[sceneId]) {
+      return { code: 'storyboard_target_source_changed', message: '场次时长或来源版本已更新，原分镜草稿已过期，请重新规划后保存。' }
+    }
+  }
+  const oldShots = new Map(stored.old_shots.map(entry => [entry.scene_id, sorted(entry.shot_ids).join(',')]))
+  for (const entry of current.old_shots) {
+    if (oldShots.has(entry.scene_id) && oldShots.get(entry.scene_id) !== sorted(entry.shot_ids).join(',')) {
+      return { code: 'storyboard_target_shots_changed', message: '原方案的已有镜头已变化（丢失、增加或换号），请重新规划后保存。' }
+    }
+  }
+  if (stored.mode !== current.mode || stored.duration_mode !== current.duration_mode) {
+    return { code: 'storyboard_target_mode_changed', message: '分镜方案方式或时长方式已变化，请重新规划后保存。' }
+  }
+  if ((stored.target_duration ?? null) !== (current.target_duration ?? null)) {
+    return { code: 'storyboard_target_duration_changed', message: '原规划的总时长目标已变化，请重新规划后保存。' }
+  }
+  if ((stored.target_video_model || '') !== (current.target_video_model || '')) {
+    return { code: 'storyboard_target_model_changed', message: '原规划的目标视频模型已变化，请重新规划后保存。' }
+  }
+  return null
+}
+
+function initialize() {
+  db.exec(`CREATE TABLE IF NOT EXISTS storyboard_plan_credentials (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    candidate_signature TEXT NOT NULL, source_signature TEXT NOT NULL, target_signature TEXT NOT NULL,
+    target TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, report TEXT NOT NULL, model_id TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS idx_storyboard_plan_credentials_candidate
+    ON storyboard_plan_credentials(project_id, candidate_signature, target_signature);
+  CREATE TABLE IF NOT EXISTS storyboard_plan_acceptances (
+    acceptance_id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    acceptance_key TEXT NOT NULL, design_id TEXT, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(project_id, acceptance_key));
+  CREATE INDEX IF NOT EXISTS idx_storyboard_plan_acceptances_project
+    ON storyboard_plan_acceptances(project_id, created_at);`)
+}
+function parseCredential(row: { id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
+  target: string; kind: string; status: string; report: string; model_id: string; created_at: string }): StoryboardCredentialRecord | undefined {
+  if (!storyboardCredentialStatuses.includes(row.status as StoryboardCredentialStatus) || !['draft', 'independent'].includes(row.kind)) return undefined
+  try {
+    const target = JSON.parse(row.target) as StoryboardPlanTarget
+    if (!target || typeof target !== 'object' || !Array.isArray(target.scene_ids)) return undefined
+    return { credential_id: row.id, project_id: row.project_id, candidate_signature: row.candidate_signature,
+      source_signature: row.source_signature, target_signature: row.target_signature, target,
+      kind: row.kind as StoryboardCredentialKind, status: row.status as StoryboardCredentialStatus,
+      report: JSON.parse(row.report) as unknown, model_id: row.model_id, created_at: row.created_at }
+  } catch { return undefined }
+}
+
+/** Immutable evidence for one exact candidate and one server-owned target.
+ * `kind` distinguishes a rule-checked draft from an independent review. */
+export function retainStoryboardCredential(input: {
+  projectId: string; candidate: unknown; target: StoryboardPlanTarget; kind: StoryboardCredentialKind
+  status: StoryboardCredentialStatus; report: unknown; modelId: string
+}) {
+  initialize()
+  const contentSignature = storyboardValueSignature(input.candidate), targetSignature = storyboardTargetSignature(input.target)
+  const createdAt = now(), id = randomUUID()
+  const existing = one<{ id: string }>(`SELECT id FROM storyboard_plan_credentials
+    WHERE project_id=? AND candidate_signature=? AND target_signature=? AND kind=? AND status=? AND report=? AND model_id=?
+    ORDER BY created_at DESC`, input.projectId, contentSignature, targetSignature, input.kind, input.status,
+  JSON.stringify(input.report), input.modelId)
+  if (existing) {
+    const parsed = findStoryboardCredential(input.projectId, existing.id)
+    if (parsed) return parsed
+  }
+  run(`INSERT INTO storyboard_plan_credentials
+    (id, project_id, candidate_signature, source_signature, target_signature, target, kind, status, report, model_id, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, input.projectId, contentSignature, input.target.source_signature,
+  targetSignature, JSON.stringify(input.target), input.kind, input.status, JSON.stringify(input.report), input.modelId, createdAt)
+  return { credential_id: id, project_id: input.projectId, candidate_signature: contentSignature,
+    source_signature: input.target.source_signature, target_signature: targetSignature, target: input.target,
+    kind: input.kind, status: input.status, report: input.report, model_id: input.modelId, created_at: createdAt }
+}
+
+export function findStoryboardCredential(projectId: string, credentialId: string): StoryboardCredentialRecord | undefined {
+  initialize()
+  const row = one<{ id: string; project_id: string; candidate_signature: string; source_signature: string; target_signature: string;
+    target: string; kind: string; status: string; report: string; model_id: string; created_at: string }>(
+    'SELECT * FROM storyboard_plan_credentials WHERE id=? AND project_id=?', credentialId, projectId)
+  return row ? parseCredential(row) : undefined
+}
+
+/** Resolve an opaque credential. A missing id returns undefined so callers can
+ * fall back to explicit legacy evidence; a forged or stale one never does. */
+export function readStoryboardCredential(input: {
+  projectId: string; credentialId?: string; candidate: unknown; target: StoryboardPlanTarget
+  accepted?: StoryboardCredentialStatus[]
+}): StoryboardCredentialRecord | undefined {
+  if (!input.credentialId) return undefined
+  const credential = findStoryboardCredential(input.projectId, input.credentialId)
+  if (!credential) return undefined
+  if (credential.candidate_signature !== storyboardValueSignature(input.candidate)) {
+    problem('当前草稿已修改，原复核记录不再适用，请重新复查后保存。', 'storyboard_candidate_changed')
+  }
+  const difference = storyboardTargetDifference(credential.target, input.target)
+  if (difference) problem(difference.message, difference.code)
+  const accepted = input.accepted || ['not_reviewed', 'passed', 'warnings']
+  if (!accepted.includes(credential.status)) {
+    problem(credential.status === 'needs_work'
+      ? '复核发现待修复问题，不能保存或转制作；请先修复并复查当前草稿。'
+      : '当前草稿尚未获得可用的复核结论，请先复查当前草稿。', 'storyboard_review_not_accepted')
+  }
+  return credential
+}
+
+/** Legacy planning results recorded a rule pass as a model review. Never show
+ * that as an independent pass; keep the old evidence id so compatibility saves
+ * still work through the explicit legacy path. */
+export function normalizeLegacyStoryboardReview<T extends { directing_review?: {
+  status: string; review_id?: string; independent_review?: string; outline_reviewed?: boolean
+  outline_issues?: number; rules_passed?: boolean; issues: unknown[]
+} }>(value: T): T {
+  const review = value.directing_review
+  if (!review || review.independent_review !== undefined) return value
+  if (review.status === 'needs_work' || review.status === 'review_inconclusive_no_action'
+    || review.status === 'review_inconclusive_needs_user' || review.status === 'inconclusive') return value
+  return { ...value, directing_review: { ...review, status: 'not_reviewed', rules_passed: true,
+    independent_review: 'not_performed', outline_reviewed: review.outline_reviewed ?? false } }
+}
+
+export function saveStoryboardPlanAcceptance(input: {
+  projectId: string; sceneIds: string[]; shotIds: string[]; shotScenes: Record<string, string>; designId: string | null
+  mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetDuration: number | null
+  sourceSignature: string; sourceFingerprints: Record<string, string>; sceneDurations: Record<string, number>
+  originalTarget: StoryboardPlanTarget; credentialId: string | null; credentialStatus: StoryboardCredentialStatus | null
+  saveOnly: boolean
+}): StoryboardPlanAcceptance {
+  initialize()
+  const sceneIds = sorted(input.sceneIds), shotIds = sorted(input.shotIds)
+  const acceptanceKey = storyboardValueSignature({ scene_ids: sceneIds, shot_ids: shotIds, design_id: input.designId })
+  const createdAt = now(), value: StoryboardPlanAcceptance = { acceptance_id: randomUUID(), project_id: input.projectId,
+    scene_ids: sceneIds, shot_ids: shotIds, shot_scenes: input.shotScenes, design_id: input.designId, mode: input.mode, duration_mode: input.durationMode,
+    target_duration: input.targetDuration, source_signature: input.sourceSignature, source_fingerprints: input.sourceFingerprints,
+    scene_durations: input.sceneDurations, original_target: input.originalTarget, credential_id: input.credentialId,
+    credential_status: input.credentialStatus, save_only: input.saveOnly, created_at: createdAt }
+  run(`INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at)
+    VALUES (?,?,?,?,?,?) ON CONFLICT(project_id, acceptance_key) DO UPDATE SET
+    acceptance_id=excluded.acceptance_id, design_id=excluded.design_id, payload=excluded.payload, created_at=excluded.created_at`,
+  value.acceptance_id, input.projectId, acceptanceKey, input.designId, JSON.stringify(value), createdAt)
+  return value
+}
+
+function parseAcceptance(value: unknown): StoryboardPlanAcceptance | undefined {
+  const item = value as Partial<StoryboardPlanAcceptance> | null
+  if (!item || typeof item !== 'object' || typeof item.acceptance_id !== 'string' || !Array.isArray(item.scene_ids)
+    || !Array.isArray(item.shot_ids) || !item.original_target) return undefined
+  return { ...item, shot_scenes: item.shot_scenes && typeof item.shot_scenes === 'object' ? item.shot_scenes : {} } as StoryboardPlanAcceptance
+}
+
+/** Find the newest accepted plan that covers this production request. Partial
+ * scene selection is allowed; the stored plan remains the full target. */
+export function findStoryboardPlanAcceptance(input: {
+  projectId: string; sceneIds: string[]; shotIds: string[]; designId: string | null
+}): StoryboardPlanAcceptance | undefined {
+  initialize()
+  const sceneIds = new Set(input.sceneIds), shotIds = new Set(input.shotIds)
+  // Without an explicit design the active shots are the saved plan. Accept a
+  // design-bound acceptance only when it covers these exact active shots.
+  const rows = (input.designId === null
+    ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(input.projectId)
+    : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
+  for (const row of rows) {
+    let parsed: unknown
+    try { parsed = JSON.parse(row.payload) } catch { continue }
+    const acceptance = parseAcceptance(parsed)
+    if (!acceptance || acceptance.project_id !== input.projectId
+      || (input.designId !== null && (acceptance.design_id || null) !== input.designId)) continue
+    if ([...sceneIds].every(id => acceptance.scene_ids.includes(id)) && [...shotIds].every(id => acceptance.shot_ids.includes(id))) return acceptance
+  }
+  return undefined
+}
+
+/** Revalidate a saved plan against its original target before production. The
+ * requested shots must still exist, scene durations must be the accepted ones,
+ * and an explicit total-duration target must still add up. */
+export function assertStoryboardPlanAcceptance(input: {
+  acceptance: StoryboardPlanAcceptance; sceneIds: string[]; shotIds: string[]
+  sceneDurations: Record<string, number>; sourceDurations: Record<string, number>
+}): StoryboardProductionJudgment {
+  const { acceptance } = input
+  const missingScene = input.sceneIds.find(id => !acceptance.scene_ids.includes(id))
+  if (missingScene) problem('所选场次不属于已保存的分镜目标，请返回分镜管理重新选择。', 'storyboard_production_scope_changed')
+  const missingShot = input.shotIds.find(id => !acceptance.shot_ids.includes(id))
+  if (missingShot) problem('所选镜头不属于已保存的分镜目标，请返回分镜管理重新选择。', 'storyboard_production_scope_changed')
+  const presentShots = new Set(input.shotIds)
+  // Every accepted shot in the requested scenes must still exist. Manual
+  // additions are allowed; a lost old shot is not.
+  for (const sceneId of input.sceneIds) {
+    const expected = acceptance.shot_ids.filter(id => acceptance.shot_scenes?.[id] === sceneId)
+    if (expected.some(id => !presentShots.has(id))) problem('已保存分镜的原有镜头已丢失，请从回收站恢复或重新保存分镜后再加入画布。', 'storyboard_production_shots_lost')
+  }
+  for (const sceneId of acceptance.scene_ids) {
+    const expected = acceptance.scene_durations[sceneId]
+    const actual = input.sceneDurations[sceneId]
+    if (expected === undefined || actual === undefined) continue
+    if (expected !== actual) problem('已保存分镜的场次时长与原目标不一致，请重新保存分镜后再加入画布。', 'storyboard_production_target_changed')
+    const source = input.sourceDurations[sceneId]
+    // Only a target-bound credential can prove the original source duration.
+    // Explicit legacy acceptance keeps its existing behavior.
+    if (acceptance.credential_id && acceptance.duration_mode === 'preserve' && source !== undefined && expected !== source) {
+      problem('已保存分镜不再保留源场次时长，请重新保存分镜后再加入画布。', 'storyboard_production_target_changed')
+    }
+  }
+  if (acceptance.target_duration !== null) {
+    const total = acceptance.scene_ids.reduce((sum, id) => sum + (acceptance.scene_durations[id] || 0), 0)
+    if (total !== acceptance.target_duration) {
+      problem(`已保存分镜的总时长为 ${total} 秒，与原目标 ${acceptance.target_duration} 秒不一致，请重新规划并保存。`, 'storyboard_production_target_changed')
+    }
+  }
+  return { status: 'verified', reason: acceptance.save_only ? '按保存时的原始目标复验通过' : '按提交时的原始目标复验通过',
+    mode: acceptance.mode, duration_mode: acceptance.duration_mode, target_duration: acceptance.target_duration,
+    scene_ids: acceptance.scene_ids, shot_ids: acceptance.shot_ids, credential_id: acceptance.credential_id,
+    review_status: acceptance.credential_status ?? null }
+}
