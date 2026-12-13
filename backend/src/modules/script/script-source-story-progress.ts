@@ -19,7 +19,7 @@ export function sourceStoryTaskCheckpoints(task: StoryTask) {
   return [{ checkpoint: sourceCheckpointLeaf(task.output_candidate?.checkpoint), binding: task.output_candidate?.context_hash }, ...pages, ...windows]
 }
 
-export function sourceStoryTaskResponseFact(task: StoryTask, _state?: ScriptSourceAnalysis) {
+export function sourceStoryTaskResponseFact(task: StoryTask) {
   const responses = sourceStoryTaskCheckpoints(task).map(({ checkpoint }) => sourceCheckpointResponseFact(checkpoint))
   const initial_unknown = responses.some(fact => fact.initial_unknown)
   const correction_unknown = responses.some(fact => fact.correction_unknown)
@@ -63,10 +63,10 @@ export function sourceEvidenceSelectionRetry(state: ScriptSourceAnalysis, task: 
 export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAnalysis['story_progress'] {
   if (state.story || !state.story_work?.tasks.length) return
   const tasks = state.story_work.tasks
-  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => sourceStoryTaskResponseFact(task, state).correction_unknown).map(task => task.key),
+  return { completed: tasks.filter(task => task.result !== undefined).length, total: tasks.length, protected_keys: tasks.filter(task => sourceStoryTaskResponseFact(task).correction_unknown).map(task => task.key),
     pending: tasks.filter(task => task.result === undefined).map(task => {
       const cp = sourceCheckpointLeaf(task.output_candidate?.checkpoint)
-      const fact = sourceStoryTaskResponseFact(task, state)
+      const fact = sourceStoryTaskResponseFact(task)
       const status = fact.response === 'unknown_response' ? 'unknown_response' : fact.truncated ? 'truncated'
         : cp?.correction ? 'correction_exhausted' : fact.saved ? 'saved_response' : 'pending'
       const batch = /^\w+:(\d+)$/.exec(task.key)
@@ -108,6 +108,11 @@ function isCharacterCoverageRetry(item: NonNullable<ScriptSourceAnalysis['story_
   return item.failure_code === characterCoverageMissing && item.status === 'saved_response'
 }
 
+function retainedBodies(task: StoryTask) {
+  return [task.output_candidate?.checkpoint, ...Object.values(task.list_progress?.windows || {}),
+    ...Object.values(task.overview_progress?.windows || {})].flatMap(cp => cp?.truncation?.body ? [cp.truncation.body] : [])
+}
+
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {
   const progress = sourceStoryProgress(state)
   if (!progress?.pending.length) {
@@ -125,7 +130,7 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     available: true, action: 'continue', message: '重试会重新请求失败批次，已完成结果直接复用。',
   }
   if (state.story_fact_policy === 'evidence-first' &&
-    !pending.some(task => sourceStoryTaskResponseFact(task, state).response === 'unknown_response') &&
+    !pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response') &&
     pending.some(task => task.key.startsWith('timeline:') && task.event_batches !== undefined)) {
     return { available: true, action: 'continue', message: '已核对的事件有独立记录，重试会从剩余事件继续。' }
   }
@@ -152,14 +157,19 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
   }
   if (pending.some(task => task.failure?.code === 'source_request_sibling_pending' && !hasSourceStoryCorrectionContinuation(state, task))) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '其他子任务的请求仍待核对；已保存回答可复用，但其恢复许可不能用于当前子任务。' }
-  if (pending.some(task => sourceStoryTaskResponseFact(task, state).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
+  if (pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '有请求已开始但尚无完整回答，请核对对应请求；其他子任务不能使用它的恢复许可。' }
-  if (pending.some(task => sourceStoryTaskResponseFact(task, state).truncated && !task.list_progress?.stopped && !task.overview_progress?.stopped)) return {
+  if (pending.some(task => sourceStoryTaskResponseFact(task).truncated && !task.list_progress?.stopped && !task.overview_progress?.stopped)) return {
     available: true, action: 'continue',
     message: prefix + '已达到输出上限。继续会复用已校验内容，只请求缺失部分，可能产生用量。',
   }
-  if (pending.some(task => task.list_progress?.stopped || task.overview_progress?.stopped))
-    return { available: false, action: 'blocked', message: prefix + '缩小请求后仍未通过校验，已停止补缺并保留现有结果。' }
+  if (pending.some(task => task.list_progress?.stopped || task.overview_progress?.stopped)) {
+    const noBody = pending.some(task => (task.list_progress?.stopped || task.overview_progress?.stopped) &&
+      retainedBodies(task).some(body => body !== 'partial'))
+    return { available: false, action: 'blocked', message: prefix + (noBody
+      ? '输出上限没有留下可校验正文，原单、交付结论与用量已保留，不能自动补发；请核对原单或明确开始新的请求。'
+      : '缩小请求后仍未通过校验，已停止补缺并保留现有结果。') }
+  }
   if (pending.some(task => task.failure && task.output_candidate?.replay_version !== sourceStoryReplayVersion)) return {
     available: true, action: 'revalidate', message: prefix + '可先重新校验已保存回答并查找精确完成记录；不会刷新纠正额度或转用其他任务的恢复许可。',
   }

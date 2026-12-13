@@ -31,6 +31,7 @@ import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStory
 import { isStoryListKind, readClosedStoryItems, shrinkStoryWindow, storyListCursor, type StoryListKind } from './script-source-story-list-cursor.js'
 import { continueSourceOverview } from './script-source-overview-recovery.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
+import { usableSourceStoryBody } from './source-story-request-attempts.js'
 import { withInitialSourceStoryRequest, withDerivedSourceCorrectionRequest, sourceDispatchRequestKey } from './source-story-dispatch-identity.js'
 import { acquireAnalysisTaskLease, analysisTaskId, analysisSourceRevisionId, createModelAttempt, findReplayableAttempt,
   analysisRunMatchesSource,
@@ -357,7 +358,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
   // has an unknown delivery. Do not dispatch queued siblings during this pass.
   const localValidationOnly = isLocalModelReplayOnly()
   const deliveryUnknown = (task: NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]) =>
-    task.result === undefined && sourceStoryTaskResponseFact(task, state).response === 'unknown_response'
+    task.result === undefined && sourceStoryTaskResponseFact(task).response === 'unknown_response'
   const interruptedTasks = checkpoint.tasks.filter(deliveryUnknown)
   const hasUnknownDelivery = () => interruptedTasks.some(deliveryUnknown)
   const pendingRequest = () => {
@@ -394,7 +395,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       ? { ...task, recovery_round: retryRound }
       : task
     if (hasUnknownDelivery() && saved.result === undefined && !generate.readCompleted &&
-      (!sourceStoryTaskResponseFact(saved, state).saved || deliveryUnknown(saved))) throw pendingRequest()
+      (!sourceStoryTaskResponseFact(saved).saved || deliveryUnknown(saved))) throw pendingRequest()
     // Scoped tasks can request distant evidence through the global locator index.
     const localThreadEvidence = (scopedThreads || state.story_work?.policy === 'source-story-v7' && saved.scoped_retry === true) &&
       (task.kind === 'threads' || task.kind === 'uncertainties')
@@ -984,6 +985,9 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
           const sameIds = (left: readonly number[], right: readonly number[]) => left.length === right.length && left.every((id, index) => id === right[index])
           const scopeStop = () => Object.assign(new Error('这一批的章节或单元号对不上，已停住这一批'), { code: 'source_story_scope_invalid', retryable: false })
           const emptyStop = () => Object.assign(new Error('缩小这一批后仍没有闭合条目，已停住这一批'), { code: 'source_story_output_limit', retryable: false })
+          const noBodyStop = () => Object.assign(new Error('列表输出上限只消耗在推理上，没有返回可校验正文；原单、交付结论与用量已保留，不能自动补发。'), {
+            code: 'source_story_output_limit', retryable: false,
+          })
           const blockDispatch = () => {
             if (localValidationOnly || hasUnknownDelivery()) return pendingRequest()
             // Single-attempt children skip the transport retry wrapper that
@@ -1008,8 +1012,14 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             if (progress.stopped === 'identity') throw scopeStop()
             if (progress.stopped === 'empty') throw emptyStop()
             const held = saved.output_candidate?.checkpoint
-            const seeded = seed ?? (held?.output_limit ? held.raw ?? '' : undefined)
-            if (seeded !== undefined && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
+            if (!progress.replies.length && held && !usableSourceStoryBody(held)) {
+              progress.stopped = 'empty'
+              saved.list_progress = progress
+              persist()
+              throw noBodyStop()
+            }
+            const seeded = seed ?? (held?.output_limit && usableSourceStoryBody(held) ? held.raw : undefined)
+            if (seeded?.trim() && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
             saved.list_progress = progress
             persist()
             const unitIds = new Set(scriptSourcePassages(source.content).flatMap(passage => passage.units.map(unit => unit.id)))
@@ -1048,6 +1058,11 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
                   const raw = windowCheckpoint.raw ?? ''
                   remember(window, raw, false)
                   saved.list_progress = progress
+                  if (!usableSourceStoryBody(windowCheckpoint)) {
+                    progress.stopped = 'empty'
+                    persist()
+                    throw noBodyStop()
+                  }
                   persist()
                   return { raw, complete: false }
                 }
@@ -1476,7 +1491,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     if (reconciling || localValidationOnly) {
       const priority = (task: Task) => {
         const saved = checkpoint.tasks.find(t => t.key === task.key)
-        return saved?.result !== undefined ? 3 : saved && sourceStoryTaskResponseFact(saved, state).saved ? 2 : saved?.output_candidate ? 1 : 0
+        return saved?.result !== undefined ? 3 : saved && sourceStoryTaskResponseFact(saved).saved ? 2 : saved?.output_candidate ? 1 : 0
       }
       stage.sort((a, b) => priority(b) - priority(a))
     }

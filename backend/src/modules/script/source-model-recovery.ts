@@ -94,11 +94,8 @@ function storyAttemptForRun(projectId: string, scope: string, wireKey: string, r
     if (!sourceStoryAttemptMatchesTask(projectId, scope, key, storyTaskKey())) continue
     const row = latestSourceRecoveryEpoch(projectId, scope, key, runs) ?? readRequest(projectId, scope, key)
     if (!row || !runs.includes(row.run_id)) continue
-    if (intent && row.state === 'settled' && row.delivery === 'completed') {
-      const proof = taskKey && verifiedStoryTruncation(projectId, { scope, runs, taskKey, wireKey, intent })
-      if (!proof || proof.dispatch.request_key !== key) sourceUnknownRequest()
-      throw bindTruncatedDelivery(proof.error, intent, proof.dispatch, proof.missing)
-    }
+    if (intent && row.state === 'settled' && row.delivery === 'completed')
+      throwVerifiedStoryLimit(projectId, scope, runs, wireKey, taskKey, key, intent)
     if (links.length === 1 && (row.state === 'failed' || row.state === 'settled' && row.result === null &&
       ['not_sent', 'rejected'].includes(row.delivery))) {
       throw new SettledOutputReplayMiss('上次模型请求已结束，可按当前任务继续')
@@ -111,6 +108,15 @@ function sourceUnknownRequest(): never {
   throw Object.assign(new Error('上次原稿分析请求的受理结果未知，不能自动重新生成。'), {
     statusCode: 409, code: 'source_request_unknown', outcome_certainty: 'unknown', failure_stage: 'recovery', delivery: 'unknown', retryable: false,
   })
+}
+
+/** A settled limit is still only evidence for the attempt that actually sent
+ * it. Unmatched identity stays unknown and cannot be replayed as new work. */
+function throwVerifiedStoryLimit(projectId: string, scope: string, runs: string[], wireKey: string,
+  taskKey: string | undefined, key: string, intent: StructuredDispatchIntent): never {
+  const proof = taskKey && verifiedStoryTruncation(projectId, { scope, runs, taskKey, wireKey, intent })
+  if (!proof || proof.dispatch.request_key !== key) sourceUnknownRequest()
+  throw bindTruncatedDelivery(proof.error, intent, proof.dispatch, proof.missing)
 }
 
 /** A completed recovery can outlive its analysis run. Read only the latest
@@ -300,11 +306,8 @@ export function sourceModelRecovery(projectId: string, runId: string, identity: 
       row.run_id !== runId && !row.response_key && !frozenSourceRequest(projectId, scope, key) ? key : undefined
     if (storyPart && row && runs.includes(row.run_id) && (!epoch || !delivered.has(key)) &&
       sourceStoryAttemptMatchesTask(projectId, scope, key, taskKey)) {
-      if (intent && row.state === 'settled' && row.delivery === 'completed') {
-        const proof = taskKey && verifiedStoryTruncation(projectId, { scope, runs, taskKey, wireKey, intent })
-        if (!proof || proof.dispatch.request_key !== key) sourceUnknownRequest()
-        throw bindTruncatedDelivery(proof.error, intent, proof.dispatch, proof.missing)
-      }
+      if (intent && row.state === 'settled' && row.delivery === 'completed')
+        throwVerifiedStoryLimit(projectId, scope, runs, wireKey, taskKey, key, intent)
       const result = readSourceStoryResponse(row)
       if (result !== undefined) { delivered.add(key); return result }
     }

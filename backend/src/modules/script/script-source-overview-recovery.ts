@@ -3,6 +3,7 @@ import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@vi
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
 import { currentModelRequestContext, modelTaskPolicies } from '../generation/model-task-policy.js'
 import { recoverClosedSourceFields } from './script-streamed-units.js'
+import { sourceStoryRetainedBody, usableSourceStoryBody } from './source-story-request-attempts.js'
 
 type Task = NonNullable<ScriptSourceAnalysis['story_work']>['tasks'][number]
 type Progress = NonNullable<Task['overview_progress']>
@@ -19,8 +20,26 @@ export async function continueSourceOverview(options: {
   const stop = () => Object.assign(new Error('概览补缺未通过校验，已保留原回答与已核实内容。'), {
     code: 'source_story_output_limit', retryable: false,
   })
+  const noBodyStop = () => {
+    if (task.overview_progress) {
+      if (!task.overview_progress.stopped) { task.overview_progress.stopped = true; persist() }
+    } else {
+      task.overview_progress = { input_hash: cp.input_hash!, retained: {}, windows: {},
+        gaps: keys.map(field => labels[field]), stopped: true }
+      persist()
+    }
+    const missing = sourceStoryRetainedBody(cp) === 'missing'
+    throw Object.assign(new Error(missing
+      ? '概览补缺没有保存可校验正文；原单、交付结论与用量已保留，不能自动补发。'
+      : '概览输出上限只消耗在推理上，没有返回可校验正文；原单、交付结论与用量已保留，不能自动补发。'),
+    { code: 'source_story_output_limit', retryable: false })
+  }
   if (!cp.input_hash || !cp.output_limit || cp.initial_started || cp.correction_started ||
     cp.truncation && cp.truncation.input_hash !== cp.input_hash) throw stop()
+  // The attempt is already consumed and retained. A follow-up is only
+  // justified by text that can identify the actual gap; empty or missing
+  // bodies stay blocked instead of buying a speculative paid request.
+  if (!usableSourceStoryBody(cp)) throw noBodyStop()
   const validIds = (ids: number[]) => new Set(ids).size === ids.length && ids.every(id => id < sectionCount)
   const validField = (field: Field, value: unknown) => {
     const parsed = schema.shape[field].safeParse(value)
@@ -58,6 +77,13 @@ export async function continueSourceOverview(options: {
     signal.throwIfAborted()
     if (progress.retained[field] !== undefined) continue
     const window = progress.windows[field] ??= {}
+    if (window.output_limit && !usableSourceStoryBody(window)) {
+      progress.stopped = true
+      persist()
+      throw Object.assign(new Error('概览补缺请求只消耗在推理上，没有返回可校验正文；原单与用量已保留，不能自动补发。'), {
+        code: 'source_story_output_limit', retryable: false,
+      })
+    }
     if (window.raw === undefined && !window.initial_started) {
       const blocked = options.blockDispatch()
       if (blocked) throw blocked
