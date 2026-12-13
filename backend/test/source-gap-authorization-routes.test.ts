@@ -17,6 +17,7 @@ const { sourceAnalysisPipelineVersion } = await import('../src/modules/script/sc
 const { synthesizeSourceStory } = await import('../src/modules/script/script-source-story.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
+const { withUnrestrictedScriptExecution } = await import('../src/modules/generation/model-execution.js')
 initDb()
 const configuration = { fixture: 'gap-authorization-routes' }
 let calls: string[] = []
@@ -133,9 +134,9 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
   assert.equal(publicRead.statusCode, 200)
   assert.equal('execution_scope' in publicRead.json(), false, 'internal execution policy stays private')
   const completed = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
-  const completedOverview = completed.story_work.tasks.find((task: { key: string }) => task.key === 'overview')
-  assert.equal(completedOverview.result.summary, '钟声引发调查。')
-  assert.deepEqual(completedOverview.result.ending, { summary: '众人回家。', section_ids: [3] })
+  assert.equal(completed.status, 'ready')
+  assert.equal(completed.story?.summary, '钟声引发调查。')
+  assert.deepEqual(completed.story?.ending, { summary: '众人回家。', section_ids: [3] })
 })
 
 test('a second explicit confirmation after a re-truncated ending sends exactly one new ending', async () => {
@@ -255,8 +256,61 @@ test('a confirmed gap round displays the real next-scope budget before execution
     if (!['queued', 'running'].includes(current.status)) break
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  console.log('CALLS_RESTRICTED', JSON.stringify(calls))
   assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)).length, 4)
   const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
   assert.equal(after.status, 'ready')
+})
+
+test('a gap-only confirmation preserves a saved sibling answer for local validation', async () => {
+  const id = newId(), stamp = now(), { sections, source } = manuscript()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, 'saved sibling routes', stamp, stamp)
+  db.prepare('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)').run(id, source.filename, source.content, stamp)
+  const state: ScriptSourceAnalysis = { id: newId(), source_version: scriptSourceVersion(source), model_id: 'fixture',
+    configuration_hash: sourceAnalysisConfigurationHash(configuration), status: 'running', phase: 'synthesis', analysis_mode: 'extract',
+    completed_chunks: 1, total_chunks: 1, pipeline_version: sourceAnalysisPipelineVersion, error: null, updated_at: stamp,
+    sections, story_work: { input_hash: 'pending', tasks: [] } }
+  let crashed: ScriptSourceAnalysis | undefined
+  await assert.rejects(withUnrestrictedScriptExecution(() => synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind === 'overview') throw new TextOutputLimitError('', 'max_output_tokens', { output_tokens: 8192, reasoning_tokens: 8192 }, 8192)
+    return JSON.stringify(reply(part))
+  }, () => {
+    const timeline = state.story_work?.tasks.find(task => task.key === 'timeline:0')
+    if (!crashed && timeline?.output_candidate?.checkpoint.raw) {
+      crashed = structuredClone(state)
+      throw new Error('simulated crash after saved timeline answer')
+    }
+  }, new AbortController().signal, undefined, 1000, source)))
+  assert.ok(crashed)
+  crashed.status = 'failed'; crashed.error = 'saved timeline awaiting local validation'
+  crashed.automatic_recovery = { version: 1, max_requests: 3, max_task_requests: 1, max_reserved_chars: 1000, requests: [] }
+  const timeline = crashed.story_work!.tasks.find(task => task.key === 'timeline:0')!
+  assert.ok(timeline.output_candidate?.checkpoint.raw)
+  assert.equal(timeline.result, undefined)
+  db.prepare('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)')
+    .run(id, crashed.id, crashed.source_version, crashed.status, JSON.stringify(crashed), stamp)
+  const read = await app.inject({ method: 'GET', url: `/api/projects/${id}/script/source/analysis` })
+  assert.equal(read.json().story_progress.pending.find((item: { key: string }) => item.key === 'timeline:0').status, 'saved_response')
+  const confirmations = await confirmationPayload(id)
+  let timelineCalls = 0
+  calls = []
+  provider = async prompt => {
+    if (/仅返回 (\w+)/.test(prompt)) return defaultProvider(prompt)
+    const { part } = inputFrom(prompt)
+    calls.push(part.kind)
+    if (part.kind === 'timeline') { timelineCalls++; return JSON.stringify(reply(part)) }
+    return JSON.stringify(reply(part))
+  }
+  const started = await app.inject({ method: 'POST', url: `/api/projects/${id}/script/source/analysis`, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: confirmations } })
+  assert.equal(started.statusCode, 200, started.body)
+  for (let i = 0; i < 200; i++) {
+    const current = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+    if (!['queued', 'running'].includes(current.status)) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(timelineCalls, 0, 'the saved sibling is validated locally, never re-purchased by the gap round')
+  const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+  const afterTimeline = after.story_work?.tasks?.find((task: { key: string }) => task.key === 'timeline:0')
+  assert.ok(afterTimeline?.result !== undefined || afterTimeline?.output_candidate?.checkpoint?.raw, 'saved bytes are preserved')
 })

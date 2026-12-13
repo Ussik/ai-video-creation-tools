@@ -1473,6 +1473,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         // ordinary tasks) authorizes this round. A different lane's automatic
         // retry never widens into a global gap authorization.
         const gapKeys = gapAuthorizationKeys
+        const gapOnly = gapKeys.length > 0 && !selectedKeys
         if (selectedKeys || gapKeys.length) state.story_retry_by_task = true
         for (const task of state.story_work?.tasks || []) {
           if (task.result !== undefined || !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
@@ -1482,6 +1483,9 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         // A fresh recovery round must clear that candidate so the failed task
         // receives a new bounded correction request before dependent tasks run.
         for (const task of state.story_work?.tasks || []) {
+          // A gap-only confirmation must not disturb other work units that
+          // already have a saved answer awaiting local validation.
+          if (gapOnly && !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
           if (state.story_retry_by_task && !previous.story_retry_by_task) task.retry_round = previous.automatic_recovery_round
           if (task.result !== undefined) continue
           const fact = sourceStoryTaskResponseFact(task)
