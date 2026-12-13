@@ -11,12 +11,17 @@ export function readExpectedInventory() {
 }
 
 export function inventoryDiff(expected, actualIds) {
-  const counts = new Map()
-  for (const id of actualIds) counts.set(id, (counts.get(id) || 0) + 1)
+  const expectedCounts = new Map(), actualCounts = new Map()
+  for (const id of expected) expectedCounts.set(id, (expectedCounts.get(id) || 0) + 1)
+  for (const id of actualIds) actualCounts.set(id, (actualCounts.get(id) || 0) + 1)
+  const duplicates = [...new Set([
+    ...[...expectedCounts].filter(([, count]) => count > 1).map(([id]) => id),
+    ...[...actualCounts].filter(([, count]) => count > 1).map(([id]) => id),
+  ])]
   return {
-    missing: expected.filter(id => !counts.has(id)),
-    duplicates: [...counts].filter(([, count]) => count > 1).map(([id]) => id),
-    extra: [...counts.keys()].filter(id => !expected.includes(id)),
+    missing: [...expectedCounts.keys()].filter(id => !actualCounts.has(id)),
+    duplicates,
+    extra: [...actualCounts.keys()].filter(id => !expectedCounts.has(id)),
   }
 }
 

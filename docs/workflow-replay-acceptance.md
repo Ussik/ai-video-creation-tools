@@ -9,30 +9,42 @@
 
 ## 运行方式
 
+所有命令都在一次性副本中执行，并显式把数据库指到临时目录；不要在主工作区默认 `data/` 上跑既有套件。
+
 ```bash
+WORK=$(mktemp -d)
+REPO=/path/to/ai-video-creation-tools
+BASE=7a9d735257e7fb1faa35e25406d67ff8564fd01b
+PR=$(git -C "$REPO" rev-parse origin/Ussik/workflow-replay)
+export VIDEO_STUDIO_DATA_DIR="$WORK/db"
+mkdir -p "$VIDEO_STUDIO_DATA_DIR"
+
+# 组合构建见后文；进入副本后
+cd "$WORK/repo"
 npm ci
 npm run build:shared
 
-# 默认测试：只断言已确认的正确行为，不锁定错误行为
+# 默认测试：单进程、逐文件
 node --import tsx --test backend/test/workflow-offline-acceptance.test.ts
-# 独立进程复用同一临时库，验证未知请求不会新增派发
 node --import tsx --test backend/test/workflow-offline-restart-process.test.ts
 
-# 单次运行全部对照场景；report 模式总退出 0，strict 模式遇到偏差非零退出
+# 对照脚本：report 退出 0；strict 对偏差/缺能力/缺项/重复/多余非零
 node --import tsx scripts/workflow-replay-gaps.mjs
 node --import tsx scripts/workflow-replay-gaps.mjs --strict
+node --import tsx scripts/workflow-replay-correlation.mjs
+node --import tsx scripts/workflow-replay-correlation.mjs --strict
 ```
 
-相关既有覆盖：
+相关既有覆盖（同一临时库、单进程逐文件）：
 
 ```bash
 node --import tsx --test backend/test/script-source-production.test.ts
 node --import tsx --test --test-name-pattern='long-script maps cover' backend/test/script-source-analysis.test.ts
-node --import tsx --test --test-name-pattern='two independent people with the same name' backend/test/script-source-story-parts.test.ts
-node --import tsx --test --test-name-pattern='saved truncated text' backend/test/script-source-story-list-cursor.test.ts
 node --import tsx --test backend/test/script-canvas-preparation.test.ts
-npm run test --workspace=web -- --test-name-pattern='valid preparation cache|historical job snapshots|video job restore|capacity rejection'
+TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-storyboard-import.test.ts
 ```
+
+`script-source-story-parts` 与 `script-source-story-list-cursor` 旧套件在未设置 `VIDEO_STUDIO_DATA_DIR` 时会建默认 `data/studio.db`，因此移出日常复跑清单；如确需运行，只在一次性副本内设置 `VIDEO_STUDIO_DATA_DIR="$WORK/db"` 后再跑，并在结束后核对副本未生成 `data/studio.db`，不得指向既有数据库。
 
 ## 冻结样例与真值
 
@@ -96,7 +108,7 @@ npm run test --workspace=web -- --test-name-pattern='valid preparation cache|his
 
 ### 用例清单与缺能力判定
 
-`scripts/workflow-replay-gaps.mjs` 固定声明 32 个期望用例 ID，执行结束用同一个 `inventoryDiff` 与实际记录比对；缺失、跳过或断言未执行生成 `verdict=missing`，`--strict` 对 `fail`、`missing`、`duplicates`、`extra` 都非零退出。基线（无凭据/时长能力）为 19 pass / 3 fail / 10 missing，不把缺能力自动判过。`harness-negative-controls` 调用与正式清单相同的 `inventoryDiff`/`unknownPolicyOk`/`businessCodePredicate`：删一个场景、重复一个 ID、加一个额外项、跨场景 unknown、错误业务码都必须判错。实测跳过 `lost-old-shot-update-and-production`、把 `canvas-receipt-loss-replay` 改成重复的 `stale-page-confirmation`、添加 `extra-scenario` 均使 strict 退出 1。
+`scripts/workflow-replay-gaps.mjs` 从外部 `scripts/workflow-replay-expected.json` 读取 32 个期望用例 ID，执行结束用同一个 `inventoryDiff` 与实际记录比对；缺失、跳过或断言未执行生成 `verdict=missing`，`--strict` 对 `fail`、`missing`、`duplicates`、`extra` 都非零退出。基线（无凭据/时长能力）为 19 pass / 3 fail / 10 missing，不把缺能力自动判过。`harness-negative-controls` 调用与正式清单相同的 `inventoryDiff`/`unknownPolicyOk`/`businessCodeMatches`：删一个场景、重复一个 ID、加一个额外项、跨场景 unknown、错误业务码都必须判错。实测跳过 `lost-old-shot-update-and-production`、把 `canvas-receipt-loss-replay` 改成重复的 `stale-page-confirmation`、添加 `extra-scenario` 均使 strict 退出 1。
 
 ### 负向控制（为什么不是只靠绿数）
 
@@ -106,6 +118,7 @@ npm run test --workspace=web -- --test-name-pattern='valid preparation cache|his
 | 阶段文档 | 19 份逐项存在、标题/正文/状态相等 | 删掉一份、复用旧正文或让模型输出落入人物分支都会失败 |
 | 无场次覆盖 | 正常镜头生成覆盖行 | 传入 `source_scene_id=null` 时夹具直接抛出，不生成伪造覆盖 |
 | 分集导入 | 只导入所选集的 2 场 | 导入其他集、重复场次或覆盖手改场次会失败；重复提交用例断言复用而非新增 |
+| 中间坏场（跨项目真实场次） | 同一临时库另一项目的真实场次 ID 使整次提交回滚，两个项目的场次都不变 | 若写入任一项目、或只回滚当前项目即失败 |
 | 逆序 ID | 镜头跟随 `scene_id` | 若按候选数组位置写入，source_scene_id 顺序与预期不同 |
 | 旧页面 / 删除 | 旧签名和删除后的确认被拒绝，零写入 | 若返回 200 或写缓存/镜头即失败 |
 | 重复提交 | 屏障并发只写一次、一次 `replayed` | 若两次都新建镜头，总数为 4 而不是 2 |
@@ -124,7 +137,7 @@ npm run test --workspace=web -- --test-name-pattern='valid preparation cache|his
 2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入可用复核凭据（基线为旧 review evidence，PR #29 为 target-bound credential），分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、凭据/验收、转制作均为零。
 3. 直接验库：镜头、方案、准备缓存、请求回执、`storyboard_plan_credentials`/`storyboard_plan_acceptances`（存在时）的写前写后快照均从 SQLite 读取，不以接口返回代替持久化事实。
 
-对照脚本当前结果：基线 21 个场景中 18 个 pass、3 个 fail；叠加旧分镜 `2dcadd7` 后 28 个场景中 26 个 pass、2 个明确红项（保存后镜头改时长仍 200 `verified`、新式两场部分选场缺验收仍 200 `legacy_unverified`）；叠加新分镜 `0a9cc75` 后 28/28。`--strict` 基线与 `2dcadd7` 均退出 1，`0a9cc75` 退出 0。基线固定时长错误是 200（并非 422），新分镜副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
+对照脚本当前结果：基线 32 个场景中 19 pass、3 fail、10 missing；叠加旧分镜 `2dcadd7` 后 32 项中 29 pass、3 红（保存后镜头改时长仍 200 `verified`、新式两场部分选场缺验收仍 200 `legacy_unverified`、两场分别保存不能合选）；叠加 `0a9cc75` 后 31/32；再叠加 `16763fd` 后 32/32。`--strict` 基线/`2dcadd7`/`0a9cc75` 均退出 1，`16763fd` 退出 0。基线固定时长错误是 200（并非 422），新分镜副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
 
 保存后镜头改时长的负例不接受任意 409/422：旧版必须真的复现 200 `verified`（红项）；新版必须同时满足 422、业务码 `storyboard_production_shot_duration_changed`、detail 同时出现新时长与目标时长/恢复/重估提示、验收与画布节点与派发计数写前写后不变。恢复原时长与明确重新估时都必须走真实入口并得到 200 `verified`。
 
@@ -178,51 +191,82 @@ npm run test --workspace=web -- --test-name-pattern='valid preparation cache|his
 | 当前新增验收 | `node --import tsx --test backend/test/workflow-offline-acceptance.test.ts backend/test/workflow-offline-restart-process.test.ts` | 2026-12-14：11+1=12 项，通过 |
 | 另五文件基线组 | `script-source-analysis`（17）+ `script-source-story-parts`（55）+ `script-source-story-list-cursor`（6）+ `script-source-production`（22）+ `script-canvas-preparation`（41） | 2026-12-13 核对：141 项，128 通过、13 失败，均在 `script-source-analysis.test.ts` |
 
-## PR #29 / 追踪组合回放
+## 组合回放（A/B/C）
 
-一次性隔离副本，不改对方分支，不使用真实模型/媒体/Langfuse：
+严格使用固定锚点，不按版本改预期，不用最新头替代：
 
 ```bash
 BASE=7a9d735257e7fb1faa35e25406d67ff8564fd01b
-PR=$(git rev-parse origin/Ussik/workflow-replay)  # 本轮 PR head SHA；报告另记实际值
-S29=16763fd67b86b2a2908bfb16f3a4130b64aecaf0
-T28=712ae58bfc99cc12ea8c01f413664bb0b667d92d
-T28_OLD=3691b7e6aabafdde40965e1cd6f0a3d93ebc96fb
+PR=$(git -C "$REPO" rev-parse origin/Ussik/workflow-replay)
+A29=cffe0ab8b651c5e6d0fe50adeb6deed932a1885b
+A28=7d5492c870b3f3a1f4a62340423ad9a491404425
+B29=16763fd67b86b2a2908bfb16f3a4130b64aecaf0
+B28=712ae58bfc99cc12ea8c01f413664bb0b667d92d
+C29=b0aea1cfdc9e89374fe62b0a0e4076a95a5bdbcc
+C28=a67e3dddb80ad245f2bc424e16850984473fee18
+WORK=$(mktemp -d)
 
-# 固定组合：从干净基线一次性叠加完整差异，不用单提交增量
-git archive "$BASE" | tar -x -C "$TMP/pin"
-git -C "$REPO" diff "$BASE" "$PR"   | git -C "$TMP/pin" apply   # 含 scripts/、backend/test/fixtures
-git -C "$REPO" diff "$BASE" "$S29"  | git -C "$TMP/pin" apply   # #29 完整差异
-git -C "$REPO" diff "$BASE" "$T28"  | git -C "$TMP/pin" apply   # #28 完整差异
-cd "$TMP/pin" && npm ci && npm run build:shared
+build_combo() { # $1=dir $2=#29 $3=#28
+  mkdir -p "$1"
+  git archive "$BASE" | tar -x -C "$1"
+  git -C "$REPO" diff "$BASE" "$PR"  | git -C "$1" apply   # #27 完整差异（含 fixtures/断言/JSON）
+  git -C "$REPO" diff "$BASE" "$2"   | git -C "$1" apply   # #29 完整差异
+  git -C "$REPO" diff "$BASE" "$3"   | git -C "$1" apply   # #28 完整差异
+  (cd "$1" && npm ci && npm run build:shared)
+}
 
-# 单进程、单文件串行
+build_combo "$WORK/A" "$A29" "$A28"
+build_combo "$WORK/B" "$B29" "$B28"
+build_combo "$WORK/C" "$C29" "$C28"
+```
+
+基线副本只叠加 `$BASE` 与 `$PR`，不叠加 #29/#28：
+
+```bash
+mkdir -p "$WORK/base27"; git archive "$BASE" | tar -x -C "$WORK/base27"
+git -C "$REPO" diff "$BASE" "$PR" | git -C "$WORK/base27" apply
+(cd "$WORK/base27" && npm ci && npm run build:shared)
+```
+
+每个副本串行运行（单进程、逐文件）：
+
+```bash
+export VIDEO_STUDIO_DATA_DIR="$WORK/db-<combo>"; mkdir -p "$VIDEO_STUDIO_DATA_DIR"
+cd "$WORK/<combo>"
+node --import tsx --test backend/test/workflow-offline-acceptance.test.ts
+node --import tsx --test backend/test/workflow-offline-restart-process.test.ts
 node --import tsx scripts/workflow-replay-gaps.mjs
 node --import tsx scripts/workflow-replay-gaps.mjs --strict
 node --import tsx scripts/workflow-replay-correlation.mjs
 node --import tsx scripts/workflow-replay-correlation.mjs --strict
-cd backend && node --import tsx --test test/operation-correlation.test.ts test/operation-correlation-routes.test.ts test/storyboard-plan-revalidation.test.ts
-
-# 旧 #28 双重计数负对照：同法建第二份，把 T28 换成 T28_OLD
-git archive "$BASE" | tar -x -C "$TMP/old28"
-git -C "$REPO" diff "$BASE" "$PR"       | git -C "$TMP/old28" apply
-git -C "$REPO" diff "$BASE" "$S29"      | git -C "$TMP/old28" apply
-git -C "$REPO" diff "$BASE" "$T28_OLD"  | git -C "$TMP/old28" apply
 ```
 
-| 组合 | 默认测试 | 对照脚本 report | 对照 strict | 追踪 report | 追踪 strict |
+主结果（仅本次实跑）：
+
+| 组合 | default | gaps report | gaps strict | corr report | corr strict |
 | --- | --- | --- | --- | --- | --- |
-| 本 PR #27 单独（产品行为=基线 `7a9d735`） | 12/12 | 32 项：19 pass / 3 fail / 10 missing | 1 | 不支持（模块缺失） | 1 |
-| + 旧分镜 `2dcadd7` | 12/12 | 32 项：29 pass / 3 红 | 1 | 不适用 | — |
-| + 新分镜 `0a9cc75` | 12/12 | 32 项：31 pass / 1 红（合选） | 1 | 不适用 | — |
-| + 新分镜 + 新分镜增量 `16763fd` | 12/12 | 32/32 | 0 | 不适用 | — |
-| + `0a9cc75` + 旧追踪 `9865b81` | 12/12 | 31/32（缺 #29 合选） | 1 | 11/15 | 1 |
-| + `0a9cc75` + 追踪 `c319e48` | 12/12 | 31/32（缺 #29 合选） | 1 | 12/15 | 1 |
-| + `0a9cc75` + 更旧追踪 `3b8c286`（组合为 `2dcadd7+3b8c286`） | 12/12 | 29/32（缺 #29 合选与固定时长） | 1 | 10/15 | 1 |
-| + `0a9cc75` + `16763fd` + 旧 #28 `3691b7e` | 12/12 | 32/32 | 0 | 14/15（双重计数红） | 1 |
-| + `0a9cc75` + `16763fd` + #28 `712ae58` | 12/12 | 32/32 | 0 | 15/15（旧字段语义） | 0 |
-| **本轮固定：`cffe0ab` + `7d5492c`** | 12/12 | 32/32 | 0 | 15/15 | 0 |
-| 对照：`16763fd` + `712ae58`（旧组合，新脚本） | 12/12 | 32/32 | 0 | 12/15（history_facts 迁移红） | 1 |
+| 基线：`BASE` + #27 | 12/12，0 | 32：19 pass / 3 fail / 10 missing，0 | 1 | supported=false，0 | 1 |
+| A：`cffe0ab` + `7d5492c` | 12/12，0 | 32/32，0 | 0 | 15/15，0 | 0 |
+| B：`16763fd` + `712ae58` | 12/12，0 | 32/32，0 | 0 | 12/15，0 | 1 |
+| C：`b0aea1c` + `a67e3dd`（增量试跑） | 见报告 | 见报告 | 见报告 | 见报告 | 见报告 |
+
+历史对照（旧脚本或旧锚点，非本轮主结论；只保留有明确脚本版本与实跑证据的行）：
+
+| 历史组合 | 当时脚本/口径 | 结果 |
+| --- | --- | --- |
+| `2dcadd7` | 当前 32 项脚本 | 29/32，3 红 |
+| `0a9cc75` | 当前 32 项脚本 | 31/32，1 红（合选） |
+| `0a9cc75` + `9865b81` | 当前 15 项 correlation | 11/15 |
+| `0a9cc75` + `c319e48` | 当前 15 项 correlation | 12/15 |
+| `2dcadd7` + `3b8c286` | 当前 15 项 correlation | 10/15 |
+| `16763fd` + `3691b7e` | 当前 15 项 correlation | 14/15（双重计数） |
+
+### 批次边界与未覆盖
+
+- 1A 工具稿提交、1B 取消及迟到回包、九栏单补、Web 画布节点落盘分别属于后续对应批次；本轮不声称已覆盖，也不把合成分支写成应用联通证据。
+- 供应商晚到：`source-recovery-422-real` 用真实 `request-recovery/prepare` 与可控 `analysis_runs` 状态 `running→ready` 做对照，断言拒绝子轮与仍运行的父级分离、派发/尝试数不增；使用确定性回包，不依赖随机延时。
+- 取消：基线公开路由若只能经 #26 的任务台账到达，则留“#26 + #27”具名组合验证；本轮不修改业务、不放松断言。现有 `cancel-control` 仅证明 correlation 插件逻辑，已标 `synthetic-fastify-plugin-only`。
+- “中间坏场”已改为同一临时库内另一项目的真实场次，并断言该项目场次未被改写；不再使用不存在的占位 ID。
 
 差异原因：
 
@@ -296,9 +340,11 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 
 固定清单与反向自测：
 
-- `workflow-replay-correlation.mjs` 从外部 `scripts/workflow-replay-expected.json` 读取 15 个 `expectedChecks`，运行结束用同一 `inventoryDiff` 与实际 `checks[]` ID 比对；`missing`/`duplicates`/`extra` 任一非空，strict 退出非零。删除 `unknown-delivery`、重复 `success-receipt`、添加额外项都已实测退出 1。
-- `negative-controls` 调用与正式检查相同的 `inventoryDiff`、`unknownPolicyOk`、`businessCodeMatches`：缺项、重复、额外项、成功回执混入 `cancel_confirmed`/`unknown_delivery`/`provider_rejected`、错误业务码都必须判错；不是常量自证，也不按已运行集反推应测集。
-- 成功回执使用 `successUnknownPolicy`（允许集 + 必须集）；失败回执使用 `failedUnknownPolicy` 并要求 `request_rejected`、`ai_source_conflict`、`write_not_committed` 同时存在。当前版本实际为 `state=running`、`termination=unknown`、`confirmation=unknown`、`persistence=unknown`（请求被拒、父操作仍在运行、未写入），文档按实跑记录，不写成 `failed`。
+- `workflow-replay-correlation.mjs` 从外部 `scripts/workflow-replay-expected.json` 读取 15 个 `expectedChecks`，运行结束用同一 `inventoryDiff` 与实际 `checks[]` ID 比对；`missing`/`duplicates`/`extra` 任一非空，strict 退出非零。`inventoryDiff` 同时检查外部 expected 自身的重复（`inventoryDiff(['a','a'],['a'])` 返回 `duplicates:['a']`），不会因为同时删预期和漏运行而失真。
+- `negative-controls` 调用与正式检查相同的 `inventoryDiff`、`unknownPolicyOk`、`businessCodeMatches`：删项、重复、外部 expected 重复、额外项、成功回执混入 `cancel_confirmed`/`unknown_delivery`/`provider_rejected`/`ai_output_contract`、当前 unknown 与 history 互换、错误业务码都必须判错；不是常量自证，也不按已运行集反推应测集。
+- 拒绝事实集合 `rejectionFacts` 是 `rejectionHistoryPolicy.allowed` 与 `forbiddenCurrent` 的单一来源；`ai_output_contract` 同时在当前拒绝集合中，成功回执的当前 unknown 或 history 携带它都会判红。
+- 成功回执使用 `successUnknownPolicy`（允许集 + 必须集）；失败回执使用 `rejectionHistoryPolicy` 并要求 `request_rejected`、`ai_source_conflict`、`write_not_committed` 同时存在。view 字段是 `history_facts`，持久列是 `historical_facts`；当前版本实际为 `state=running`、`termination=unknown`、`confirmation=unknown`、`persistence=unknown`，文档按实跑记录，不写成 `failed`。
+- 真实“曾失败后成功”不误伤：`parent-success-commit-409` 的 action 首次 409 为 `unknown` 且 history 含 `commit_rejected`/`canvas_preparation_adoption_blocked`；成功提交后 terminal 为 `succeeded/confirmed/saved`，history 仍保留上述原因，当前 unknown 不携带。
 - 分镜 gaps 侧同样用 `inventoryDiff` 固定 32 项，并实测跳过一个场景、重复场景 ID、额外项都会 strict 非零。
 
 脱敏最小复现：执行上面的 strict 命令；查看 `checks[]`。成功回执仍有 `storyboard_snapshot_unknown` 等 expected unknown，缺少 planning snapshot 与版本/环境关联；这是追踪链缺口，不是验收脚本放宽。

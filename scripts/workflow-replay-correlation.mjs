@@ -66,13 +66,13 @@ const successUnknownPolicy = {
 }
 // 7d5492c moves rejection reasons to the view's history_facts (persisted in the
 // historical_facts column). Current unknown_facts must not carry them.
+const rejectionFacts = ['request_rejected', 'ai_source_conflict', 'write_not_committed', 'cancel_confirmed', 'cancel_unconfirmed',
+  'unknown_delivery', 'provider_rejected', 'canvas_preparation_adoption_blocked', 'commit_rejected', 'ai_output_contract']
 const rejectionHistoryPolicy = {
-  allowed: new Set(['request_rejected', 'ai_source_conflict', 'write_not_committed', 'cancel_confirmed', 'cancel_unconfirmed',
-    'unknown_delivery', 'provider_rejected', 'canvas_preparation_adoption_blocked', 'commit_rejected', 'late_terminal_ignored', 'ai_output_contract']),
+  allowed: new Set([...rejectionFacts, 'late_terminal_ignored']),
   required: ['request_rejected', 'ai_source_conflict', 'write_not_committed'],
 }
-const forbiddenCurrent = new Set(['request_rejected', 'ai_source_conflict', 'write_not_committed', 'cancel_confirmed', 'unknown_delivery',
-  'provider_rejected', 'canvas_preparation_adoption_blocked', 'commit_rejected'])
+const forbiddenCurrent = new Set(rejectionFacts)
 
 async function project(name) {
   return ok('POST', '/api/projects', { name })
@@ -187,9 +187,10 @@ try {
 
   const inventoryMissing = inventoryDiff(expectedChecks, expectedChecks.filter(id => id !== 'unknown-delivery'))
   const inventoryDuplicate = inventoryDiff(expectedChecks, [...expectedChecks, 'unknown-delivery'])
+  const inventoryExpectedDuplicate = inventoryDiff([...expectedChecks, expectedChecks[0]], expectedChecks)
   const inventoryExtra = inventoryDiff(expectedChecks, [...expectedChecks, 'extra-check'])
   const cleanSuccessFacts = [...successUnknownPolicy.required]
-  const pollutedSuccess = ['cancel_confirmed', 'unknown_delivery', 'provider_rejected']
+  const pollutedSuccess = ['cancel_confirmed', 'unknown_delivery', 'provider_rejected', 'ai_output_contract']
     .map(fact => ({ fact, rejected: !unknownPolicyOk([...cleanSuccessFacts, fact], successUnknownPolicy) }))
   const wrongBusinessCode = businessCodeMatches({ statusCode: 422, code: 'ai_source_conflict' },
     { statusCode: 422, code: 'storyboard_production_shot_duration_changed' })
@@ -199,6 +200,11 @@ try {
     missingDetected: inventoryMissing.missing.length === 1 && inventoryMissing.missing[0] === 'unknown-delivery',
     duplicateDetected: inventoryDuplicate.duplicates.includes('unknown-delivery'),
     extraDetected: inventoryExtra.extra.includes('extra-check'),
+    expectedDuplicateDetected: inventoryExpectedDuplicate.duplicates.includes(expectedChecks[0]),
+    currentRejectionRejected: forbiddenFacts(['request_rejected'], forbiddenCurrent).length === 1,
+    historyRejectionAccepted: unknownPolicyOk(['request_rejected', 'ai_source_conflict', 'write_not_committed'], rejectionHistoryPolicy),
+    aiOutputContractCurrentRejected: forbiddenFacts(['ai_output_contract'], forbiddenCurrent).length === 1,
+    successHistoryAiOutputRejected: forbiddenFacts([...cleanSuccessFacts, 'ai_output_contract'], forbiddenCurrent).length === 1,
     doubleNull: sameOperation(undefined, undefined) === false,
     singleNull: sameOperation('op-one', undefined) === false && sameOperation(undefined, 'op-one') === false,
     mismatch: sameOperation('op-one', 'op-two') === false,
@@ -206,8 +212,9 @@ try {
     pollutedUnknownRejected: pollutedSuccess.every(item => item.rejected),
     wrongBusinessCodeRejected: !wrongBusinessCode && rightBusinessCode,
   }
-  record('negative-controls', { missingDetected: true, duplicateDetected: true, extraDetected: true, doubleNull: true, singleNull: true,
-    mismatch: true, cleanUnknownAccepted: true, pollutedUnknownRejected: true, wrongBusinessCodeRejected: true },
+  record('negative-controls', { missingDetected: true, duplicateDetected: true, expectedDuplicateDetected: true, extraDetected: true,
+    currentRejectionRejected: true, historyRejectionAccepted: true, aiOutputContractCurrentRejected: true, successHistoryAiOutputRejected: true,
+    doubleNull: true, singleNull: true, mismatch: true, cleanUnknownAccepted: true, pollutedUnknownRejected: true, wrongBusinessCodeRejected: true },
     { ...negative, pollutedSuccess, ok: Object.values(negative).every(Boolean) })
 
   // Real buildApp integration (not a synthetic Fastify instance): plan -> commit
@@ -325,6 +332,8 @@ try {
     const runningBefore = correlation.reconcileOperationCorrelation(runningParent.id)
     db.prepare("UPDATE analysis_runs SET status='ready' WHERE id=?").run(running.analysisId)
     const runningAfter = correlation.reconcileOperationCorrelation(runningParent.id)
+    const lateDispatchBefore = runningBefore?.model?.dispatch_count, lateDispatchAfter = runningAfter?.model?.dispatch_count
+    const lateAttemptsBefore = runningBefore?.model?.attempt_count, lateAttemptsAfter = runningAfter?.model?.attempt_count
     record('source-recovery-422-real', { rejected: 422, child: 'failed', parentBefore: 'succeeded', parentRestart: 'succeeded', runningBefore: 'running', runningAfter: 'succeeded' },
     { ok: rejected.statusCode === 422 && rejectedRunning.statusCode === 422
         && rejectedBody?.code === 'ai_output_contract' && rejectedRunningBody?.code === 'ai_output_contract'
@@ -333,7 +342,8 @@ try {
         && readyParentView?.terminal?.state === 'succeeded' && forbiddenFacts(readyParentView?.unknown_facts, forbiddenCurrent).length === 0
         && readyMeta?.terminal_state === 'succeeded' && readyRestart?.terminal?.state === 'succeeded'
         && runningBefore?.terminal?.state === 'running' && runningAfter?.terminal?.state === 'succeeded'
-        && runningAfter?.terminal?.business_success === true,
+        && runningAfter?.terminal?.business_success === true
+        && lateDispatchBefore === lateDispatchAfter && lateAttemptsBefore === lateAttemptsAfter,
       rejected: rejected.statusCode, rejectedBodyCode: rejectedBody?.code, rejectedRunning: rejectedRunning.statusCode,
       rejectedRunningBodyCode: rejectedRunningBody?.code,
       child: readyChild?.terminal?.state, childSuccess: readyChild?.terminal?.business_success,
@@ -341,7 +351,8 @@ try {
       parentBefore: readyParentView?.terminal?.state, parentCurrentForbidden: forbiddenFacts(readyParentView?.unknown_facts, forbiddenCurrent),
       parentExport: readyMeta?.terminal_state, parentRestart: readyRestart?.terminal?.state,
       runningBefore: runningBefore?.terminal?.state, runningAfter: runningAfter?.terminal?.state,
-      runningSuccess: runningAfter?.terminal?.business_success })
+      runningSuccess: runningAfter?.terminal?.business_success,
+      lateDispatchBefore, lateDispatchAfter, lateAttemptsBefore, lateAttemptsAfter })
   }
 
 
@@ -470,6 +481,8 @@ try {
       const confirmedResponse = await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature } })
       const confirmed = action()
       const confirmedCurrentForbidden = forbiddenFacts(confirmed?.unknown_facts, forbiddenCurrent)
+      const confirmedHistory = Array.isArray(confirmed?.history_facts) ? confirmed.history_facts : []
+      const confirmedHistoryRetained = ['commit_rejected', 'canvas_preparation_adoption_blocked'].every(fact => confirmedHistory.includes(fact))
       const repeatResponse = await commitApp.inject({ method: 'POST', url: `/api/projects/${commitProject}/script/canvas/commit`, payload: { run_id: commitRunId, signature: commitSignature, fail: '409' } })
       const afterRepeat = action(), parentAfter = correlation.reconcileOperationCorrelation(preparedOp.id)
       const repeatCurrentForbidden = forbiddenFacts(afterRepeat?.unknown_facts, forbiddenCurrent)
@@ -481,12 +494,14 @@ try {
           && blockedCurrentForbidden.length === 0 && parentBlocked?.terminal?.state === 'succeeded'
           && confirmedResponse.statusCode === 200 && confirmed?.terminal?.state === 'succeeded'
           && confirmed?.confirmation === 'confirmed' && confirmed?.persistence === 'saved' && confirmedCurrentForbidden.length === 0
+          && confirmedHistoryRetained
           && repeatResponse.statusCode === 409 && afterRepeat?.terminal?.state === 'succeeded'
           && afterRepeat?.confirmation === 'confirmed' && afterRepeat?.persistence === 'saved'
           && repeatCurrentForbidden.length === 0 && parentAfter?.terminal?.state === 'succeeded',
         blockedStatus: blockedResponse.statusCode, blockedCode: blockedBody?.code, blocked: blocked?.terminal?.state,
         blockedHistory, blockedCurrentForbidden, parentBefore: parentBlocked?.terminal?.state,
         confirmed: confirmed?.terminal?.state, confirmedWrite: confirmed?.persistence, confirmedCurrentForbidden,
+        confirmedHistory, confirmedHistoryRetained,
         repeatStatus: repeatResponse.statusCode, repeat: afterRepeat?.terminal?.state, repeatWrite: afterRepeat?.persistence,
         repeatCurrentForbidden, parentAfter: parentAfter?.terminal?.state })
     } finally { await commitApp.close() }

@@ -212,15 +212,20 @@ test('a new scene with an empty id is created, while a bad middle scene rolls th
   assert.ok(scenes[1].id && scenes[1].id !== first.id && scenes[1].id !== second.id)
   assert.equal(scenes[2].id, second.id)
 
+  const foreignProject = await newProject('中间坏场外部项目')
+  const foreign = await newScene(foreignProject.id, '外部项目真实场次')
   const before = all<{ id: string; heading: string; action: string }>('SELECT id, heading, action FROM script_scenes WHERE project_id=? ORDER BY position', project.id)
+  const foreignBefore = all<{ id: string; heading: string; action: string }>('SELECT id, heading, action FROM script_scenes WHERE project_id=? ORDER BY position', foreignProject.id)
   const rejected = await raw('PUT', `/api/projects/${project.id}/script/commit`, { outline: '', characters: '', scenes: [
     { id: first.id, heading: '被改标题', episode_number: 1, action: '不应写入', duration: 8 },
-    { id: 'scene-from-another-project', heading: '外部场', episode_number: 1, duration: 8 },
+    { id: foreign.id, heading: '外部场', episode_number: 1, duration: 8 },
     { id: second.id, heading: '也不应写入', episode_number: 1, duration: 8 },
   ] })
   assert.notEqual(rejected.statusCode, 200)
   assert.deepEqual(all('SELECT id, heading, action FROM script_scenes WHERE project_id=? ORDER BY position', project.id), before,
     'transaction rollback preserves every existing scene')
+  assert.deepEqual(all('SELECT id, heading, action FROM script_scenes WHERE project_id=? ORDER BY position', foreignProject.id), foreignBefore,
+    'a real scene from another project is not rewritten either')
 })
 
 test('an expired canvas confirmation is rejected before any profile, shot or preparation write', async () => {
