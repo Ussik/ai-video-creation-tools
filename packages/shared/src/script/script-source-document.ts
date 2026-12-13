@@ -63,6 +63,8 @@ export type ScriptSourceStoryListProgress = {
   windows?: Record<string, ScriptSourcePartOutputCheckpoint>
   consumed?: string[]
   stopped?: 'identity' | 'empty'
+  /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
+  new_attempt?: { round: number; input_hash: string; gaps: string[] }
 }
 export type ScriptSourceQualityFinding = {
   kind: 'omission' | 'unsupported' | 'causality'; explanation: string; unit_ids: number[]
@@ -170,6 +172,8 @@ export type ScriptSourceAnalysis = {
       gaps: string[]
       windows: Record<string, ScriptSourcePartOutputCheckpoint>
       stopped?: true
+      /** One explicit, gap-bound new attempt; repeated automatic clicks reuse it. */
+      new_attempt?: { round: number; input_hash: string; gaps: string[] }
     }
     legacy_timeline_result?: unknown
     fact_role_units?: Array<[string, number]>
@@ -220,7 +224,11 @@ export type ScriptSourceAnalysis = {
       /** Whether a continuation can still fill the recorded gap automatically. */
       recovery?: 'available' | 'blocked'
       /** Bounded request estimate; absent means the exact count cannot be determined. */
-      expected_requests?: { min: number; max: number } }
+      expected_requests?: { min: number; max: number }
+      /** Upper bound still owed after this round's hard step budget. */
+      remaining_requests?: number
+      /** Safe, validated excerpts only; unfinished fragments never appear here. */
+      retained_items?: Array<{ label: string; preview: string }> }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

@@ -196,6 +196,26 @@ test('progress structures alone never claim an output truncation', () => {
   assert.equal(progress.pending.find(item => item.key === 'uncertainties:0')?.truncation, undefined)
 })
 
+test('a mixed output-limit checkpoint with a later started marker remains unresolved', () => {
+  const input_hash = 'a'.repeat(64)
+  const state: ScriptSourceAnalysis = { id: 'mixed-limit', source_version: 'v', model_id: 'm', status: 'failed', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, error: null, updated_at: 'now', sections: [{ offset: 0, length: 1, title: '第一集', episode_number: 1,
+      summary: '开场', characters: [], events: [] }],
+    story_work: { input_hash: 'work', tasks: [
+      { key: 'overview', output_candidate: { context_hash: 'overview', checkpoint: { input_hash, output_limit: true,
+        raw: '{"summary":"半句', initial_started: { input_hash, intent_id: 'later-attempt' } } } },
+      { key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash, output_limit: true,
+        raw: '{"timeline":[', initial_started: { input_hash, intent_id: 'later-list' } } } },
+    ] } }
+  const progress = sourceStoryProgress(state)!
+  for (const key of ['overview', 'timeline:0']) {
+    const item = progress.pending.find(pending => pending.key === key)!
+    assert.equal(item.status, 'unknown_response', key)
+    assert.equal(item.truncation, undefined, key)
+  }
+  assert.equal(sourceStoryResume(state)?.action, 'reconcile_request')
+})
+
 test('explicit partial and empty limits expose body, gaps, recovery and bounded estimates', () => {
   const input_hash = 'a'.repeat(64)
   const state: ScriptSourceAnalysis = { id: 'limits', source_version: 'v', model_id: 'm', status: 'failed', phase: 'synthesis',
@@ -218,15 +238,22 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
   const overview = pending.find(item => item.key === 'overview')!
   assert.equal(overview.status, 'truncated')
   assert.deepEqual(overview.truncation, { reason: 'max_output_tokens', body: 'partial', retained_count: 1,
-    gaps: ['结局', '覆盖章节'], recovery: 'available', expected_requests: { min: 2, max: 2 } })
+    gaps: ['结局', '覆盖章节'], recovery: 'available', expected_requests: { min: 2, max: 2 }, remaining_requests: 0,
+    retained_items: [{ label: '全剧摘要', preview: '保留' }] })
   delete state.story_work!.tasks[0]!.overview_progress
   const recoveredOverview = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
   assert.deepEqual(recoveredOverview.truncation, { reason: 'max_output_tokens', body: 'partial', retained_count: 0,
-    gaps: ['未完成的概览字段'], recovery: 'available', expected_requests: { min: 1, max: 4 } })
+    gaps: ['未完成的概览字段'], recovery: 'available', expected_requests: { min: 1, max: 3 }, remaining_requests: 1 })
+  state.story_work!.tasks[0]!.overview_progress = { input_hash, retained: {}, windows: {},
+    gaps: ['全剧摘要', '结局', '覆盖章节', '背景规则设定'] }
+  const fourGaps = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.deepEqual(fourGaps.truncation?.expected_requests, { min: 3, max: 3 })
+  assert.equal(fourGaps.truncation?.remaining_requests, 1)
   const timeline = pending.find(item => item.key === 'timeline:0')!
   assert.equal(timeline.status, 'truncated')
   assert.deepEqual(timeline.truncation, { reason: 'length', body: 'partial', retained_count: 1,
-    gaps: ['第二集'], recovery: 'available', expected_requests: { min: 1, max: 2 } })
+    gaps: ['第二集'], recovery: 'available', expected_requests: { min: 1, max: 2 }, remaining_requests: 0,
+    retained_items: [{ label: '已验条目 1', preview: '已闭合' }] })
   const threads = pending.find(item => item.key === 'threads:0')!
   assert.equal(threads.status, 'truncated')
   assert.deepEqual(threads.truncation, { reason: 'max_output_tokens', body: 'empty', retained_count: 0,
@@ -263,6 +290,9 @@ test('historical missing-body and reasoning-only limits stay blocked without est
   assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
   assert.equal(mixed.pending.find(item => item.key === 'timeline:0')?.truncation?.recovery, 'available')
   assert.equal(sourceStoryResume(state)?.action, 'continue', 'an independent partial gap remains usable')
+  delete state.story_work!.tasks[2]!.output_candidate
+  assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'timeline:0')?.status, 'pending')
+  assert.equal(sourceStoryResume(state)?.action, 'continue', 'an unstarted independent lane is still reachable')
 })
 
 test('a locally reconciled missing-body limit cannot be forced to dispatch', async () => {
@@ -287,6 +317,139 @@ test('a locally reconciled missing-body limit cannot be forced to dispatch', asy
   await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
   assert.equal(overviewCalls, 0, 'forcing continuation after local verification sends nothing')
   assert.deepEqual(overviewTask(state).overview_progress?.windows, {})
+})
+
+test('four overview gaps stop at the existing three-attempt round budget', async () => {
+  const { state, source } = manuscript(4)
+  let calls = 0
+  const targeted: string[] = []
+  const answers: Record<string, unknown> = {
+    summary: { summary: '钟声引发调查。' },
+    ending: { ending: { summary: '众人回家。', section_ids: [3] } },
+    covered_section_ids: { covered_section_ids: [0, 1, 2, 3] },
+  }
+  const generate = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    calls++
+    const field = /仅返回 (\w+)/.exec(prompt)?.[1]
+    if (!field) throw new TextOutputLimitError('{"summary":"残', 'max_output_tokens', { output_tokens: 8192 }, 8192)
+    targeted.push(field)
+    return JSON.stringify(answers[field])
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source),
+    (error: unknown) => (error as { code?: string }).code === 'model_attempts_exhausted')
+  assert.equal(calls, 3, 'the original request and two gap requests consume the three-attempt round')
+  assert.deepEqual(targeted, ['summary', 'ending'])
+  const pending = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.equal(pending.truncation?.body, 'partial')
+  assert.deepEqual(pending.truncation?.gaps, ['覆盖章节', '背景规则设定'])
+  assert.deepEqual(pending.truncation?.expected_requests, { min: 2, max: 2 })
+  assert.equal(pending.truncation?.remaining_requests, 0)
+  assert.deepEqual(pending.truncation?.retained_items?.map(item => item.label), ['全剧摘要', '结局'])
+  assert.equal(sourceStoryResume(state)?.action, 'continue')
+})
+
+test('an explicit recovery round can start a blocked list lane without repeating its settled request', async () => {
+  const { state, source } = manuscript(4)
+  let listCalls = 0, overviewCalls = 0
+  const first = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind === 'overview') { overviewCalls++; return JSON.stringify(reply(part)) }
+    if (part.kind === 'timeline') { listCalls++; throw reasoningLimit() }
+    return JSON.stringify(reply(part))
+  }
+  await assert.rejects(synthesizeSourceStory(state, first, () => {}, signal(), undefined, 1000, source))
+  assert.equal(listCalls, 1)
+  state.story_retry_by_task = true
+  state.automatic_recovery_round = 1
+  listCalls = overviewCalls = 0
+  const story = await synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind === 'overview') { overviewCalls++; return JSON.stringify(reply(part)) }
+    if (part.kind === 'timeline') listCalls++
+    return JSON.stringify(reply(part))
+  }, () => {}, signal(), undefined, 1000, source)
+  assert.equal(overviewCalls, 0, 'an already completed overview is reused')
+  assert.equal(listCalls, 1, 'the explicit round starts one bounded list request')
+  assert.equal(story.timeline.length, 4)
+})
+
+test('an explicit recovery round starts bounded overview gap requests without repeating the original', async () => {
+  const { state, source } = manuscript(4)
+  let originalCalls = 0, targeted = 0
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    originalCalls++; throw reasoningLimit()
+  }, () => {}, signal(), undefined, 1000, source))
+  assert.equal(originalCalls, 1)
+  state.story_retry_by_task = true
+  state.automatic_recovery_round = 1
+  const answers: Record<string, unknown> = {
+    summary: { summary: '钟声引发调查。' },
+    ending: { ending: { summary: '众人回家。', section_ids: [3] } },
+    covered_section_ids: { covered_section_ids: [0, 1, 2, 3] },
+  }
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    assert.match(prompt, /仅返回 /)
+    targeted++
+    const field = /仅返回 (\w+)/.exec(prompt)![1]!
+    return JSON.stringify(answers[field])
+  }, () => {}, signal(), undefined, 1000, source), (error: unknown) => (error as { code?: string }).code === 'model_attempts_exhausted')
+  assert.equal(originalCalls, 1, 'the settled original is never repeated')
+  assert.equal(targeted, 3, 'the explicit round uses the existing three-attempt budget')
+  const task = overviewTask(state)
+  assert.equal(task.overview_progress?.new_attempt?.round, 1)
+  assert.deepEqual(task.overview_progress?.gaps, ['背景规则设定'])
+  // The next explicit click gets a fresh round budget and only the remaining gap.
+  answers.settings = { settings: [{ description: '钟声', section_ids: [0] }] }
+  targeted = 0
+  const story = await synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    targeted++
+    const field = /仅返回 (\w+)/.exec(prompt)![1]!
+    return JSON.stringify(answers[field])
+  }, () => {}, signal(), undefined, 1000, source)
+  assert.equal(targeted, 1)
+  assert.equal(story.summary, '钟声引发调查。')
+  assert.deepEqual(story.ending, { summary: '众人回家。', section_ids: [3] })
+  targeted = 0
+  await synthesizeSourceStory(state, async () => { targeted++; return '{}' }, () => {}, signal(), undefined, 1000, source)
+  assert.equal(targeted, 0, 'a completed story makes no further request')
+})
+
+test('a blocked overview does not freeze independent list lanes', async () => {
+  const { state, source } = manuscript(4)
+  let overviewCalls = 0, timelineCalls = 0, threadCalls = 0, uncertaintyCalls = 0
+  const partialTimeline = '{"timeline":[{"summary":"角色0听见钟声","section_ids":[0],"primary_section_id":0},{"summary":"cut'
+  const generate = async (prompt: string) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind === 'overview') { overviewCalls++; throw reasoningLimit() }
+    if (part.kind === 'timeline') {
+      timelineCalls++
+      if (timelineCalls === 1) throw new TextOutputLimitError(partialTimeline, 'length')
+      return JSON.stringify(reply(part))
+    }
+    if (part.kind === 'threads') { threadCalls++; return JSON.stringify(reply(part)) }
+    if (part.kind === 'uncertainties') { uncertaintyCalls++; return JSON.stringify(reply(part)) }
+    return JSON.stringify(reply(part))
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  assert.equal(overviewCalls, 1)
+  assert.ok(timelineCalls >= 2, 'the independent timeline resumes its bounded gap')
+  assert.ok(threadCalls >= 1)
+  assert.ok(uncertaintyCalls >= 1)
+  for (const key of ['timeline:0', 'threads:0', 'uncertainties:0'])
+    assert.notEqual(state.story_work!.tasks.find(task => task.key === key)!.result, undefined, key)
+  assert.equal(sourceStoryResume(state)?.action, 'blocked')
+  overviewCalls = timelineCalls = threadCalls = uncertaintyCalls = 0
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  assert.equal(overviewCalls, 0, 'the blocked overview never sends again')
+  assert.equal(timelineCalls + threadCalls + uncertaintyCalls, 0, 'completed independent lanes are not repurchased')
 })
 
 test('a retained body keeps verified overview fields while requesting the remaining gap', async () => {

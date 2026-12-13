@@ -35,15 +35,20 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
   const blocked = truncation.recovery === 'blocked' || truncation.recovery === undefined && truncation.body !== 'partial'
   const estimate = truncation.expected_requests
     ? truncation.expected_requests.max === 0 ? '没有需要补读的缺口。'
-      : `预计新增 ${truncation.expected_requests.min === truncation.expected_requests.max
-        ? truncation.expected_requests.min
-        : `${truncation.expected_requests.min}–${truncation.expected_requests.max}`} 次请求（上限 ${truncation.expected_requests.max}）`
+      : `本轮预计最多 ${truncation.expected_requests.max} 次请求${truncation.expected_requests.min < truncation.expected_requests.max
+        ? `（下限 ${truncation.expected_requests.min} 次）` : ''}${truncation.remaining_requests
+        ? `；完成后仍有约 ${truncation.remaining_requests} 次补读需再次继续` : ''}`
     : '预计新增请求次数暂无法确定。'
   return <>
     <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
     <p>{blocked
       ? '不会自动补发；请核对原单或明确开始新的请求。'
       : `可继续补缺；${estimate}`}</p>
+    {!!truncation.retained_items?.length && <List size="xs" spacing={2} className="sd-analysis-retained-items">
+      {truncation.retained_items.map((item, index) => <List.Item key={`${item.label}:${index}`}>
+        <strong>{item.label}：</strong>{item.preview}
+      </List.Item>)}
+    </List>}
   </>
 }
 

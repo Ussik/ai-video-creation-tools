@@ -15,6 +15,7 @@ export async function continueSourceOverview(options: {
   task: Task; checkpoint: ScriptSourcePartOutputCheckpoint; sectionCount: number
   schema: z.ZodObject<Record<Field, z.ZodType>>; prompt: string; signal: AbortSignal
   generate: StructuredGenerator; persist: () => void; blockDispatch: () => Error | undefined
+  authorizedRound?: number
 }) {
   const { task, checkpoint: cp, sectionCount, schema, prompt, signal, generate, persist } = options
   const stop = () => Object.assign(new Error('概览补缺未通过校验，已保留原回答与已核实内容。'), {
@@ -38,8 +39,12 @@ export async function continueSourceOverview(options: {
     cp.truncation && cp.truncation.input_hash !== cp.input_hash) throw stop()
   // The attempt is already consumed and retained. A follow-up is only
   // justified by text that can identify the actual gap; empty or missing
-  // bodies stay blocked instead of buying a speculative paid request.
-  if (!usableSourceStoryBody(cp)) throw noBodyStop()
+  // bodies stay blocked instead of buying a speculative paid request. An
+  // explicit, confirmed recovery round may start a new gap-bound attempt.
+  const authorized = options.authorizedRound !== undefined &&
+    task.overview_progress?.new_attempt?.round !== options.authorizedRound
+  const explicitGapAttempt = !!task.overview_progress?.new_attempt
+  if (!usableSourceStoryBody(cp) && !explicitGapAttempt && !authorized) throw noBodyStop()
   const validIds = (ids: number[]) => new Set(ids).size === ids.length && ids.every(id => id < sectionCount)
   const validField = (field: Field, value: unknown) => {
     const parsed = schema.shape[field].safeParse(value)
@@ -54,7 +59,7 @@ export async function continueSourceOverview(options: {
     return parsed.data
   }
   if (!task.overview_progress) {
-    const { fields, settings } = recoverClosedSourceFields(cp.raw ?? '')
+    const { fields, settings } = usableSourceStoryBody(cp) ? recoverClosedSourceFields(cp.raw ?? '') : { fields: new Map(), settings: [] }
     const retained: Progress['retained'] = {}
     for (const field of keys) {
       const value = validField(field, fields.get(field))
@@ -72,6 +77,19 @@ export async function continueSourceOverview(options: {
     persist()
   }
   const progress = task.overview_progress
+  if (authorized) {
+    progress.new_attempt = { round: options.authorizedRound!, input_hash: cp.input_hash, gaps: [...progress.gaps] }
+    delete progress.stopped
+    for (const field of keys) {
+      const window = progress.windows[field]
+      if (!window || usableSourceStoryBody(window)) continue
+      task.retry_history = [...(task.retry_history || []), {
+        candidate: structuredClone(window), message: '明确授权按缺口新开请求', code: 'source_story_output_limit',
+      }].slice(-8)
+      delete progress.windows[field]
+    }
+    persist()
+  }
   if (progress.input_hash !== cp.input_hash || progress.stopped) throw stop()
   for (const field of keys) {
     signal.throwIfAborted()

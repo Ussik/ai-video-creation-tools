@@ -4,6 +4,7 @@ import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@vi
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
 import { sourceStoryRetainedBody, usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
+import { maxModelStepAttempts } from '@video-studio/shared/script/script-stream-policy'
 export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
@@ -113,6 +114,25 @@ function retainedBodies(task: StoryTask) {
     ...Object.values(task.overview_progress?.windows || {})].flatMap(cp => cp?.truncation?.body ? [cp.truncation.body] : [])
 }
 
+/** Only closed, already validated values may leave the private checkpoint. */
+function truncationRetainedItems(task: StoryTask) {
+  const preview = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim().slice(0, 200) : ''
+  const items: Array<{ label: string; preview: string }> = []
+  const overview = task.key === 'overview' ? task.overview_progress?.retained : undefined
+  if (overview?.summary) items.push({ label: '全剧摘要', preview: preview(overview.summary) })
+  if (overview?.ending) items.push({ label: '结局', preview: preview(overview.ending.summary) })
+  if (overview?.covered_section_ids) items.push({ label: '覆盖章节',
+    preview: `第 ${overview.covered_section_ids.map(id => id + 1).join('、')} 节` })
+  for (const [index, item] of [...(overview?.settings || []), ...(task.overview_progress?.settings_prefix || [])].entries())
+    if (preview(item.description)) items.push({ label: `背景设定 ${index + 1}`, preview: preview(item.description) })
+  for (const [index, item] of (task.list_progress?.items || []).entries()) {
+    const value = item && typeof item === 'object' ? item as Record<string, unknown> : undefined
+    const text = preview(value?.summary || value?.description || value?.setup)
+    if (text) items.push({ label: `已验条目 ${index + 1}`, preview: text })
+  }
+  return items.slice(0, 12)
+}
+
 /** Derive the public truncation summary from the checkpoint that actually
  * carries the output-limit evidence. Progress structures alone never qualify. */
 function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
@@ -124,18 +144,25 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
   const remaining = sectionIds ? sectionIds.slice((task.list_progress?.cursor ?? -1) + 1) : []
   const gaps = overview ? task.overview_progress?.gaps ?? ['未完成的概览字段']
     : sectionIds ? remaining.map(id => state.sections[id]?.title?.trim() || `第 ${id + 1} 节`) : ['剩余章节']
+  const retainedItems = truncationRetainedItems(task)
   const retained_count = task.list_progress?.items.length ??
     (Object.keys(task.overview_progress?.retained || {}).length +
       (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
   const body = sourceStoryRetainedBody(limit)
   const blocked = stopped || !usableSourceStoryBody(limit)
-  const expected_requests = blocked ? { min: 0, max: 0 }
+  const planned = blocked ? undefined
     : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
       max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
       : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
+  const expected_requests = blocked ? { min: 0, max: 0 } : planned ? {
+    min: Math.min(planned.min, maxModelStepAttempts), max: Math.min(planned.max, maxModelStepAttempts),
+  } : undefined
+  const remaining_requests = planned ? Math.max(0, planned.max - maxModelStepAttempts) : undefined
   return { reason: limit?.truncation?.reason, body, retained_count, gaps,
     recovery: blocked ? 'blocked' as const : 'available' as const,
-    ...(expected_requests ? { expected_requests } : {}) }
+    ...(expected_requests ? { expected_requests } : {}),
+    ...(remaining_requests !== undefined ? { remaining_requests } : {}),
+    ...(retainedItems.length ? { retained_items: retainedItems } : {}) }
 }
 
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {
@@ -190,6 +217,10 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     message: prefix + '已达到输出上限。继续会复用已校验内容，只请求缺失部分，可能产生用量。',
   }
   if (truncated.length) {
+    const independent = progress.pending.some(item => /^(timeline|threads|uncertainties):/.test(item.key) &&
+      item.status !== 'truncated' && item.status !== 'unknown_response' && item.execution !== 'blocked')
+    if (independent) return { available: true, action: 'continue',
+      message: prefix + '已阻断的输出上限项保持冻结；继续只处理其他独立可补项，可能产生用量。' }
     const noBody = truncated.some(item => item.truncation?.body !== 'partial')
     return { available: false, action: 'blocked', message: prefix + (noBody
       ? '输出上限没有留下可校验正文，原单、交付结论与用量已保留，不能自动补发；请核对原单或明确开始新的请求。'

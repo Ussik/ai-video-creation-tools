@@ -785,7 +785,8 @@ test('truncation details distinguish retained body, recovery availability and bo
   const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
     story_progress: { completed: 0, total: 3, pending: [
       { key: 'overview', label: '全剧概览与结局', status: 'truncated', truncation: { reason: 'max_output_tokens', body: 'partial',
-        retained_count: 2, gaps: ['结局'], recovery: 'available', expected_requests: { min: 1, max: 1 } } },
+        retained_count: 2, gaps: ['结局'], recovery: 'available', expected_requests: { min: 1, max: 1 }, remaining_requests: 1,
+        retained_items: [{ label: '全剧摘要', preview: '钟声引发调查。' }] } },
       { key: 'timeline:0', label: '事件与因果', scope_label: '批次 1', status: 'truncated',
         truncation: { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['第一集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } },
       { key: 'characters:0', label: '人物与身份', scope_label: '批次 1', status: 'truncated',
@@ -802,7 +803,8 @@ test('truncation details distinguish retained body, recovery availability and bo
     const detail = (key: string) => [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes(key))!
     const overview = detail('全剧概览与结局')
     assert.match(overview.textContent!, /达到输出上限；已保留部分正文，已保留 2 项，待补结局/)
-    assert.match(overview.textContent!, /可继续补缺；预计新增 1 次请求（上限 1）/)
+    assert.match(overview.textContent!, /可继续补缺；本轮预计最多 1 次请求；完成后仍有约 1 次补读需再次继续/)
+    assert.match(overview.textContent!, /全剧摘要：钟声引发调查。/)
     const timeline = detail('事件与因果')
     assert.match(timeline.textContent!, /未保留正文/)
     assert.match(timeline.textContent!, /不会自动补发；请核对原单或明确开始新的请求/)
@@ -815,6 +817,27 @@ test('truncation details distinguish retained body, recovery availability and bo
     const threads = detail('伏笔与回收')
     assert.match(threads.textContent!, /已保存完整回答，待校验/)
     assert.doesNotMatch(threads.textContent!, /输出已截断/)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
+test('a blocked missing-body truncation exposes only an explicit confirmed new attempt', async () => {
+  const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  let starts = 0, payload: unknown
+  const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
+    resume: { available: false, action: 'blocked', message: '输出上限没有留下可校验正文，不能自动补发。' },
+    story_progress: { completed: 0, total: 1, pending: [{ key: 'overview', label: '全剧概览与结局', status: 'truncated',
+      truncation: { reason: 'max_output_tokens', body: 'missing', retained_count: 0, gaps: ['结局'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } }] } }
+  try {
+    await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
+      starting={false} unavailable={false} pollError={false} onStart={value => { starts++; payload = value }} /></MantineProvider>))
+    assert.equal(button('继续分析'), undefined)
+    assert.match(button('查看校验问题').textContent!, /查看校验问题/)
+    await act(() => button('继续未完成项').click())
+    assert.match(container.textContent!, /本次只处理尚未完成的内容/)
+    await act(() => button('确认并继续').click())
+    assert.equal(starts, 1)
+    assert.deepEqual(payload, { reset_extraction_recovery: true })
   } finally { await act(() => root.unmount()); container.remove() }
 })
 

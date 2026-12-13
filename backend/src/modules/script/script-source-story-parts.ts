@@ -994,12 +994,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             // normally claims this step's allowance. Replays are free.
             claimModelAttempt()
           }
+          const authorizedRound = state.story_retry_by_task ? state.automatic_recovery_round ?? 1 : undefined
           const continueOverview = async () => {
             const candidate = saved.output_candidate!
             const result = overviewSchema.parse(await continueSourceOverview({
               task: saved, checkpoint: candidate.checkpoint, sectionCount: state.sections.length,
               schema: overviewSchema, prompt: requestInput(false, candidate).prompt,
-              signal: stepSignal, generate: ledgerGenerate, persist, blockDispatch,
+              signal: stepSignal, generate: ledgerGenerate, persist, blockDispatch, authorizedRound,
             }))
             validateResponse(result, false)
             return result
@@ -1011,13 +1012,27 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             const progress = saved.list_progress ??= { items: [], cursor: -1, replies: [] }
             progress.section_ids ??= [...batch]
             if (progress.stopped === 'identity') throw scopeStop()
-            if (progress.stopped === 'empty') throw emptyStop()
             const held = saved.output_candidate?.checkpoint
-            if (!progress.replies.length && held && !usableSourceStoryBody(held)) {
+            const blockedBody = !!held?.output_limit && !usableSourceStoryBody(held)
+            const authorized = authorizedRound !== undefined && progress.new_attempt?.round !== authorizedRound
+            const explicitGapAttempt = !!progress.new_attempt
+            if (!authorized && (progress.stopped === 'empty' || !explicitGapAttempt && blockedBody && !progress.replies.length)) {
               progress.stopped = 'empty'
               saved.list_progress = progress
               persist()
-              throw noBodyStop()
+              throw blockedBody ? noBodyStop() : emptyStop()
+            }
+            if (authorized) {
+              progress.new_attempt = { round: authorizedRound!, input_hash: held?.input_hash || '', gaps: [] }
+              delete progress.stopped
+              for (const [key, window] of Object.entries(progress.windows || {})) {
+                if (usableSourceStoryBody(window)) continue
+                saved.retry_history = [...(saved.retry_history || []), {
+                  candidate: structuredClone(window), message: '明确授权按缺口新开请求', code: 'source_story_output_limit',
+                }].slice(-8)
+                delete progress.windows![key]
+              }
+              persist()
             }
             const seeded = seed ?? (held?.output_limit && usableSourceStoryBody(held) ? held.raw : undefined)
             if (seeded?.trim() && progress.cursor < 0 && !progress.replies.some(reply => sameIds(reply.section_ids, batch))) progress.replies.push({ section_ids: [...batch], raw: seeded })
@@ -1479,8 +1494,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     }
   }
   const continueAfterFailure = (error: unknown) => {
-    if (storyFailureCode(error) === 'source_request_unknown' || signal.aborted) return false
-    return continueLocalScan(error) || state.analysis_mode === 'extract' && !hasUnknownDelivery()
+    const code = storyFailureCode(error)
+    if (code === 'source_request_unknown' || signal.aborted) return false
+    // A confirmed limit without usable body freezes only that work unit. The
+    // independent timeline/thread/uncertainty lanes read validated source and
+    // may still advance within their own authorization and budget.
+    const isolatedBlock = code === 'source_story_output_limit' || code === 'source_local_model_required'
+    return continueLocalScan(error) || (state.analysis_mode === 'extract' || isolatedBlock) && !hasUnknownDelivery()
   }
   const concurrency = Math.min(4, sourceStoryConcurrency(taskPlanVersion >= 5))
   let extractGap: unknown
