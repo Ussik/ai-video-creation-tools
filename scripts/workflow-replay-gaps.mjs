@@ -25,6 +25,7 @@ const { buildApp } = await import('../backend/src/app.js')
 const { all, db, one, run } = await import('../backend/src/infrastructure/database/db.js')
 const { retainCandidateReview } = await import('../backend/src/modules/generation/candidate-review-evidence.js')
 const { workflowReplayCoverage, workflowReplayStoryboardCandidate } = await import('../backend/test/fixtures/workflow-replay.js')
+const { storyboardBatchFixture, storyboardOutlineFixture, storyboardScopeReviewFixture, withStoryboardDirecting } = await import('../backend/test/helpers/storyboard-directing.js')
 // Capability detection: the known old baseline has no credential module. A
 // module that exists but fails to load is a broken current tree, not legacy.
 const credentialModulePath = fileURLToPath(new URL('../backend/src/modules/storyboard/storyboard-plan-credential.ts', import.meta.url))
@@ -39,12 +40,32 @@ const hasCredentialContract = !!credentialApi
 
 const app = buildApp()
 const calls = []
+let planningFixture = null
+function structuralReply(value, prompt) {
+  const targets = JSON.parse(prompt.split('目标由程序指定：')[1].split('\n')[0])
+  return { repairs: Object.fromEntries(targets.map(({ key, path }) => {
+    let selected = value
+    for (const item of path) selected = selected?.[item]
+    return [key, selected]
+  })) }
+}
 const response = value => Response.json({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] })
 globalThis.fetch = async (_url, init) => {
   const body = JSON.parse(String(init?.body))
   const name = body.response_format?.json_schema?.name
   calls.push(name || 'unknown')
   if (name === 'storyboard_directing_review') return response({ issues: [] })
+  if (name === 'storyboard_outline_review') return response({ issues: [] })
+  if (name === 'storyboard_repair_scope_review') return response(storyboardScopeReviewFixture(String(body.messages?.[0]?.content || body.input || '')))
+  if (name === 'storyboard_scene_plan' || (name && name.endsWith('_structure_repair'))) {
+    if (!planningFixture) throw new Error('planning fixture not set')
+    const outline = withStoryboardDirecting(structuredClone(planningFixture))
+    return response(name.endsWith('_structure_repair') ? structuralReply(outline, String(body.messages?.[0]?.content || body.input || '')) : outline)
+  }
+  if (name === 'storyboard_shot_batch') {
+    if (!planningFixture) throw new Error('planning fixture not set')
+    return response(storyboardBatchFixture(withStoryboardDirecting(structuredClone(planningFixture)), body.response_format?.json_schema))
+  }
   throw new Error(`unexpected provider request: ${name || 'unknown'}`)
 }
 const inject = (method, url, payload) => app.inject({ method, url, ...(payload === undefined ? {} : { payload }) })
@@ -272,6 +293,8 @@ try {
       pass: JSON.stringify(before) !== JSON.stringify(after), details: { sceneId: sceneValue.id } }
   })
 
+  const durationPlanFixture = (sceneValue, duration) => withStoryboardDirecting({ scenes: workflowReplayStoryboardCandidate([{ ...sceneValue, duration }]) })
+
   if (hasCredentialContract) {
     await scenario('target-duration-credential-40', '携原 40 秒规划凭据时正常保存并保留目标', async () => {
       const projectValue = await project('目标时长凭据')
@@ -298,20 +321,35 @@ try {
       const projectValue = await project('目标时长缺凭据')
       const sceneValue = await scene(projectValue.id, '三十秒源场', 30)
       const contextValue = await context(projectValue.id, [sceneValue.id])
+      const targetCandidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 40 }])
+      // Create the real 40-second planning intent first. The commit below omits
+      // its id, so 2dcadd7's server-side target recovery must recover it.
+      const targetEvidence = credentialEvidence(projectValue, contextValue, targetCandidate, 40)
       const candidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 30 }])
-      // Seed legacy review evidence to isolate the commit fallback, no plan credential is passed.
       const evidence = retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate, source: contextValue.signature,
         modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } })
-      const before = stateSnapshot(projectValue.id)
+      const before = stateSnapshot(projectValue.id), dispatchedBefore = dispatchSnapshot()
       const result = await commit(projectValue.id, contextValue, candidate, { review_id: evidence.review_id })
-      const after = stateSnapshot(projectValue.id)
+      const after = stateSnapshot(projectValue.id), dispatchedAfter = dispatchSnapshot()
       const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
       const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
       const shots = all('SELECT duration FROM shots WHERE project_id=? ORDER BY position', projectValue.id)
-      return { expected: '409/422 with explicit missing original target, no 30-second write', actual: { status: result.statusCode,
-        stateStable: JSON.stringify(before) === JSON.stringify(after), targetDuration: parsed?.target_duration, shotDurations: shots.map(item => item.duration),
-        body: summarizeBody(result) },
-        pass: [409, 422].includes(result.statusCode) && JSON.stringify(before) === JSON.stringify(after) && shots.length === 0,
+      const body = summarizeBody(result), detail = body?.detail || '', code = body?.code
+      const recovered = typeof credentialApi.resolveStoryboardPlanningTarget === 'function'
+      const targetSpecific = recovered && result.statusCode === 422 && code === 'ai_output_contract'
+        && /分镜规划总时长必须为 40 秒|原目标|target_duration/.test(detail)
+      return { expected: recovered
+          ? '422 with explicit 40-second target diagnostic, zero acceptance/review/evidence/shot write and zero dispatch'
+          : 'known 4484 baseline may accept 30 seconds; recorded as an explicit red',
+        actual: { status: result.statusCode, code, detail, recovered, targetSpecific, targetCredential: targetEvidence.reviewId,
+          stateStable: JSON.stringify(before) === JSON.stringify(after), targetDuration: parsed?.target_duration,
+          shotDurations: shots.map(item => item.duration), reviewEvidence: after.reviewEvidence.length,
+          dispatchedBefore, dispatchedAfter },
+        pass: recovered
+          ? targetSpecific && JSON.stringify(before) === JSON.stringify(after) && shots.length === 0
+            && after.reviewEvidence.length === before.reviewEvidence.length
+            && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter)
+          : false,
         details: { sceneId: sceneValue.id, sourceSeconds: 30, attemptedSeconds: 30, originalTarget: 40 } }
     })
 
@@ -323,19 +361,57 @@ try {
       const savedEvidence = credentialEvidence(projectValue, contextValue, saved, 40)
       const savedResult = await commit(projectValue.id, contextValue, saved, { review_id: savedEvidence.reviewId })
       if (savedResult.statusCode !== 200) return { expected: 'saved 40s plan', actual: { status: savedResult.statusCode }, pass: false, details: {} }
+      const savedBody = savedResult.json()
+      const savedCheck = await canvasCheck(projectValue.id, [sceneValue.id])
+      const savedPrepared = await canvasCommit(projectValue.id, [sceneValue.id], canvasPayload(savedCheck, savedBody.shots))
+      const savedHandoff = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/canvas`, { scene_ids: [sceneValue.id], shot_ids: savedBody.shots.map(shot => shot.id), mode: 'existing' })
       const before = stateSnapshot(projectValue.id)
-      const previewCandidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 30 }])
-      const preview = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/review`, { signature: contextValue.signature,
-        model_id: model.id, mode: 'update', instructions: '', duration_mode: 'reestimate', document_ids: [], scenes: previewCandidate })
+      planningFixture = withStoryboardDirecting({ scenes: [{ scene_id: sceneValue.id, scene_duration: 40,
+        shots: savedBody.shots.map(shot => ({ shot_id: shot.id, title: shot.title, prompt: shot.prompt, image_prompt: shot.image_prompt,
+          video_prompt: shot.video_prompt, audio_plan: shot.audio_plan, duration: shot.duration, start_state: shot.start_state,
+          end_state: shot.end_state, cut_note: shot.cut_note })) }] })
+      const previewContext = await context(projectValue.id, [sceneValue.id])
+      const planningBody = { signature: previewContext.signature, scene_ids: [sceneValue.id], model_id: model.id, mode: 'update',
+        duration_mode: 'preserve', target_duration: 40, instructions: '', document_ids: [], skill_ids: [] }
+      const planned = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/plan`, planningBody)
+      const preview = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/preview`, planningBody)
       const after = stateSnapshot(projectValue.id)
       const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
       const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
-      return { expected: 'preview/review may add evidence but saved shots and 40s acceptance remain unchanged', actual: { previewStatus: preview.statusCode,
-        savedTarget: parsed?.target_duration, shotsStable: JSON.stringify(before.shots) === JSON.stringify(after.shots),
-        acceptanceStable: JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances) },
-        pass: preview.statusCode === 200 && parsed?.target_duration === 40
+      const previewBody = preview.statusCode === 200 ? preview.json() : null
+      const handoffBody = savedHandoff.statusCode === 200 ? savedHandoff.json() : null
+      return { expected: 'saved 40s plan is production-ready; real plan/preview creates no formal shot/acceptance change',
+        actual: { savedStatus: savedResult.statusCode, preparedStatus: savedPrepared.statusCode, handoffStatus: savedHandoff.statusCode,
+          handoffAcceptance: handoffBody?.plan_acceptance?.status, planStatus: planned.statusCode, planBody: summarizeBody(planned), previewStatus: preview.statusCode,
+          previewBody: summarizeBody(preview), previewScenes: previewBody?.preview?.scenes?.length || 0, savedTarget: parsed?.target_duration,
+          shotsStable: JSON.stringify(before.shots) === JSON.stringify(after.shots),
+          acceptanceStable: JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances) },
+        pass: savedResult.statusCode === 200 && savedHandoff.statusCode === 200 && handoffBody?.plan_acceptance?.status === 'verified'
+          && planned.statusCode === 200 && preview.statusCode === 200 && previewBody?.preview && parsed?.target_duration === 40
           && JSON.stringify(before.shots) === JSON.stringify(after.shots) && JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances),
         details: { sceneId: sceneValue.id } }
+    })
+  }
+
+  for (const duration of [30, 40]) {
+    await scenario(`no-history-legal-${duration}`, `无任何历史目标时合法 ${duration} 秒仍可保存`, async () => {
+      const projectValue = await project(`无历史合法${duration}`)
+      const sceneValue = await scene(projectValue.id, '无历史场次', duration)
+      const contextValue = await context(projectValue.id, [sceneValue.id])
+      const candidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration }])
+      const evidence = retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate, source: contextValue.signature,
+        modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } })
+      const result = await commit(projectValue.id, contextValue, candidate, { review_id: evidence.review_id,
+        })
+      const shots = all('SELECT duration FROM shots WHERE project_id=? ORDER BY position', projectValue.id)
+      const acceptance = tableExists('storyboard_plan_acceptances')
+        ? one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id) : undefined
+      const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
+      return { expected: `200 and ${duration}-second shots without a historical target`, actual: { status: result.statusCode,
+        shotDurations: shots.map(item => item.duration), targetDuration: parsed?.target_duration, body: summarizeBody(result) },
+        pass: result.statusCode === 200 && JSON.stringify(shots.map(item => item.duration)) === JSON.stringify(duration === 30 ? [15, 15] : [20, 20])
+          && (parsed?.target_duration ?? null) === null,
+        details: { sceneId: sceneValue.id, duration } }
     })
   }
 
