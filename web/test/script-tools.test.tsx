@@ -60,6 +60,53 @@ async function openHeaderTool(label: string) {
   await act(() => item.click())
 }
 
+test('episode integrity / show original positions, resolve in place, require explicit review for free prose', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scenes = ['门口', '院子', '里屋'].map((heading, i) => ({
+    heading, location: '', time_of_day: '', characters: '', action: `林舟走进${heading}。`, dialogue: '', narration: '',
+    duration: 10, source_scene_id: i === 0 ? 'old-id' : undefined,
+  }))
+  const content = scenes.map((s, i) => `第${i + 1}场 ${s.heading}\n${s.action}`).join('\n')
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'regenerate', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content }], scenes: [scenes[0]!, scenes[2]!],
+    scene_issues: [{ index: 1, raw: { ...scenes[1], heading: ' ', source_scene_id: null }, problems: [{ field: 'heading', message: '标题不能为空' }] }] }
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const confirmations: (boolean | undefined)[] = []
+  function render(draft: Candidate) {
+    state = draft
+    root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+      onChange={render} onSave={value => confirmations.push(value)} onClose={() => {}} /></MantineProvider>)
+  }
+  try {
+    await act(() => render(state))
+    assert.equal(button('确认保存').disabled, true)
+    assert.match(container.textContent!, /第 2 场 · 标题不能为空/)
+    await act(() => button('查看分场').click())
+    assert.deepEqual(Array.from(container.querySelectorAll('.sd-scene-number'), n => n.textContent), ['01', '02', '03'])
+    assert.match(container.querySelector('pre')!.textContent!, /林舟走进院子/)
+    await act(() => button('编辑').click())
+    const heading = container.querySelector('.sd-scene:nth-child(2) input')!
+    await act(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(heading, '院子')
+      heading.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await act(() => button('补全此场').click())
+    assert.deepEqual(state.scenes.map(s => s.heading), ['门口', '院子', '里屋'])
+    assert.deepEqual(state.scenes.map(s => s.source_scene_id), ['old-id', undefined, undefined])
+    assert.match(container.textContent!, /3 场 · 新增 2 场 · 30 秒/)
+    await act(() => button('确认保存').click())
+    await act(() => render({ ...state, artifacts: [{ ...state.artifacts[0]!, content: '连续手改正文' }] }))
+    await act(() => button('已核对分场，确认保存').click())
+    assert.deepEqual(confirmations, [false, true])
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+  }
+})
+
 test('partial task restores progress and proposed decisions, resumes the same scope, then enables unified save', async t => {
   let pending: ScriptToolDraft | null = revisionDraft(), submitted: any, commits = 0
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
@@ -1399,13 +1446,15 @@ test('reopening a cached episode redesign preserves scene identity through norma
   const pending: ScriptToolDraft = { ...draft, kind: 'create', summary: '重新设计第一集', documents: [{ ...draft.documents[0], ...source, version: 'source-version', original_content: source.content, content: '新的第一集完整正文' }],
     workflow: { stage: 'episode', scope: 'episode', episode_number: 1, operation: 'regenerate', artifacts: [{ artifact_type: 'episode_script', title: source.title, content: '新的第一集完整正文' }],
       scenes: [{ source_scene_id: 'saved-scene-1', heading: '车站', location: '车站', time_of_day: '日', characters: '林晚', action: '追上列车', dialogue: '请等等我', narration: '', duration: 8 }] } }
-  window.localStorage.setItem(`script-director-draft:${project.id}`, JSON.stringify({ tool_draft: pending, workflow: pending.workflow, artifacts: toolDraftArtifacts(pending), scenes: toolDraftScenes(pending), outline: project.script.outline, characters: project.script.characters }))
+  const localScenes = toolDraftScenes(pending).map(scene => ({ ...scene, dialogue: '尚未提交的手改对白' }))
+  window.localStorage.setItem(`script-director-draft:${project.id}`, JSON.stringify({ tool_draft: pending, workflow: pending.workflow, artifacts: toolDraftArtifacts(pending), scenes: localScenes, outline: project.script.outline, characters: project.script.characters }))
   t.mock.method(globalThis, 'fetch', async (url: unknown) => String(url).endsWith('/tools-state') ? Response.json({ draft: pending, decisions: [] }) : Response.json({ conversations: [] }))
   const view = await mount(project, true)
   try {
     const restored = JSON.parse(window.localStorage.getItem(`script-director-draft:${project.id}`)!)
     assert.equal(restored.workflow.operation, 'regenerate')
     assert.equal(restored.scenes[0].source_scene_id, 'saved-scene-1')
+    assert.equal(restored.scenes[0].dialogue, '尚未提交的手改对白')
     const edited = editedToolDraft(pending, restored.artifacts, restored.scenes.map((scene: any) => ({ ...scene, dialogue: '手动调整对白' })))
     assert.equal(edited.input.scenes![0].source_scene_id, 'saved-scene-1')
     assert.equal(edited.input.scenes![0].dialogue, '手动调整对白')

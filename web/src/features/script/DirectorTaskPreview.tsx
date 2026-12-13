@@ -11,7 +11,7 @@ export default function DirectorTaskPreview({ activity, onClose }: { activity?: 
   const preview = activity?.artifact_preview
   const documents = preview?.artifacts.map((artifact, index) => ({ key: `artifact:${index}`, ...artifact })) || []
   const entries = [...documents.map(document => ({ value: document.key, label: document.title })),
-    ...(preview?.scenes.length ? [{ value: 'scenes', label: `分场信息 · ${preview.scenes.length} 场` }] : [])]
+    ...(preview?.scenes.length || preview?.scene_issues?.length ? [{ value: 'scenes', label: `分场信息 · ${preview.scenes.length + (preview.scene_issues?.length || 0)} 场` }] : [])]
   const active = entries.some(entry => entry.value === selection) ? selection : entries[0]?.value
   const document = documents.find(item => item.key === active)
   return <Modal opened={Boolean(preview)} onClose={onClose} title={activity?.label || '任务成果'} size="xl" centered zIndex={450} className="sd-draft-resolution-modal">
@@ -22,7 +22,7 @@ export default function DirectorTaskPreview({ activity, onClose }: { activity?: 
       <Text size="xs" c="dimmed">候选成果 · 只读预览</Text>
       <ScrollArea.Autosize className="sd-candidate-preview-scroll" mah="min(60vh, calc(90dvh - 250px))" type="auto" offsetScrollbars>
         {document ? <div className="sd-document-page"><Text component="h2" fw={600} size="lg" mb="md">{document.title}</Text><DirectorDocumentBody text={document.content} title={document.title} /></div>
-          : active === 'scenes' && preview ? <DirectorSceneList scenes={preview.scenes} /> : <Text size="sm" c="dimmed">当前步骤暂无可预览正文。</Text>}
+          : active === 'scenes' && preview ? <DirectorSceneList issues={preview.scene_issues} scenes={preview.scenes} /> : <Text size="sm" c="dimmed">当前步骤暂无可预览正文。</Text>}
       </ScrollArea.Autosize>
       <Group justify="flex-end"><Button variant="default" onClick={onClose}>关闭预览</Button></Group>
     </Stack>

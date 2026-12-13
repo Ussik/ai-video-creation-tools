@@ -63,8 +63,8 @@ export function normalizeWorkflowRequest<T extends z.infer<typeof workflowReques
 export const workflowRequest = workflowRequestFields.superRefine(validateScope).transform(normalizeWorkflowRequest)
 
 export const workflowScene = z.object({
-  source_scene_id: z.string().min(1).max(160).optional()
-    .describe('仅重新设计已保存分集时使用：已有场次填写读取到的原场次ID，新场次省略；保留全部已有场次，不能复用或捏造ID'),
+  source_scene_id: z.string().min(1).max(160).nullish().transform(id => id ?? undefined)
+    .describe('重新设计时已有场次填写读取到的原场次ID，新场次填 null 或省略。保留全部已有场次，不能复用或捏造ID'),
   heading: z.string().trim().min(1).max(120),
   location: z.string().max(500).default(''), time_of_day: z.string().max(120).default(''),
   characters: z.string().max(2000).default(''), action: z.string().max(10000).default(''),
@@ -72,6 +72,32 @@ export const workflowScene = z.object({
   duration: z.number().int().min(1).max(maxScriptSceneDuration)
     .describe('本场完整剧情的估计表演时长，单位为秒，1至600的整数；按完整对白、旁白、动作与必要停顿估计，不是镜头秒数，不按固定字速或机械均分'),
 })
+
+// Only the server adds these diagnostics. Keep them out of model request schemas.
+const sceneIssues = z.array(z.object({
+  index: z.number().int().nonnegative(), raw: z.unknown(), problems: z.array(z.object({
+    field: z.string(), message: z.string(),
+  })).min(1),
+})).min(1).max(100).optional()
+
+const episodeSceneItems = z.array(z.unknown()).max(100)
+const generatedScene = workflowScene.strict()
+
+export function parseEpisodeScenes(items: unknown[]) {
+  const scenes: z.infer<typeof workflowScene>[] = []
+  const issues: NonNullable<z.infer<typeof sceneIssues>> = []
+  episodeSceneItems.parse(items).forEach((raw, index) => {
+    const parsed = generatedScene.safeParse(raw)
+    if (parsed.success) scenes.push(parsed.data)
+    else issues.push({ index, raw, problems: parsed.error.issues.map(issue => {
+      const field = issue.path.join('.')
+      const message = field === 'heading' ? '标题须为 1 至 120 个字符'
+        : field === 'duration' ? `时长须为 1 至 ${maxScriptSceneDuration} 的整数秒` : issue.message
+      return { field, message }
+    }) })
+  })
+  return { scenes, ...(issues.length ? { scene_issues: issues } : {}) }
+}
 
 export const scriptSceneDurationRepairInstructions = '候选来源 scene:N:duration 是该场完整表演的估计秒数，content 为纯整数；' +
   '需要修正估时时，只将该来源精确替换为1至600的整数数字，不附加单位或说明。结合该场完整对白、旁白、动作、反应与停顿估计，不使用固定字速。' +
@@ -103,7 +129,15 @@ export const workflowDraftInput = workflowRequestFields.extend({
     (!draft.artifact_types && !types.includes(allowed[0] as typeof types[number]))) {
     ctx.addIssue({ code: 'custom', message: '草稿文档与当前创作阶段不一致', path: ['artifacts'] })
   }
-  if (draft.stage === 'episode' && !draft.scenes.length) {
+  const issues = (draft as { scene_issues?: z.infer<typeof sceneIssues> }).scene_issues
+  if (issues) {
+    const total = draft.scenes.length + issues.length
+    if (draft.stage !== 'episode' || total > 100 || issues.some(issue => issue.index >= total)
+      || new Set(issues.map(issue => issue.index)).size !== issues.length) {
+      ctx.addIssue({ code: 'custom', message: '分场错误记录与原始位置不符', path: ['scene_issues'] })
+    }
+  }
+  if (draft.stage === 'episode' && !draft.scenes.length && !issues) {
     ctx.addIssue({ code: 'custom', message: '分集正文缺少对应分场，请保留正文并补齐 scenes', path: ['scenes'] })
   } else if (draft.stage !== 'episode' && draft.scenes.length) {
     ctx.addIssue({ code: 'custom', message: '当前项目资料阶段不应包含分场剧本，scenes 必须为空数组', path: ['scenes'] })
@@ -112,7 +146,8 @@ export const workflowDraftInput = workflowRequestFields.extend({
     ctx.addIssue({ code: 'custom', message: '只有分集正文可关联已有场次', path: ['scenes'] })
   }
 })
-export const workflowDraftSchema = workflowDraftInput.transform(normalizeWorkflowRequest)
+export const workflowCandidateInput = workflowDraftInput.safeExtend({ scene_issues: sceneIssues })
+export const workflowDraftSchema = workflowCandidateInput.transform(normalizeWorkflowRequest)
 export type WorkflowDraft = z.infer<typeof workflowDraftSchema>
 
 // Validate the declared task contract. Historical drafts without one retain
@@ -147,7 +182,7 @@ export const workflowGenerationDraftInput = workflowDraftInput.superRefine((draf
   if (missing.length) ctx.addIssue({ code: 'custom', message: `当前阶段缺少完整文档：${missing.map(type => scriptArtifactLabels[type]).join('、')}`, path: ['artifacts'] })
   if (draft.artifacts.some(item => !expected.includes(item.artifact_type))) ctx.addIssue({ code: 'custom', message: '草稿超出本次约定的任务成果范围', path: ['artifacts'] })
 })
-export const workflowGenerationDraftSchema = workflowGenerationDraftInput.transform(normalizeWorkflowRequest)
+export const workflowGenerationDraftSchema = workflowGenerationDraftInput.safeExtend({ scene_issues: sceneIssues }).transform(normalizeWorkflowRequest)
 
 /** Content standards also guide generation authorized through ordinary chat.
  * They describe deliverables without authorizing a new draft or bypassing discussion. */
@@ -216,7 +251,9 @@ export function workflowInstructions(request: z.infer<typeof workflowRequest>, p
 }
 
 export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflowRequest>): WorkflowDraft | null {
-  const result = parseStructuredOutput(raw, workflowEnvelope)
+  const result = request.stage === 'episode'
+    ? parseStructuredOutput(raw, episodeCandidateEnvelope)
+    : parseStructuredOutput(raw, workflowEnvelope)
   if (!result) return null
   const parsed = workflowGenerationDraftSchema.safeParse({ ...request, ...result })
   if (!parsed.success) return null
@@ -224,6 +261,8 @@ export function parseWorkflowDraft(raw: string, request: z.infer<typeof workflow
 }
 
 export const workflowEnvelope = z.object({ artifacts: z.array(workflowArtifact).min(1).max(maxStageArtifacts), scenes: z.array(workflowScene).max(100).default([]) }).strict()
+const episodeCandidateEnvelope = workflowEnvelope.extend({ scenes: episodeSceneItems, scene_issues: sceneIssues })
+  .transform(value => value.scene_issues ? value : { artifacts: value.artifacts, ...parseEpisodeScenes(value.scenes) })
 
 export function workflowDraftFieldInstructions(stage: WorkflowStage, artifactTypes: readonly string[] = stageTypes[stage]): string {
   return '最外层必须是包含 artifacts 和 scenes 两个数组的完整对象，不能只返回单份文档、单个场次或场次数组。' +
@@ -262,6 +301,7 @@ export function workflowStageDraftInput(stage: WorkflowStage, artifactTypes: Ret
 
 export function workflowReply(draft: WorkflowDraft): string {
   const scope = draft.stage === 'episode' ? `第 ${draft.episode_number} 集` : workflowLabels[draft.stage]
+  if (draft.scene_issues?.length) return `${scope}正文与分场已保留。第 ${draft.scene_issues.map(issue => issue.index + 1).join('、')} 场有误，补全后才能保存。`
   return `${scope}草稿已生成：${draft.artifacts.length} 份文档${draft.scenes.length ? `，${draft.scenes.length} 场、${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒` : ''}。请检查下方预览，确认后保存并继续下一阶段。`
 }
 

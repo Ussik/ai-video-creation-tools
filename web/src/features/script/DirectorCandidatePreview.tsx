@@ -41,7 +41,7 @@ export default function DirectorCandidatePreview({ projectId, resolution, opened
   const documents = visible ? [...visible.draft.artifacts.map((artifact, index) => ({ key: `artifact:${index}`, title: artifact.title, content: artifact.content })),
     ...(visible.source_update ? [{ key: 'source-update', title: '拟修订的有效稿', content: visible.source_update.content }] : [])] : []
   const entries = [...documents.map(document => ({ value: document.key, label: document.title })),
-    ...(visible?.draft.scenes.length ? [{ value: 'scenes', label: `分场信息 · ${visible.draft.scenes.length} 场` }] : [])]
+    ...(visible?.draft.scenes.length || visible?.draft.scene_issues?.length ? [{ value: 'scenes', label: `分场信息 · ${visible.draft.scenes.length + (visible.draft.scene_issues?.length || 0)} 场` }] : [])]
   const active = entries.some(entry => entry.value === selection) ? selection : entries[0]?.value
   const document = documents.find(item => item.key === active)
   const refresh = async () => {
@@ -58,10 +58,10 @@ export default function DirectorCandidatePreview({ projectId, resolution, opened
       {visible && <>
         <Select label="选择候选文档" data={entries} value={active || null} onChange={value => setSelection(value || '')} allowDeselect={false}
           comboboxProps={{ withinPortal: true, zIndex: 500 }} />
-        <Text size="xs" c="dimmed">{visible.draft.artifacts.length} 份候选文档{visible.draft.scenes.length ? ` · ${visible.draft.scenes.length} 场` : ''} · 只读预览</Text>
+        <Text size="xs" c="dimmed">{visible.draft.artifacts.length} 份候选文档{visible.draft.scenes.length || visible.draft.scene_issues?.length ? ` · ${visible.draft.scenes.length + (visible.draft.scene_issues?.length || 0)} 场` : ''} · 只读预览</Text>
         <ScrollArea.Autosize className="sd-candidate-preview-scroll" mah="min(60vh, calc(90dvh - 250px))" type="auto" offsetScrollbars>
           {document ? <div className="sd-document-page"><Text component="h2" fw={600} size="lg" mb="md">{document.title}</Text><DirectorDocumentBody text={document.content} title={document.title} /></div>
-            : active === 'scenes' ? <DirectorSceneList scenes={visible.draft.scenes} /> : <Text size="sm" c="dimmed">当前候选稿暂无正文。</Text>}
+            : active === 'scenes' ? <DirectorSceneList issues={visible.draft.scene_issues} scenes={visible.draft.scenes} /> : <Text size="sm" c="dimmed">当前候选稿暂无正文。</Text>}
         </ScrollArea.Autosize>
       </>}
       <Group justify="space-between" gap="xs"><Button variant="subtle" size="sm" loading={refreshing} disabled={loading} onClick={() => void refresh()}>刷新候选状态</Button><Button variant="default" onClick={onClose}>关闭预览</Button></Group>

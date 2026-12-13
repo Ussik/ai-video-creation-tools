@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, test } from 'node:test'
+import { after, test, type TestContext } from 'node:test'
 import { scriptArtifactLabels, scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
 import { draftCompletenessFixtureResponse } from './fixtures/script-draft-completeness.js'
 
@@ -39,12 +39,186 @@ async function fixture(auto = false) {
   const formal = () => ({
     script: all('SELECT * FROM scripts WHERE project_id=?', project.id),
     documents: all('SELECT * FROM script_artifacts WHERE project_id=? ORDER BY position', project.id),
-    scenes: all('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', project.id),
+    scenes: all<{ id: string; heading: string; dialogue: string; episode_number: number }>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', project.id),
     source: all('SELECT * FROM script_source_documents WHERE project_id=?', project.id),
     revisions: all('SELECT * FROM script_source_revisions WHERE project_id=?', project.id),
   })
-  return { project, model, formal }
+  return { project, model, formal, director: `/api/projects/${project.id}/script/director` }
 }
+
+const threeScenes = ['门口', '院子', '里屋'].map((heading, i) => ({
+  ...scene, heading, action: `林舟走进${heading}。`, duration: 10, dialogue: `林舟：“第${i + 1}把钥匙。”`, narration: '',
+}))
+const episodeBody = threeScenes.map((s, i) => `第${i + 1}场 ${s.heading}\n${s.action}\n${s.dialogue}`).join('\n')
+async function preview(f: Awaited<ReturnType<typeof fixture>>, useTools: boolean, operation = 'generate', episode = 1) {
+  return api('POST', `/api/projects/${f.project.id}/script/director/chat`, {
+    model_id: f.model.id, mode: 'script', use_tools: useTools,
+    workflow: { stage: 'episode', operation, scope: 'episode', episode_number: episode, intent: 'stage_design', artifact_types: ['episode_script'] },
+    messages: [{ role: 'user', text: `生成第${episode}集完整剧本及对应分场，先给我预览。` }],
+  })
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>
+function mockScenes(t: TestContext, scenes: unknown[], content = episodeBody, title = artifacts[0]!.title) {
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(String(url), /episode-scenes-fixture\.invalid/)
+    return Response.json({ output_text: JSON.stringify({ artifacts: [{ ...artifacts[0], content, title }], scenes }) })
+  })
+}
+function legacyDraft(scenes = threeScenes, content = episodeBody) {
+  return { stage: 'episode', episode_number: 1, source_version: null, artifacts: [{ ...artifacts[0], content }], scenes }
+}
+async function adopt(f: Fixture, result: any, status: number, confirmed = false) {
+  const tool = result.tool_draft, before = f.formal()
+  const payload = { ...(tool ? { version: tool.version, approved: true } : result.draft),
+    ...(confirmed ? { scene_coverage_confirmed: true } : {}) }
+  const response = await app.inject({ method: tool ? 'POST' : 'PUT',
+    url: tool ? `${f.director}/tool-drafts/${tool.id}/commit` : `${f.director}/draft`, payload })
+  assert.equal(response.statusCode, status, response.body)
+  if (status !== 200) assert.deepEqual(f.formal(), before)
+  return response.json()
+}
+for (const useTools of [false, true]) for (const bad of [null, { heading: '  ' }, { duration: 0 }]) {
+  test(`episode integrity / tools=${useTools} / ${JSON.stringify(bad)}`, async t => {
+    const f = await fixture(), before = f.formal()
+    const scenes = threeScenes.map((s, i) => ({ ...s, ...(bad ? i === 1 ? bad : {} : { source_scene_id: null }) }))
+    mockScenes(t, scenes)
+    const result = await preview(f, useTools)
+    const draft = useTools ? result.tool_draft.workflow : result.draft
+    assert.deepEqual(draft.scenes.map((s: typeof scene) => s.heading), bad ? ['门口', '里屋'] : ['门口', '院子', '里屋'])
+    assert.deepEqual(f.formal(), before)
+    if (!useTools) assert.ok(draft.episode_version)
+    if (bad) {
+      assert.equal(draft.scene_issues.length, 1)
+      assert.equal(draft.scene_issues[0].index, 1)
+      assert.deepEqual(draft.scene_issues[0].raw, scenes[1])
+      assert.equal(draft.scene_issues[0].problems[0].field, Object.keys(bad)[0])
+      assert.match((await adopt(f, result, 422, true)).detail, /第 2 场/)
+      const corrected = threeScenes.map((s, index) => index === 1 ? { ...s, dialogue: '手动修订的对白' } : s)
+      if (useTools) {
+        const tool = result.tool_draft
+        const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, {
+          version: tool.version, documents: tool.documents.map(({ id, content }: any) => ({ id, content })), scenes: corrected })
+        assert.equal(edited.workflow.scene_issues, undefined)
+        await adopt(f, result, 409)
+        result.tool_draft = edited
+      } else {
+        delete draft.scene_issues
+        await adopt(f, result, 409, true)
+        draft.scenes = corrected
+      }
+    }
+    await adopt(f, result, 200, !!bad)
+    const written = f.formal().scenes
+    assert.deepEqual(written.map(s => s.heading), threeScenes.map(s => s.heading))
+    assert.equal(new Set(written.map(s => s.id)).size, 3)
+    if (bad) assert.equal(written[1]!.dialogue, '手动修订的对白')
+    await adopt(f, result, 409)
+  })
+}
+
+test('episode integrity / legacy ID omissions create once and cannot overwrite an occupied episode or delete its tail', async () => {
+  const f = await fixture()
+  await adopt(f, { draft: legacyDraft() }, 200)
+  assert.equal(f.formal().scenes.length, 3)
+  await adopt(f, { draft: legacyDraft([scene], artifacts[0]!.content) }, 409, true)
+})
+
+test('episode integrity / the ordinary draft version belongs to one new episode and leaves the previous one intact', async t => {
+  const f = await fixture()
+  await adopt(f, { draft: legacyDraft() }, 200)
+  const before = f.formal()
+  mockScenes(t, threeScenes.map(s => ({ ...s, source_scene_id: null })), episodeBody, '第2集')
+  const result = await preview(f, false, 'generate', 2)
+  await adopt(f, { draft: { ...result.draft, episode_number: 3 } }, 409, true)
+  await adopt(f, result, 200)
+  const after = f.formal()
+  assert.deepEqual(after.documents.slice(0, before.documents.length), before.documents)
+  assert.deepEqual(after.scenes.filter(s => s.episode_number === 1), before.scenes)
+  assert.equal(after.scenes.filter(s => s.episode_number === 2).length, 3)
+  assert.equal(new Set(after.scenes.map(s => s.id)).size, 6)
+})
+
+for (const conflict of ['none', 'document', 'scene'] as const) {
+  test(`episode integrity / redesign keeps existing ID and two new null slots / conflict=${conflict}`, async t => {
+    const f = await fixture()
+    await adopt(f, { draft: legacyDraft([scene], artifacts[0]!.content) }, 200, true)
+    const original = f.formal().scenes[0]!.id
+    mockScenes(t, threeScenes.map((s, i) => ({ ...s, source_scene_id: i ? null : original })))
+    const result = await preview(f, true, 'regenerate')
+    const workflow = result.tool_draft.workflow
+    assert.deepEqual(workflow.scenes.map((s: any) => s.source_scene_id), [original, undefined, undefined])
+    if (conflict === 'document') db.prepare("UPDATE script_artifacts SET content='另一页面新正文' WHERE project_id=? AND episode_number=1").run(f.project.id)
+    if (conflict === 'scene') db.prepare("UPDATE script_scenes SET action='另一页面新动作' WHERE id=?").run(original)
+    if (conflict !== 'none') return void await adopt(f, result, 409)
+    await adopt(f, result, 200)
+    const written = f.formal().scenes
+    assert.equal(written[0]!.id, original)
+    assert.deepEqual(written.map(s => s.heading), threeScenes.map(s => s.heading))
+    assert.equal(new Set(written.map(s => s.id)).size, 3)
+    await adopt(f, result, 409)
+  })
+}
+
+test('episode integrity / omitted old identity fails and explicit deletion invalidates a pending redesign', async t => {
+  const f = await fixture()
+  await adopt(f, { draft: legacyDraft() }, 200)
+  const saved = f.formal().scenes
+  const scenes = threeScenes.map((s, i) => ({ ...s, source_scene_id: saved[i]!.id }))
+  mockScenes(t, scenes)
+  const result = await preview(f, true, 'regenerate')
+  const tool = result.tool_draft
+  const { validateWorkflowScenes } = await import('../src/modules/script/script-document-tools.js')
+  const missing = scenes.map((s, i) => i === 1 ? { ...s, source_scene_id: undefined } : s)
+  assert.throws(() => validateWorkflowScenes({ scenes: saved as any }, { ...tool.workflow, scenes: missing }),
+    { code: 'episode_scene_identity_missing' })
+  for (const edited of [missing, scenes.slice(0, 2)]) {
+    const rejected = await app.inject({ method: 'PUT', url: `${f.director}/tool-drafts/${tool.id}`,
+      payload: { version: tool.version, documents: tool.documents.map(({ id, content }: any) => ({ id, content })), scenes: edited } })
+    assert.equal(rejected.statusCode, 422, rejected.body)
+  }
+  const deletion = await app.inject({ method: 'DELETE', url: `/api/script-scenes/${saved[1]!.id}` })
+  assert.equal(deletion.statusCode, 200, deletion.body)
+  await adopt(f, result, 409, true)
+  assert.deepEqual(f.formal().scenes.map(s => s.id), [saved[0]!.id, saved[2]!.id])
+})
+
+test('episode integrity / edited tool document is checked again before writing', async t => {
+  const f = await fixture()
+  mockScenes(t, threeScenes)
+  const { tool_draft: tool } = await preview(f, true)
+  const edited = await api('PUT', `${f.director}/tool-drafts/${tool.id}`, {
+    version: tool.version, documents: [{ id: tool.documents[0].id, content: episodeBody.split('第3场')[0] }] })
+  await adopt(f, { tool_draft: edited }, 422, true)
+})
+
+test('episode integrity / shared dialogue does not hide swapped actions, literal null and natural language are valid', async () => {
+  const f = await fixture()
+  const scenes = threeScenes.map(s => ({ ...s, dialogue: '林舟：“走吧。”' }))
+  const content = scenes.map((s, i) => `【第${i + 1}场】${s.heading} source_scene_id:null\n第一场雨下起来了。\n${s.action}\n${s.dialogue}`).join('\n')
+  const swapped = scenes.map((s, i) => ({ ...s, action: scenes[2 - i]!.action }))
+  await adopt(f, { draft: legacyDraft(swapped, content) }, 422, true)
+  await adopt(f, { draft: legacyDraft(scenes, content) }, 200)
+})
+
+test('episode integrity / even an explicit review cannot waive a missing or swapped scene', async () => {
+  const f = await fixture()
+  await adopt(f, { draft: legacyDraft(threeScenes.slice(0, 1)) }, 422, true)
+  await adopt(f, { draft: legacyDraft([...threeScenes].reverse()) }, 422, true)
+  await adopt(f, { draft: legacyDraft(threeScenes, episodeBody.replace('门口\n', '门口 场次ID=foreign\n')) }, 422, true)
+  const draft = legacyDraft(threeScenes, '手改的连续正文，没有分场标记。')
+  await adopt(f, { draft }, 422)
+  await adopt(f, { draft }, 200, true)
+})
+
+for (const conflict of ['document', 'scene']) test(`episode integrity / ordinary preview cannot overwrite concurrent ${conflict}`, async t => {
+  const f = await fixture()
+  mockScenes(t, threeScenes)
+  const result = await preview(f, false)
+  await adopt(f, { draft: legacyDraft() }, 200)
+  if (conflict === 'document') db.prepare('DELETE FROM script_scenes WHERE project_id=?').run(f.project.id)
+  else db.prepare('DELETE FROM script_artifacts WHERE project_id=? AND episode_number=1').run(f.project.id)
+  await adopt(f, result, 409)
+})
 
 test('one episode envelope carries the script and its scenes, and a missing scene list stops', { timeout: 30000 }, async t => {
   for (const auto of [false, true]) for (const explicitContract of [false, true]) for (const useTools of [true, false]) for (const omitted of auto ? [true] : [false, true]) {

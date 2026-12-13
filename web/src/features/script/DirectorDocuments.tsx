@@ -11,12 +11,14 @@ import type { WorkflowArtifact, WorkflowRequest, WorkflowScene } from './script-
 import type { ScriptToolDraft } from './script-tools'
 import { documentChangePreview, editedToolDraft } from './script-tools'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
+import { episodeSceneCoverage, type EpisodeSceneIssue } from '@video-studio/shared/script/episode-scene-coverage'
 import type { RevisionTask } from '@video-studio/shared/script/script-revision-types'
 import type { ResourceChange } from '@video-studio/shared/script/script-resource-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
 import DirectorResourceDraft from './DirectorResourceDraft'
 
 type DirectorDraft = {
+  scene_issues?: EpisodeSceneIssue[]
   source_update?: ScriptSourceUpdate
   workflow?: WorkflowRequest; generation_options?: ScriptGenerationOptions
   tool_draft?: ScriptToolDraft
@@ -29,17 +31,54 @@ export function DirectorDocumentBody({ text, title }: { text: string; title?: st
   return <CanvasTextPreview text={textDocumentText(document)} document={document} />
 }
 
-export function DirectorSceneList({ scenes, onChange, disabled = false }: {
-  scenes: WorkflowScene[]; onChange?: (index: number, scene: WorkflowScene) => void; disabled?: boolean
+function SceneProblem({ issue, onResolve, disabled }: {
+  issue: EpisodeSceneIssue; onResolve?: (scene: WorkflowScene) => void; disabled: boolean
 }) {
-  return <div className="sd-scene-list">{scenes.map((scene, index) => <WorkspaceDisclosure className="sd-scene" key={index} initiallyOpen={index === 0 ? true : undefined} label={<><span className="sd-scene-number">{String(index + 1).padStart(2, '0')}</span><span><strong>{scene.heading || scene.location || '未命名场次'}</strong><small>{[scene.location, scene.time_of_day, scene.characters].filter(Boolean).join(' · ')}</small></span><em>{scene.duration} 秒</em><ChevronDown size={14} /></>}>
+  const raw = issue.raw as Partial<WorkflowScene> | null
+  const [heading, setHeading] = useState(typeof raw?.heading === 'string' ? raw.heading : '')
+  const [duration, setDuration] = useState<number | string>(typeof raw?.duration === 'number' ? raw.duration : '')
+  const canEdit = raw && onResolve && issue.problems.every(p => ['heading', 'duration'].includes(p.field))
+  const valid = heading.trim().length > 0 && heading.trim().length <= 120 && Number.isInteger(duration)
+    && Number(duration) > 0 && Number(duration) <= maxScriptSceneDuration
+  return <WorkspaceDisclosure className="sd-scene" initiallyOpen label={<>
+    <span className="sd-scene-number">{String(issue.index + 1).padStart(2, '0')}</span>
+    <span><strong>{issue.problems.map(p => p.message).join('，')}</strong></span><CircleAlert size={14} />
+  </>}>
+    <div className="sd-scene-content">
+      <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(issue.raw, null, 2)}</pre>
+      {canEdit && <div className="sd-scene-fields">
+        <TextInput label="场次标题" value={heading} disabled={disabled} onChange={event => setHeading(event.currentTarget.value)} />
+        <NumberInput label="时长（秒）" value={duration} disabled={disabled} min={1} max={maxScriptSceneDuration} onChange={setDuration} />
+        <Button leftSection={<CheckCircle2 size={14} />} disabled={disabled || !valid} onClick={() => onResolve({
+          location: '', time_of_day: '', characters: '', action: '', dialogue: '', narration: '', ...raw,
+          source_scene_id: raw.source_scene_id ?? undefined, heading: heading.trim(), duration: Number(duration),
+        })}>补全此场</Button>
+      </div>}
+    </div>
+  </WorkspaceDisclosure>
+}
+
+export function DirectorSceneList({ scenes, issues = [], redesign, onChange, onResolve, disabled = false }: {
+  scenes: WorkflowScene[]; issues?: EpisodeSceneIssue[]; redesign?: boolean; disabled?: boolean
+  onChange?: (index: number, scene: WorkflowScene) => void
+  onResolve?: (issue: EpisodeSceneIssue, index: number, scene: WorkflowScene) => void
+}) {
+  const errors = new Map(issues.map(issue => [issue.index, issue]))
+  let next = 0
+  return <div className="sd-scene-list">{Array.from({ length: scenes.length + issues.length }, (_, slot) => {
+    const issue = errors.get(slot), index = next
+    if (issue) return <SceneProblem key={slot} issue={issue} disabled={disabled}
+      onResolve={onResolve ? scene => onResolve(issue, index, scene) : undefined} />
+    const scene = scenes[next++]!
+    return <WorkspaceDisclosure className="sd-scene" key={slot} initiallyOpen={slot === 0 ? true : undefined} label={<><span className="sd-scene-number">{String(slot + 1).padStart(2, '0')}</span><span><strong>{scene.heading || scene.location || '未命名场次'}</strong><small>{[scene.location, scene.time_of_day, scene.characters].filter(Boolean).join(' · ')}</small></span><em>{redesign && !scene.source_scene_id && '新增 · '}{scene.duration} 秒</em><ChevronDown size={14} /></>}>
 
     <div className="sd-scene-content">{onChange ? <>
-      <div className="sd-scene-fields">{(['heading', 'location', 'time_of_day', 'characters'] as const).map((key, fieldIndex) => <label key={key}>{['场次标题', '地点', '时间', '人物'][fieldIndex]}<TextInput aria-label={`第${index + 1}场${['标题', '地点', '时间', '人物'][fieldIndex]}`} value={scene[key]} disabled={disabled} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}
-      <label>时长（秒）<NumberInput  min={1} max={maxScriptSceneDuration} value={scene.duration} disabled={disabled} aria-label={`第${index + 1}场时长`} onChange={value => onChange(index, { ...scene, duration: Math.max(1, Math.min(maxScriptSceneDuration, Number(value) || 1)) })} clampBehavior="none" /></label></div>
-      {(['action', 'dialogue', 'narration'] as const).map((key, fieldIndex) => <label key={key}>{['画面与动作', '对白', '旁白'][fieldIndex]}<Textarea value={scene[key]} disabled={disabled} aria-label={`第${index + 1}场${['动作', '对白', '旁白'][fieldIndex]}`} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}
+      <div className="sd-scene-fields">{(['heading', 'location', 'time_of_day', 'characters'] as const).map((key, fieldIndex) => <label key={key}>{['场次标题', '地点', '时间', '人物'][fieldIndex]}<TextInput aria-label={`第${slot + 1}场${['标题', '地点', '时间', '人物'][fieldIndex]}`} value={scene[key]} disabled={disabled} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}
+      <label>时长（秒）<NumberInput  min={1} max={maxScriptSceneDuration} value={scene.duration} disabled={disabled} aria-label={`第${slot + 1}场时长`} onChange={value => onChange(index, { ...scene, duration: Math.max(1, Math.min(maxScriptSceneDuration, Number(value) || 1)) })} clampBehavior="none" /></label></div>
+      {(['action', 'dialogue', 'narration'] as const).map((key, fieldIndex) => <label key={key}>{['画面与动作', '对白', '旁白'][fieldIndex]}<Textarea value={scene[key]} disabled={disabled} aria-label={`第${slot + 1}场${['动作', '对白', '旁白'][fieldIndex]}`} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}
     </> : <>{(['action', 'dialogue', 'narration'] as const).filter(key => scene[key]?.trim()).map(key => <div className={`sd-scene-passage is-${key}`} key={key}><small>{{ action: '画面与动作', dialogue: '对白', narration: '旁白' }[key]}</small><DirectorDocumentBody text={scene[key]} /></div>)}</>}</div>
-  </WorkspaceDisclosure>)}</div>
+  </WorkspaceDisclosure>
+  })}</div>
 }
 
 export function RevisionProgress({ task, working = false }: { task: RevisionTask; working?: boolean }) {
@@ -69,7 +108,7 @@ export function RevisionProgress({ task, working = false }: { task: RevisionTask
 
 export default function DirectorDraftReview({ draft, busy, saving, saved, onChange, onClose, onSave, onDiscard, onContinue, profileNames = {}, sceneNames = {} }: {
   draft: DirectorDraft; busy: boolean; saving: boolean; saved: boolean
-  onChange: (draft: DirectorDraft) => void; onClose: () => void; onSave: () => void
+  onChange: (draft: DirectorDraft) => void; onClose: () => void; onSave: (confirmed?: boolean) => void
   onDiscard?: () => void
   onContinue?: () => void
   profileNames?: Record<string, string>; sceneNames?: Record<string, string>
@@ -83,7 +122,18 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
   ]
   const documents = [...(draft.source_update ? [{ key: 'source-revision', title: '文稿修订 · 当前有效稿', content: draft.source_update.content }] : []), ...stageDocuments]
   const resources = draft.resource_changes || draft.tool_draft?.resource_changes || []
-  const entries = [...documents.map(document => ({ value: document.key, label: document.title })), ...resources.map((change, index) => ({ value: `resource:${index}`, label: change.title })), ...(draft.scenes.length ? [{ value: 'scene-list', label: `分场信息 · ${draft.scenes.length} 场` }] : [])]
+  const issues = draft.scene_issues ?? draft.tool_draft?.workflow?.scene_issues
+  const total = draft.scenes.length + (issues?.length || 0)
+  const redesign = draft.workflow?.stage === 'episode' && draft.workflow.operation === 'regenerate'
+  const added = redesign ? draft.scenes.filter(scene => !scene.source_scene_id).length : 0
+  const coverage = draft.workflow?.stage === 'episode' ? episodeSceneCoverage(
+    draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || '', draft.scenes, issues) : undefined
+  const resolveScene = (issue: EpisodeSceneIssue, index: number, scene: WorkflowScene) => {
+    const scenes = [...draft.scenes]
+    scenes.splice(index, 0, { ...scene, episode_number: draft.workflow?.episode_number })
+    onChange({ ...draft, scenes, scene_issues: issues?.filter(item => item.index !== issue.index) })
+  }
+  const entries = [...documents.map(document => ({ value: document.key, label: document.title })), ...resources.map((change, index) => ({ value: `resource:${index}`, label: change.title })), ...(total ? [{ value: 'scene-list', label: `分场信息 · ${total} 场` }] : [])]
   const activeKey = entries.some(entry => entry.value === selection) ? selection : entries[0]?.value || ''
   const activeDocument = documents.find(document => document.key === activeKey)
   const title = draft.tool_draft?.kind === 'resource' ? '视觉设定与分镜草稿' : draft.tool_draft?.kind === 'patch' ? '文档修订草稿' : draft.workflow ? draft.workflow.stage === 'episode' ? `第 ${draft.workflow.episode_number} 集草稿` : workflowLabels[draft.workflow.stage] : '创作草稿'
@@ -103,17 +153,20 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
     <div className="sd-document-toolbar"><Select className="sd-document-select" aria-label="选择草稿文档" value={activeKey || null} data={entries} allowDeselect={false} rightSection={<ChevronDown size={14} />} comboboxProps={{ withinPortal: true, zIndex: 400 }} onChange={value => value && setSelection(value)} />
       <div className="sd-view-switch" role="group" aria-label="草稿展示方式"><UnstyledButton type="button" aria-pressed={!editing} onClick={() => setEditing(false)}>阅读</UnstyledButton><UnstyledButton type="button" aria-pressed={editing} disabled={busy || saved} onClick={() => setEditing(true)}><PenLine size={12} />编辑</UnstyledButton></div>
     </div>
-    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{draft.scenes.length ? ` · ${draft.scenes.length} 场 · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒` : ''}</span><span>{editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
+    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}</span><span>{editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
     <div className="script-director-preview-scroll" key={`${activeKey}:${editing}`}>
+    {!saved && coverage?.message && <p className="sd-revision-attention" role="alert">{coverage.message}
+      {activeKey !== 'scene-list' && total > 0 && <Button variant="subtle" size="compact-sm" rightSection={<ChevronRight size={14} />} onClick={() => setSelection('scene-list')}>查看分场</Button>}
+    </p>}
     {draft.tool_draft && <p className="sd-draft-summary">{draft.tool_draft.summary}</p>}
     {draft.source_update && <p className="sd-draft-summary">{saved ? '文稿修订已保存，后续创作读取当前有效稿。' : '确认保存将同时更新当前有效稿和本阶段文档；后续创作使用修订后的文稿。'}上传原稿保留，可在文稿预览中查看。</p>}
     {progressTask && <RevisionProgress task={progressTask} working={busy && !saving} />}
     {dirty && <p className="sd-revision-note">正文或分场已手动调整，请继续任务核对当前版本后再保存。</p>}
     {!!draft.tool_draft?.impacts?.length && <WorkspaceDisclosure className="sd-draft-impacts" label={<>关联内容需核对 · {draft.tool_draft.impacts.length} 项</>}><p>以下是依赖关系或文本匹配线索。本次只保存草稿中的修改，其他内容需进一步核对。</p>{draft.tool_draft.impacts.map(item => <div key={`${item.kind}:${item.id}`}><strong>{item.title}</strong><span>{item.explanation}</span></div>)}</WorkspaceDisclosure>}
       {activeResource ? <DirectorResourceDraft change={activeResource} editing={editing} disabled={busy || saved} profileNames={profileNames} sceneNames={sceneNames}
-        onChange={change => onChange({ ...draft, resource_changes: resources.map((item, index) => index === resourceIndex ? change : item) })} /> : activeKey === 'scene-list' ? <DirectorSceneList scenes={draft.scenes} disabled={busy || saved} onChange={editing ? (index, scene) => onChange({ ...draft, scenes: draft.scenes.map((item, itemIndex) => itemIndex === index ? scene : item) }) : undefined} />
+        onChange={change => onChange({ ...draft, resource_changes: resources.map((item, index) => index === resourceIndex ? change : item) })} /> : activeKey === 'scene-list' ? <DirectorSceneList scenes={draft.scenes} issues={issues} redesign={redesign} onResolve={editing ? resolveScene : undefined} disabled={busy || saved} onChange={editing ? (index, scene) => onChange({ ...draft, scenes: draft.scenes.map((item, itemIndex) => itemIndex === index ? scene : item) }) : undefined} />
         : activeDocument && <div className="sd-document-page"><h2>{activeDocument.title}</h2>{diff?.changed && <WorkspaceDisclosure className="sd-change-preview" label={<>查看当前修改前后对比</>}><div className="sd-change-columns"><section><strong>修改前</strong><pre>{diff.before || '（新增内容）'}</pre></section><section><strong>修改后</strong><pre>{diff.after || '（删除内容）'}</pre></section></div></WorkspaceDisclosure>}{original?.original_content && <WorkspaceDisclosure className="sd-original-document" label={<>查看修改前原文</>}><DirectorDocumentBody text={original.original_content} /></WorkspaceDisclosure>}{editing ? <label className="sd-document-edit-label"><span>文档正文</span><Textarea className="sd-document-editor" maxLength={100000} aria-label={`编辑草稿：${activeDocument.title}`} value={activeDocument.content} disabled={busy || saved} onChange={event => updateContent(event.currentTarget.value)} /></label> : <DirectorDocumentBody text={activeDocument.content} title={activeDocument.title} />}{!!original?.replacements.length && <WorkspaceDisclosure className="sd-patch-reasons" label={<>模型修改依据 · {original.replacements.length} 项</>}>{original.replacements.map((edit, index) => <p key={index}>{edit.reason}</p>)}<small>依据对应模型最初提出的修改；上方正文为当前将保存的完整版本。</small></WorkspaceDisclosure>}</div>}
     </div>
-    <div className="script-director-preview-actions">{onDiscard && !saved && <Button type="button" className="sd-document-secondary" disabled={busy} onClick={onDiscard} data-workspace-control="" variant="subtle">放弃草稿</Button>}<Button type="button" className="sd-document-secondary" onClick={onClose} data-workspace-control="" variant="subtle">稍后处理</Button>{onContinue && incomplete && !saved && <Button type="button" className="sd-document-primary" disabled={busy} onClick={onContinue} data-workspace-control="" variant="subtle">继续统一修订<ChevronRight size={14} /></Button>}<Button type="button" className="sd-document-primary" onClick={onSave} disabled={busy || saved || incomplete} data-workspace-control="" variant="subtle">{saving ? <LoaderCircle size={14} className="script-director-spinner" /> : <CheckCircle2 size={14} />}{saved ? '已保存' : '确认保存'}{!saving && !saved && <ChevronRight size={14} />}</Button></div>
+    <div className="script-director-preview-actions">{onDiscard && !saved && <Button type="button" className="sd-document-secondary" disabled={busy} onClick={onDiscard} data-workspace-control="" variant="subtle">放弃草稿</Button>}<Button type="button" className="sd-document-secondary" onClick={onClose} data-workspace-control="" variant="subtle">稍后处理</Button>{onContinue && incomplete && !saved && <Button type="button" className="sd-document-primary" disabled={busy} onClick={onContinue} data-workspace-control="" variant="subtle">继续统一修订<ChevronRight size={14} /></Button>}<Button type="button" className="sd-document-primary" onClick={() => onSave(coverage?.status === 'review')} disabled={busy || saved || incomplete || coverage?.status === 'blocked'} data-workspace-control="" variant="subtle">{saving ? <LoaderCircle size={14} className="script-director-spinner" /> : <CheckCircle2 size={14} />}{saved ? '已保存' : coverage?.status === 'review' ? '已核对分场，确认保存' : '确认保存'}{!saving && !saved && <ChevronRight size={14} />}</Button></div>
   </section>
 }

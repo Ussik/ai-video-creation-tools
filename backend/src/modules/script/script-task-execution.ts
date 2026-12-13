@@ -5,7 +5,7 @@ import { scriptTaskAcceptance, scriptTaskArtifactTypes } from '@video-studio/sha
 import { generateStageDraftWithContinuation, stageContinuationStateSchema, type StageStreamGenerator } from './script-stage-continuation.js'
 import { stageArtifactType } from './script-stage-artifact-repair.js'
 import type { GenerationSteps } from './script-generation-steps.js'
-import { workflowEnvelope, workflowGenerationDraftSchema, workflowScene, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
+import { workflowEnvelope, workflowGenerationDraftSchema, parseEpisodeScenes, workflowStageEnvelope, type WorkflowDraft, type workflowRequest } from './script-workflow.js'
 import { z } from 'zod'
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
 import { generateStructuredOutput, type StructuredGenerator } from '../generation/model-output.js'
@@ -237,17 +237,10 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
     seen.add(parsed.data.artifact_type)
     artifacts.push(parsed.data)
   }
-  const scenes: WorkflowDraft['scenes'] = []
-  if (request.stage === 'episode') {
-    for (const item of value.scenes) {
-      const parsed = workflowScene.safeParse(item)
-      if (!parsed.success) break
-      scenes.push(parsed.data)
-    }
-  }
+  const parsedScenes = parseEpisodeScenes(request.stage === 'episode' ? value.scenes : [])
   const missingLabels: string[] = allowed.filter(type => !seen.has(type)).map(type => scriptArtifactLabels[type])
-  if (request.stage === 'episode' && !scenes.length) missingLabels.push('分场')
-  return { artifacts, scenes, missingLabels }
+  if (request.stage === 'episode' && !value.scenes.length) missingLabels.push('分场')
+  return { artifacts, ...parsedScenes, missingLabels }
 }
 
 function partialStageError(missingLabels: string[]) {
@@ -371,8 +364,15 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       throw error
     }
     const draft = restorePreservedScriptDraft(workflowGenerationDraftSchema.parse({
-      ...options.request, artifacts, scenes: options.request.stage === 'episode' ? split.scenes : [],
+      ...options.request, artifacts, scenes: split.scenes, ...(split.scene_issues ? { scene_issues: split.scene_issues } : {}),
     }), preserved)
+    // Keep the original envelope for retries. Never publish a shortened document
+    // checkpoint that could later be resumed without the unresolved entries.
+    if (draft.scene_issues) {
+      settled = true
+      for (const task of plan) options.onTask?.(task, 'failed', draft, partialStageError(['分场']), { reused, duration_ms: duration })
+      return draft
+    }
     publishDocumentCheckpoints(options, plan, draft.artifacts, draft.scenes, duration)
     options.steps.forget(`work:stage:${options.request.stage}/stage-draft`)
     settled = true

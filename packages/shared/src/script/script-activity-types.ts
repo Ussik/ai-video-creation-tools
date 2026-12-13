@@ -1,8 +1,10 @@
 import type { TextStructuredObservation } from '../models/text-observation.js'
 import type { ScriptRequestUsage, ScriptRequestUsageLimits } from './script-request-usage.js'
 import type { ScriptStage, StageArtifactType } from './script-stage-content.js'
+import type { EpisodeSceneIssue } from './episode-scene-coverage.js'
 
 export type ScriptActivityArtifactPreview = {
+  scene_issues?: EpisodeSceneIssue[]
   stage: ScriptStage; scope?: 'project' | 'episode'; episode_number: number;
   artifacts: Array<{ artifact_type: StageArtifactType; title: string; content: string }>;
   scenes: Array<{ source_scene_id?: string; heading: string; location: string; time_of_day: string; characters: string;

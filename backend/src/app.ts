@@ -79,7 +79,7 @@ import { canvasRecord, defaultCanvas, registerProjectCanvasRoutes } from './modu
 import { registerShotManagementRoutes } from './modules/storyboard/shot-management.js'
 import { registerCanvasNodeProposalRoutes } from './modules/canvas/canvas-node-proposals.js'
 import { registerScriptCanvasRoutes } from './modules/canvas/script-canvas-preparation.js'
-import { workflowRequest, workflowDraftInput, workflowGenerationDraftSchema, workflowEnvelope, normalizeWorkflowRequest, workflowContentInstructions, workflowInstructions, parseWorkflowDraft, workflowReply, workflowProgress, workflowGuidance, workflowLabels, directorStageContext, directorStageInstructions, type DirectorStageContext, type WorkflowDraft } from './modules/script/script-workflow.js'
+import { workflowRequest, workflowCandidateInput, workflowGenerationDraftSchema, workflowEnvelope, normalizeWorkflowRequest, workflowContentInstructions, workflowInstructions, parseWorkflowDraft, workflowReply, workflowProgress, workflowGuidance, workflowLabels, directorStageContext, directorStageInstructions, type DirectorStageContext, type WorkflowDraft } from './modules/script/script-workflow.js'
 import { activeCreatorRequirements, allCreatorRequirements, creatorRequirementsContext, earlierCreatorMessages, earlierCreatorMessageBudget, archivedMessage, archivedMessages, maxRequirementQuote, recordCreatorRequirement, storedCreatorMessage, withdrawCreatorRequirement } from './modules/script/script-creator-requirements.js'
 import { scriptToolGuidance } from './modules/script/script-tool-guidance.js'
 import { draftCompletenessSources, reviewScriptDraftCompleteness, ScriptDraftReviewError, ScriptDraftNeedsResolution } from './modules/script/script-draft-completeness.js'
@@ -125,7 +125,7 @@ import { findingIdentity, rememberFindingResolutions, reconcileFindingResolution
 import { semanticContinuitySchema, semanticContinuityPrompt, parseSemanticContinuity } from './modules/storyboard/continuity-semantics.js'
 import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, type ScriptToolDraft } from './modules/script/script-document-tools.js'
 import { documentHealth, documentReviewSchema } from './modules/script/script-document-review.js'
-import { projectDocuments, documentTools, validateWorkflowScenes } from './modules/script/script-document-tools.js'
+import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, saveWorkflowScenes } from './modules/script/script-document-tools.js'
 import { canRepairEpisodeSceneIdentity, repairEpisodeSceneIdentity } from './modules/script/script-episode-scene-identity.js'
 import { registerModelRoutes } from './modules/models/routes.js'
 import { checkProtocol, validateSettings } from './modules/models/validation.js'
@@ -345,7 +345,9 @@ const scriptDraft = z.object({
   }
 })
 const scriptCommitInput = scriptInput.extend({ artifacts: z.array(scriptArtifactInput).max(40).default([]) }).strict()
-const workflowCommitInput = workflowDraftInput.safeExtend({
+const workflowCommitInput = workflowCandidateInput.safeExtend({
+  episode_version: z.string().min(1).max(160).optional(),
+  scene_coverage_confirmed: z.literal(true).optional(),
   source_version: z.string().min(1).max(160).nullable().optional(),
   source_update: scriptSourceUpdateSchema.optional(),
   task_id: z.string().min(1).max(120).optional(),
@@ -2031,6 +2033,7 @@ async function executeDirectorChatRequest(project: Project, data: DirectorInput,
   if (resolved.reply) return { reply: resolved.reply, stage_context, generation_options: resolved.data.generation_options,
     ...(resolved.settingsChanged ? { project_changed: true } : {}), activity: activity.entries }
   const redesign = await prepareEpisodeRedesign(project, resolved.data, signal)
+  const episodeBase = resolved.data.workflow?.stage === 'episode' && !redesign ? projectScript(project.id) : undefined
   const savedContext = await preparedDirectorContext(project, resolved.data, model, provider, signal, redesign?.episodeNumber)
   await resolveDirectorSkills(project, resolved.data, model, provider, signal, activity, styleSync?.onSkillsSelected, resumeCheckpoint)
   const prompt = buildScriptDirectorChatPrompt(project, resolved.data, { ...resolved, savedContext, redesignEpisode: redesign?.episodeNumber }, activity) + (redesign?.prompt || '')
@@ -2056,7 +2059,8 @@ async function executeDirectorChatRequest(project: Project, data: DirectorInput,
     throw Object.assign(new Error('上传剧本已变化，请重新生成；已有文档未修改'), { statusCode: 409 })
   }
   const result = redesign ? await redesign.finish(generated) : generated.draft
-    ? { ...generated, draft: { ...generated.draft, source_version: sourceVersion } } : generated
+    ? { ...generated, draft: { ...generated.draft, source_version: sourceVersion,
+      ...(episodeBase ? { episode_version: episodeVersion(project.id, episodeBase, generated.draft) } : {}) } } : generated
   activity.finish(generation, 'succeeded', { summary: '模型已返回本轮结果' })
   return { ...result, stage_context, activity: activity.entries, generation_options: resolved.data.generation_options,
     ...('draft' in result && result.draft ? { generation_checkpoint: scriptGenerationProgressCheckpoint(project.id) } : {}),
@@ -2621,9 +2625,9 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
         if (entry) activity.finish(entry, status === 'succeeded' ? 'succeeded' : signal?.aborted ? 'cancelled' : 'failed', {
           ...timing,
           ...(error ? { failure_kind: classifyAiFailure(error).kind } : {}),
-          summary: candidate ? timing?.reused ? '已复用本项成果，可预览并确认保存' : '本项成果已保留，可预览并确认保存' : error instanceof Error ? error.message.slice(0, 3000) : '本项任务未完成，已完成成果仍保留',
+          summary: candidate?.scene_issues?.length ? '分场有误，已保留原项，请先补全分场' : candidate ? timing?.reused ? '已复用本项成果，可预览并确认保存' : '本项成果已保留，可预览并确认保存' : error instanceof Error ? error.message.slice(0, 3000) : '本项任务未完成，已完成成果仍保留',
           ...(candidate ? { artifact_preview: { stage: candidate.stage, scope: candidate.scope, episode_number: candidate.episode_number,
-            artifacts: candidate.artifacts, scenes: candidate.scenes } } : {}),
+            artifacts: candidate.artifacts, scenes: candidate.scenes, scene_issues: candidate.scene_issues } } : {}),
         })
       }
     },
@@ -2650,7 +2654,7 @@ async function directorTextOutput(project: Project, model: Model, provider: Prov
   }
   // Keep source identity, field contracts and scene validation above. A
   // separate model quality verdict must not delay the completed candidate.
-  return JSON.stringify({ artifacts: draft.artifacts, scenes: draft.scenes })
+  return JSON.stringify({ artifacts: draft.artifacts, scenes: draft.scenes, scene_issues: draft.scene_issues })
 }
 
 function validateGeneration(data: z.infer<typeof generationInput>, model: Model, projectId: string): Asset[] {
@@ -3600,8 +3604,8 @@ export function buildApp(): FastifyInstance {
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/commit', async request => {
     const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)
     required<Project>('projects', id)
-    const data = z.object({ version: z.string().min(1), approved: z.literal(true) }).strict().parse(request.body)
-    return commitToolDraft(id, draftId, data.version, () => projectScript(id))
+    const data = z.object({ version: z.string().min(1), approved: z.literal(true), scene_coverage_confirmed: z.literal(true).optional() }).strict().parse(request.body)
+    return commitToolDraft(id, draftId, data.version, () => projectScript(id), undefined, data.scene_coverage_confirmed)
   })
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async request => {
     const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)
@@ -3632,6 +3636,7 @@ export function buildApp(): FastifyInstance {
         }
       }
       data.artifacts = restorePreservedScriptDraft(data, preserved).artifacts
+      validateEpisodeCommit(id, current, data, { episode_version: data.episode_version }, data.scene_coverage_confirmed)
       const timestamp = now()
       const episode = data.stage === 'episode' ? data.episode_number : 0
       const outline = data.artifacts.find(item => item.artifact_type === 'outline')?.content ?? current.outline
@@ -3653,27 +3658,7 @@ export function buildApp(): FastifyInstance {
             artifact.title, artifact.content, (current.artifacts?.length || 0) + index, timestamp, timestamp, episode)
         }
       })
-      if (data.stage === 'episode') {
-        const previous = current.scenes.filter(scene => scene.episode_number === episode)
-        const replacementIds: string[] = []
-        data.scenes.forEach((scene, index) => {
-          const previousScene = previous[index]
-          if (previousScene) {
-            // Keep scene IDs and existing shot/material bindings stable on revision.
-            run(`UPDATE script_scenes SET heading=?, location=?, time_of_day=?, characters=?, action=?,
-              dialogue=?, narration=?, duration=?, updated_at=? WHERE id=?`, scene.heading, scene.location,
-              scene.time_of_day, scene.characters, scene.action, scene.dialogue, scene.narration,
-              scene.duration, timestamp, previousScene.id)
-            replacementIds.push(previousScene.id)
-          } else replacementIds.push(insertScriptScene(id, current.scenes.length + index, { ...scene, episode_number: episode }).id)
-        })
-        for (const scene of previous.slice(data.scenes.length)) run('DELETE FROM script_scenes WHERE id=?', scene.id)
-        const firstPosition = current.scenes.findIndex(scene => scene.episode_number === episode)
-        const ordered = current.scenes.filter(scene => scene.episode_number !== episode).map(scene => scene.id)
-        const laterEpisode = current.scenes.filter(scene => scene.episode_number !== episode).findIndex(scene => scene.episode_number > episode)
-        ordered.splice(firstPosition >= 0 ? firstPosition : laterEpisode >= 0 ? laterEpisode : ordered.length, 0, ...replacementIds)
-        ordered.forEach((sceneId, position) => run('UPDATE script_scenes SET position=? WHERE id=?', position, sceneId))
-      }
+      if (data.stage === 'episode') saveWorkflowScenes(id, data, current, timestamp)
       if (data.source_update) commitScriptSourceUpdate(id, data.source_update)
       if (data.task_id) directorTasks.resolveDraft(id, data.task_id, 'saved')
       touchProject(id)

@@ -1,0 +1,51 @@
+export type EpisodeSceneIssue = {
+  index: number
+  raw: unknown
+  problems: { field: string; message: string }[]
+}
+
+type Scene = { heading: string; action?: string; narration?: string; dialogue?: string; source_scene_id?: string }
+type Coverage = { status: 'complete' | 'blocked' | 'review'; message: string }
+const marker = /^(?:【|\[)?(?:第\s*[零〇一二两三四五六七八九十百\d]+\s*场|场[景次]?\s*[零〇一二两三四五六七八九十百\d]+|\d{1,3}[-－—]\d{1,3}|INT\/EXT|INT|EXT|SCENE\s+\d+)(?=[\s、.．：:｜|】\]*\-—]|$)/i
+const clean = (value = '') => value.normalize('NFKC').replace(/[\s\p{P}]/gu, '').toLowerCase()
+const blocked = (message: string): Coverage => ({ status: 'blocked', message })
+
+/** Match evidence within each numbered paragraph. Free prose and paraphrases
+ * need a reader, and a known missing or swapped scene cannot be approved away. */
+export function episodeSceneCoverage(body: string, scenes: readonly Scene[], issues?: EpisodeSceneIssue[]): Coverage {
+  if (issues?.length) return blocked(issues.map(issue =>
+    `第 ${issue.index + 1} 场 · ${issue.problems.map(p => p.message).join('，')}`).join('。'))
+  if (!scenes.length || !body.trim()) return blocked('请补全分集正文及分场')
+  const sections: { title: string; lines: string[] }[] = []
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[#*\s>]+/, '')
+    if (marker.test(line)) sections.push({ title: line.replace(marker, ''), lines: [] })
+    else sections.at(-1)?.lines.push(line)
+  }
+  if (sections.length && sections.length !== scenes.length) {
+    return blocked(`正文标明 ${sections.length} 场，分场有 ${scenes.length} 场，请补全或修正对应关系`)
+  }
+  const evidence = scenes.map(scene => ({
+    title: clean(scene.heading),
+    passages: [scene.action, scene.dialogue, scene.narration].map(clean).filter(Boolean),
+  }))
+  let uncertain = !sections.length
+  for (const [i, section] of sections.entries()) {
+    const title = clean(section.title), text = clean(section.lines.join('\n'))
+    const id = /(?:source_scene_id|场次ID)["']?\s*[:：=]\s*["']?([\w-]+)/i.exec(section.title)?.[1]
+    if (id && (id.toLowerCase() === 'null' ? undefined : id) !== scenes[i]!.source_scene_id) {
+      return blocked(`第 ${i + 1} 场的原场次标识与正文不符`)
+    }
+    const own = evidence[i]!
+    const titleMatch = !!own.title && (title.includes(own.title) || !!title && own.title.includes(title))
+    const passageMatch = own.passages.length > 0 && own.passages.every(part => text.includes(part))
+    if (evidence.some((other, j) => i !== j && (
+      !!title && title === other.title && title !== own.title ||
+      !passageMatch && other.passages.some(part => part.length >= 4 && text.includes(part) &&
+        !own.passages.some(ownPart => ownPart.includes(part)))
+    ))) return blocked(`第 ${i + 1} 场对应了其他场的标题或正文，请核对顺序`)
+    if (!titleMatch || !passageMatch) uncertain = true
+  }
+  return uncertain ? { status: 'review', message: '无法自动确认正文与分场逐一对应，请核对全部场次' }
+    : { status: 'complete', message: '' }
+}

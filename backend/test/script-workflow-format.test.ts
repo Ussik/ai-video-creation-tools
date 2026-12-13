@@ -6,7 +6,18 @@ import { outputContract } from '../src/modules/generation/model-output.js'
 import { createGenerationSteps } from '../src/modules/script/script-generation-steps.js'
 import { generateStageDraftWithContinuation } from '../src/modules/script/script-stage-continuation.js'
 import { hasRetainedGenerationWork, workflowDocumentContext } from '../src/modules/script/script-workflow-context.js'
-import { workflowEnvelope, workflowInstructions, workflowRequest, workflowStageDraftInput, workflowStageEnvelope } from '../src/modules/script/script-workflow.js'
+import { parseWorkflowDraft, workflowEnvelope, workflowInstructions, workflowRequest, workflowStageDraftInput, workflowStageEnvelope } from '../src/modules/script/script-workflow.js'
+
+test('episode integrity / retain invalid first and last slots through candidate serialization', () => {
+  const request = workflowRequest.parse({ stage: 'episode', episode_number: 1 })
+  const artifacts = [{ artifact_type: 'episode_script', title: '第1集', content: '第1场 门口\n第2场 院子\n第3场 里屋' }]
+  const scenes = [{ heading: null, duration: 10 }, { heading: '院子', duration: 10, source_scene_id: null }, { heading: '里屋', duration: 0 }]
+  const draft = parseWorkflowDraft(JSON.stringify({ artifacts, scenes }), request)
+  assert.deepEqual(draft?.scenes.map(s => s.heading), ['院子'])
+  assert.deepEqual(draft?.scene_issues?.map(issue => [issue.index, issue.raw]), [[0, scenes[0]], [2, scenes[2]]])
+  const roundTrip = parseWorkflowDraft(JSON.stringify({ artifacts, scenes: draft?.scenes, scene_issues: draft?.scene_issues }), request)
+  assert.deepEqual(roundTrip?.scene_issues, draft?.scene_issues)
+})
 
 const request = workflowRequest.parse({ stage: 'props', artifact_types: [...scriptStageArtifacts.props] })
 const prompt = '保留完整剧情。原文中的 type、status 和 artifact_type 是对白，不得改写。'
@@ -86,6 +97,12 @@ test('JSON and function-call episode contracts both require nonempty scene deliv
     assert.equal(properties.scenes.minItems, 1)
     assert.equal(properties.scenes.anyOf, undefined)
     assert.ok((contract.schema.required as string[]).includes('scenes'))
+    assert.equal(properties.scene_issues, undefined)
+    assert.ok(properties.scenes.items.required.includes('source_scene_id'))
+    assert.ok(properties.scenes.items.properties.source_scene_id.anyOf.some((item: any) => item.type === 'null'))
+    const restored = schema.parse({ ...base, scenes: [{ heading: '场一', duration: 10, source_scene_id: null }] })
+    assert.equal(restored.scenes[0]!.source_scene_id, undefined)
+    assert.equal(schema.safeParse({ ...base, scenes: [{ heading: null, duration: 10, source_scene_id: null }] }).success, false)
     for (const fields of [{}, { scenes: [] }, { scenes: null }]) {
       assert.equal(schema.safeParse({ ...base, ...fields }).success, false)
     }

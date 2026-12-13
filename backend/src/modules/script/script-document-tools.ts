@@ -6,9 +6,10 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
 import { scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
+import { episodeSceneCoverage } from '@video-studio/shared/script/episode-scene-coverage'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
 import { all, one, run, db, newId, now, type Project, type ScriptArtifact, type ScriptScene, type Shot } from '../../infrastructure/database/db.js'
-import { workflowGenerationDraftInput, workflowGenerationDraftSchema, workflowContentInstructions, workflowDraftSchema, workflowStageDraftInput, workflowScene, workflowProgress, directorStageContext, type DirectorStageContext, type WorkflowDraft, type WorkflowStage } from './script-workflow.js'
+import { parseEpisodeScenes, workflowGenerationDraftInput, workflowGenerationDraftSchema, workflowContentInstructions, workflowDraftSchema, workflowStageDraftInput, workflowScene, workflowProgress, directorStageContext, type DirectorStageContext, type WorkflowDraft, type WorkflowStage } from './script-workflow.js'
 import { archivedMessage, archivedMessages, activeCreatorRequirements, allCreatorRequirements, maxRequirementQuote, recordCreatorRequirement, withdrawCreatorRequirement } from './script-creator-requirements.js'
 import { batchableReadTools, deferredCallOutput, scriptToolProfile } from './script-tool-profile.js'
 import { replyClassification, replyClassificationVersion, inputFields, interactionQuestions } from './script-reply-classification.js'
@@ -285,8 +286,7 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
   if (!input.documents.length || input.resource_values) problem('文档草稿需要正文，不能混入视觉或分镜对象')
   if (new Set(input.documents.map(item => item.id)).size !== input.documents.length || input.documents.some(item => !draft.documents.some(doc => doc.id === item.id))) problem('只能编辑当前草稿中的文档')
   draft.documents = draft.documents.map(doc => ({ ...doc, content: input.documents.find(item => item.id === doc.id)?.content || doc.content }))
-  if (draft.workflow) draft.workflow = workflowDraftSchema.parse({ ...draft.workflow,
-    artifacts: draft.documents.map(doc => ({ artifact_type: doc.artifact_type, title: doc.title, content: doc.content })), scenes: input.scenes ?? draft.workflow.scenes })
+  if (draft.workflow) draft.workflow = editedWorkflow(draft.workflow, draft.documents, input.scenes)
   else if (input.scenes) {
     if (input.scenes.length !== (draft.scene_changes?.length || 0)) problem('只能编辑本次修订涉及的场次，不能新增或删除场次')
     draft.scene_changes = draft.scene_changes?.map((change, index) => ({ ...change, scene: workflowScene.parse(input.scenes![index]) }))
@@ -308,6 +308,43 @@ export function discardToolDraft(projectId: string, id: string, expected: string
   })()
 }
 function episodeSceneVersion(script: ScriptSnapshot, episode: number) { return version(script.scenes.filter(scene => scene.episode_number === episode)) }
+function editedWorkflow(workflow: WorkflowDraft, documents: ScriptToolDraft['documents'], scenes?: WorkflowDraft['scenes']) {
+  const total = workflow.scenes.length + (workflow.scene_issues?.length || 0)
+  if (workflow.stage === 'episode' && scenes && scenes.length < total) problem('请提交全部分场，不能从草稿中直接删除场次')
+  return workflowDraftSchema.parse({ ...workflow,
+    artifacts: documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
+    ...(scenes ? { scenes, scene_issues: undefined } : {}) })
+}
+
+// Ordinary drafts live on the client. Bind the target and expected number of
+// slots while leaving the author free to edit their text before first save.
+export function episodeVersion(projectId: string, script: ScriptSnapshot, draft: WorkflowDraft) {
+  const episode = draft.episode_number
+  const document = projectDocuments(projectId, script).find(doc => doc.artifact_type === 'episode_script' && doc.episode_number === episode)
+  return version([projectId, episode, document?.version, episodeSceneVersion(script, episode),
+    draft.scenes.length + (draft.scene_issues?.length || 0)])
+}
+
+export function validateEpisodeCommit(projectId: string, current: ScriptSnapshot, draft: WorkflowDraft,
+  expected: { episode_version?: string } | { scene_version: string | undefined }, confirmed?: boolean) {
+  if (draft.stage !== 'episode') return
+  const episode = draft.episode_number
+  if ('scene_version' in expected) {
+    // Tool draft document versions are checked alongside all other documents.
+    if (episodeSceneVersion(current, episode) !== expected.scene_version) problem('本集场次已被修改，请重新生成草稿', 409)
+  } else {
+    if (draft.operation === 'regenerate') problem('分集重新设计须从已预览的版本草稿确认保存')
+    if (current.artifacts?.some(doc => doc.artifact_type === 'episode_script' && doc.episode_number === episode) ||
+        current.scenes.some(scene => scene.episode_number === episode)) problem('本集已有正文或场次，请刷新后选择局部修改或重新设计', 409)
+    if (expected.episode_version && expected.episode_version !== episodeVersion(projectId, current, draft)) {
+      problem('本集版本或分场数量已变化，请重新核对完整草稿', 409)
+    }
+  }
+  const body = draft.artifacts.find(doc => doc.artifact_type === 'episode_script')?.content || ''
+  const coverage = episodeSceneCoverage(body, draft.scenes, draft.scene_issues)
+  if (coverage.status === 'blocked' || (coverage.status === 'review' && !confirmed)) problem(coverage.message)
+  validateWorkflowScenes(current, draft)
+}
 function sceneFields(scene: ScriptScene) { return workflowScene.parse(scene) }
 /** Identity comes from explicit source IDs, never array indexes. Keep every
  * saved scene so storyboard, canvas and material references remain valid. */
@@ -325,6 +362,9 @@ export function validateWorkflowScenes(script: Pick<ScriptSnapshot, 'scenes'>, w
     if (!sources.some(source => source.id === scene.source_scene_id)) problem('只能关联本集已有场次，不能使用其他集或项目的场次ID')
     retained.add(scene.source_scene_id)
   }
+  // An invalid slot may itself be a retained scene. Do not repair identities
+  // against a partial list. Commit requires a complete list and rechecks it.
+  if (workflow.scene_issues?.length) return
   if (sources.some(scene => !retained.has(scene.id))) throw Object.assign(new Error('重新设计必须保留本集全部已有场次，并为每场填写source_scene_id；可改写、调整顺序或补充新场次，不能删除已有场次'),
     { statusCode: 422, code: 'episode_scene_identity_missing' })
 }
@@ -340,7 +380,7 @@ function draftSceneIds(draft: ScriptToolDraft) {
     ? draft.workflow.scenes.flatMap(scene => scene.source_scene_id ? [scene.source_scene_id] : [])
     : draft.scene_changes?.map(change => change.id) || []
 }
-function saveWorkflowScenes(projectId: string, workflow: WorkflowDraft, current: ScriptSnapshot, timestamp: string) {
+export function saveWorkflowScenes(projectId: string, workflow: WorkflowDraft, current: ScriptSnapshot, timestamp: string) {
   const positions = current.scenes.filter(scene => scene.episode_number === workflow.episode_number).map(scene => scene.position).sort((a, b) => a - b)
   const nextPosition = Math.max(-1, ...current.scenes.map(scene => scene.position)) + 1
   for (const [index, scene] of workflow.scenes.entries()) {
@@ -366,7 +406,7 @@ export function toolConversationStage(projectId: string, script: ScriptSnapshot,
   return target ? directorStageContext(script, draft && !action ? { pending: documentStage(target) } : { explicit: documentStage(target) })
     : previous.stage ? previous : directorStageContext(script, { explicit: { stage: 'outline', episode_number: 0 } })
 }
-export function commitToolDraft(projectId: string, id: string, expected: string, script: () => ScriptSnapshot, reviewedDialogueFingerprint?: string): ScriptToolDraft {
+export function commitToolDraft(projectId: string, id: string, expected: string, script: () => ScriptSnapshot, reviewedDialogueFingerprint?: string, sceneCoverageConfirmed?: boolean): ScriptToolDraft {
   return db.transaction(() => {
     const draft = getToolDraft(projectId, id)
     if (!draft || draft.status !== 'pending' || draft.version !== expected) problem('草稿已变化，请重新确认', 409)
@@ -399,8 +439,11 @@ export function commitToolDraft(projectId: string, id: string, expected: string,
       const original = documents.find(item => item.id === doc.id || item.artifact_type === doc.artifact_type && item.episode_number === doc.episode_number)
       if (doc.version ? original?.version !== doc.version : Boolean(original)) problem(`「${doc.title}」已被修改，请重新读取后修订`, 409)
     }
-    if (draft.workflow?.stage === 'episode' && episodeSceneVersion(current, draft.workflow.episode_number) !== draft.scene_version) problem('本集场次已被修改，请重新生成草稿', 409)
-    if (draft.workflow) validateWorkflowScenes(current, draft.workflow)
+    if (draft.workflow?.stage === 'episode') {
+      if (draft.documents.some(doc => doc.episode_number !== draft.workflow!.episode_number)) problem('分集草稿与目标集数不一致')
+      draft.workflow = editedWorkflow(draft.workflow, draft.documents)
+      validateEpisodeCommit(projectId, current, draft.workflow, { scene_version: draft.scene_version }, sceneCoverageConfirmed)
+    }
     for (const change of draft.scene_changes || []) {
       const scene = current.scenes.find(item => item.id === change.id)
       if (!scene || version(scene) !== change.version) problem('本次修订涉及的场次已变化，请重新读取后修订', 409)
@@ -1181,7 +1224,10 @@ export function documentTools(context: ToolsContext) {
           if (context.taskContract && supplied.intent !== undefined && supplied.intent !== context.taskContract.intent) problem('不能改变本轮已约定的创作任务类型')
           if (context.taskContract?.artifact_types && supplied.artifact_types !== undefined &&
             JSON.stringify(supplied.artifact_types) !== JSON.stringify(context.taskContract.artifact_types)) problem('不能改变本轮已约定的任务成果范围')
-          const data = workflowGenerationDraftSchema.parse({ ...supplied, ...context.taskContract }), progress = workflowProgress(context.script())
+          const parsedScenes = supplied.stage === 'episode' && Array.isArray(supplied.scenes) && !supplied.scene_issues
+            ? parseEpisodeScenes(supplied.scenes) : undefined
+          const data = workflowGenerationDraftSchema.parse({ ...supplied, ...parsedScenes, ...context.taskContract })
+          const progress = workflowProgress(context.script())
           if (data.intent === 'source_episode' && !scriptSourceDocument(projectId, false)) problem('原稿单集制作需要已上传原稿')
           const regenerating = context.operation === 'regenerate'
           if (context.operation === 'revise') problem('本轮为局部修订，请使用propose_document_patch')
@@ -1365,7 +1411,7 @@ export function documentTools(context: ToolsContext) {
           }
           if (data.scenes && draft.workflow?.stage !== 'episode') problem('只有分集生成或重新设计草稿可整理完整分场；局部修订用scene_changes保留ID')
           if (data.summary) draft.summary = data.summary
-          if (draft.workflow) draft.workflow = workflowDraftSchema.parse({ ...draft.workflow, artifacts: draft.documents.map(doc => ({ artifact_type: doc.artifact_type, title: doc.title, content: doc.content })), scenes: data.scenes ?? draft.workflow.scenes })
+          if (draft.workflow) draft.workflow = editedWorkflow(draft.workflow, draft.documents, data.scenes)
           if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
             workflowGenerationDraftSchema.parse(draft.workflow)
             validateWorkflowScenes(context.script(), draft.workflow)

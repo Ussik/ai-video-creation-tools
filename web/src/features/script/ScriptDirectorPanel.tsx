@@ -126,6 +126,8 @@ type GeneratedArtifact = {
 
 type GenerationCheckpointReference = { checkpoint_key: string; updated_at: string }
 type GeneratedScript = {
+  episode_version?: string
+  scene_issues?: WorkflowDraft['scene_issues']
   source_version?: string | null
   source_update?: ScriptSourceUpdate
   source_message_id?: string
@@ -334,12 +336,17 @@ function restoreWorkflowDraft(projectId: string, script?: ProjectDetail['script'
     const value = JSON.parse(source) as GeneratedScript
     if (((!value.workflow || !workflowStages.includes(value.workflow.stage)) && !value.tool_draft?.id) || !Array.isArray(value.artifacts) || !Array.isArray(value.scenes)) return null
     if (value.workflow?.stage === 'episode' && (!Number.isInteger(value.workflow.episode_number) || value.workflow.episode_number < 1 || value.workflow.episode_number > 200)) return null
-    if (script && isSavedDirectorWorkflow(value.workflow, script)) {
+    // A saved episode may be the base of a redesign or a concurrent edit.
+    // Keep unsent changes until the server can check the actual draft version.
+    const versionedEpisode = value.workflow?.stage === 'episode' && (value.episode_version || value.tool_draft?.status === 'pending')
+    if (!versionedEpisode && script && isSavedDirectorWorkflow(value.workflow, script)) {
       window.localStorage.removeItem(`script-director-draft:${projectId}`)
       return null
     }
     return {
       ...(value.source_version !== undefined ? { source_version: value.source_version } : {}),
+      episode_version: value.episode_version,
+      scene_issues: value.scene_issues ?? value.tool_draft?.workflow?.scene_issues,
       ...(value.workflow ? { workflow: workflowRequestSnapshot(value.workflow) } : {}),
       ...(value.tool_draft ? { tool_draft: value.tool_draft } : {}),
       ...(value.source_update ? { source_update: value.source_update } : value.tool_draft?.source_update ? { source_update: value.tool_draft.source_update } : {}),
@@ -1880,6 +1887,8 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
   function receiveWorkflowDraft(draft: WorkflowDraft, sourceMessageId?: string, sourceUpdate?: ScriptSourceUpdate, generationCheckpoint?: GenerationCheckpointReference) {
     setGenerated({
       source_version: draft.source_version,
+      episode_version: draft.episode_version,
+      scene_issues: draft.scene_issues,
       ...(generationCheckpoint ? { generation_checkpoint: generationCheckpoint } : {}),
       ...(sourceMessageId ? { source_message_id: sourceMessageId } : {}),
       source_update: sourceUpdate,
@@ -1913,6 +1922,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     const artifacts = toolDraftArtifacts(draft)
     if (draft.status === 'saved' && artifacts.length) setLastSavedArtifactKey(artifactKey(artifacts[0]))
     setGenerated({ tool_draft: draft, source_update: draft.source_update, ...(draft.workflow ? { workflow: draft.workflow } : {}), resource_changes: draft.resource_changes,
+      scene_issues: draft.workflow?.scene_issues,
       outline: artifacts.find(item => item.artifact_type === 'outline')?.content || detail.script.outline,
       characters: artifacts.find(item => item.artifact_type === 'characters')?.content || detail.script.characters,
       artifacts, scenes: toolDraftScenes(draft) })
@@ -2614,7 +2624,8 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     finally { if (mountedRef.current && version === sourceReadVersion.current) setSourceLoading(false) }
   }
 
-  async function saveGenerated() {
+  async function saveGenerated(confirmed?: boolean) {
+    const coverage = confirmed ? { scene_coverage_confirmed: true } : {}
     const brief = messages.find((message) => message.role === 'user')?.text.trim() || idea.trim()
     if (!generated) return
     if (!generated.workflow && !generated.tool_draft && !brief) { setError('请先补充故事想法，再保存完整剧本。'); return }
@@ -2623,7 +2634,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     try {
       if (generated.tool_draft) {
         const draft = (await syncEditedToolDraft())!
-        const saved = await api<ScriptToolDraft>(`/projects/${detail.id}/script/director/tool-drafts/${draft.id}/commit`, json('POST', { version: draft.version, approved: true }))
+        const saved = await api<ScriptToolDraft>(`/projects/${detail.id}/script/director/tool-drafts/${draft.id}/commit`, json('POST', { version: draft.version, approved: true, ...coverage }))
         receiveToolDraft(saved)
         if (saved.source_update) await refreshSavedSource()
         if (saved.workflow?.stage === 'episode') setHandoffEpisode(saved.workflow.episode_number)
@@ -2637,6 +2648,9 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         const saved = await api<ProjectDetail['script']>(`/projects/${detail.id}/script/director/draft`, json('PUT', {
           ...generated.workflow,
           ...(generated.source_version !== undefined ? { source_version: generated.source_version } : {}),
+          episode_version: generated.episode_version,
+          scene_issues: generated.scene_issues?.length ? generated.scene_issues : undefined,
+          ...coverage,
           ...(generated.source_update ? { source_update: generated.source_update } : {}),
           ...(taskPersistence.current && generated.source_message_id ? { task_id: generated.source_message_id } : {}),
           ...(!detail.brief.trim() && brief ? { brief } : {}),
@@ -3236,7 +3250,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     <DirectorCandidatePreview projectId={detail.id} resolution={draftResolution} opened={candidatePreviewOpen && activeFocus === 'all' && !hidden && !minimized}
       onClose={() => setCandidatePreviewOpen(false)} onRefresh={refreshToolState} />
     {liveRevision && <RevisionProgress task={liveRevision} working={working === 'chat'} />}
-    {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={() => void saveGenerated()} onDiscard={() => void discardGenerated()}
+    {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={confirmed => void saveGenerated(confirmed)} onDiscard={() => void discardGenerated()}
       onContinue={generated.tool_draft?.revision_task ? continueRevisionTask : undefined}
       profileNames={Object.fromEntries((detail.visual_profiles || []).map(profile => [profile.id, `${profile.name} · ${profile.variant}`]))} sceneNames={Object.fromEntries(detail.script.scenes.map(scene => [scene.id, scene.heading]))} />}
     {!artifactsOpen && !workflowOpen && <>
