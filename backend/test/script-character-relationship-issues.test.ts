@@ -87,3 +87,23 @@ test('a both-unknown heading may be structure, but an explicit entry with two un
   assert.equal(relationshipEndpointIssues(content, '张三与李四：第2集结盟。').length, 2,
     'a labelled paragraph with two unknown endpoints is not a section title')
 })
+
+test('a heading with two unknown endpoints is the same edge as its bullet, while section titles stay structure', () => {
+  const content = '## 林舟\n返乡记者。'
+  const headingIssues = relationshipEndpointIssues(content, '## 许宁与阿禾\n第1集结盟。')
+  assert.deepEqual(headingIssues.map(issue => issue.category), ['relationship_endpoint_unverified', 'relationship_endpoint_unverified'])
+  assert.deepEqual(headingIssues.map(issue => issue.message.match(/「(.+?)」/)?.[1]), ['许宁', '阿禾'])
+  assert.deepEqual(relationshipEndpointIssues(content, '- 许宁与阿禾：第1集结盟。').map(issue => issue.category),
+    headingIssues.map(issue => issue.category), 'the heading and the bullet describe the same edge')
+  assert.deepEqual(relationshipEndpointIssues(content, '## 人物关系与冲突'), [], 'a named section title is not an edge')
+  assert.deepEqual(relationshipEndpointIssues(content, '## 关系变化'), [])
+})
+
+test('a name containing 和 resolves as a whole, and same-name or empty endpoints stay explicit', () => {
+  const content = '## 阿和\n修复师。\n\n## 林舟\n记者。'
+  assert.deepEqual(relationshipEndpointIssues(content, '## 阿和与林舟\n第1集建立信任。'), [])
+  assert.deepEqual(relationshipEndpointIssues(content, '## 林舟与阿和\n第1集建立信任。'), [])
+  assert.equal(relationshipEndpointIssues(content, '## 林舟与林舟\n自我拉扯。')[0]?.category, 'relationship_endpoint_missing')
+  assert.equal(relationshipEndpointIssues(content, '## 林舟与\n半条关系。')[0]?.category, 'relationship_endpoint_missing')
+  assert.equal(relationshipEndpointIssues(content, '## 与阿和\n半条关系。')[0]?.category, 'relationship_endpoint_missing')
+})

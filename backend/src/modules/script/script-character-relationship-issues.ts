@@ -86,11 +86,12 @@ function chooseSplit(splits: Split[], index: CharacterIndex, headingEntry = fals
   const fallback = [...splits].sort((a, b) => a.rank - b.rank)
     .find(split => !structural.test(split.left) && !structural.test(split.right))
   if (!fallback) return null
-  // Only a heading can be a pure section title such as 「人物关系与冲突」: it has
-  // separators but neither side is an indexed character. An explicit bullet,
-  // table row or labelled paragraph with two unknown endpoints is still an
-  // edge and must be reported, not waved through as structure.
-  if (headingEntry && index.names.length && !index.byKey.has(fallback.left) && !index.byKey.has(fallback.right)) return null
+  // A heading is a pure section title only when one side reads as a section
+  // word (「人物关系与冲突」). A heading that names two unknown endpoints
+  // (「许宁与阿禾」) is an edge exactly like the same text in a bullet, and is
+  // reported instead of being waved through as structure.
+  if (headingEntry && index.names.length && !index.byKey.has(fallback.left) && !index.byKey.has(fallback.right)
+    && (structural.test(fallback.left) || structural.test(fallback.right))) return null
   return [fallback.left, fallback.right]
 }
 

@@ -233,7 +233,6 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
   const artifacts: WorkflowDraft['artifacts'] = []
   const seen = new Set<string>()
   const issues: ColumnContractIssue[] = [], blockingIssues: ColumnContractIssue[] = [], surplus: unknown[] = []
-  const stageTypes = scriptStageArtifacts[request.stage] as readonly string[]
   value.artifacts.forEach((item, index) => {
     const parsed = artifactSchema.safeParse(item)
     if (!parsed.success) {
@@ -246,11 +245,14 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
     }
     const type = parsed.data.artifact_type
     if (!allowed.includes(type)) {
-      // A valid same-stage sibling is isolated rather than rewriting the
-      // requested deliverable. Episode follows its historical envelope and
-      // isolates any extra artifact, including the unrelated outline.
-      if (request.stage === 'episode' || stageTypes.includes(type)) { surplus.push(item); return }
-      const issue = { category: 'out_of_scope' as const, index, artifact_type: type, message: `文档「${type}」不属于本次交付范围` }
+      // Episode follows its historical envelope and isolates any extra artifact,
+      // including the unrelated outline. Every other stage treats a same-stage
+      // sibling exactly like a cross-stage one: keep the raw item as evidence,
+      // name the out-of-scope column, and require an explicit exclusion before
+      // the usable targets can be confirmed.
+      surplus.push(item)
+      if (request.stage === 'episode') return
+      const issue = { category: 'out_of_scope' as const, index, artifact_type: type, message: `文档「${scriptArtifactLabels[type]}」不属于本次交付范围` }
       issues.push(issue); blockingIssues.push(issue)
       return
     }

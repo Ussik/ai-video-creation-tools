@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ScriptGenerationProgress } from '@video-studio/shared/api/contracts'
-import { scriptArtifactTypes } from '@video-studio/shared/script/script-stage-content'
+import { scriptArtifactTypes, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
 import { all, db, now, one, run } from '../../infrastructure/database/db.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { effectiveScriptSource, scriptDocumentVersion } from './script-source-versions.js'
@@ -81,9 +81,15 @@ export function scriptGenerationProgress(projectId: string, resolutionVersion?: 
     const draft = value as { kind?: unknown; source_version?: unknown; workflow?: unknown; documents?: unknown; column_draft?: unknown }
     if (draft.kind !== 'create' || !draft.workflow || typeof draft.workflow !== 'object' || !Array.isArray(draft.documents)) return null
     const sourceConflict = draft.source_version !== sourceVersion
+    const identities = new Map(draft.documents.filter((document): document is { id: string; artifact_type: StageArtifactType } =>
+      !!document && typeof document === 'object' && typeof document.id === 'string' && typeof document.artifact_type === 'string'
+      ).map(document => [document.artifact_type, document.id]))
     const documents = draft.documents.map(document => document && typeof document === 'object'
       ? { artifact_type: document.artifact_type, title: document.title, content: document.content } : document)
-    const parsed = completeDocuments({ ...draft.workflow, artifacts: documents })
+    const parsed = completeDocuments({ ...draft.workflow, artifacts: documents }).map(document => {
+      const id = identities.get(document.artifact_type)
+      return id ? { ...document, id } : document
+    })
     if (!parsed.length) return null
     const carrier = {
       column_draft: draft.column_draft,

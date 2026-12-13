@@ -24,6 +24,7 @@ import { scriptEditorExtensions } from './script-editor-extensions'
 import './script-document-tables.css'
 import { serializeScriptDocument } from './script-rich-document'
 import { normalizeTextDocument, textDocumentText } from '../../shared/lib/editor/text-document'
+import { columnSupplementNeeded } from './script-tools'
 import { useScriptDocumentNavigation } from './useScriptDocumentNavigation'
 import { highlightScriptSearch, resolveScriptArtifactDocument, ScriptSearchHighlight, type ScriptSearchRange } from './script-document-search'
 import { useScriptDocumentSearch } from './useScriptDocumentSearch'
@@ -289,30 +290,65 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   const [columnEdits, setColumnEdits] = useState<Record<string, string>>({})
   const [columnWorking, setColumnWorking] = useState<'save' | 'supplement' | 'commit' | null>(null)
   const [columnError, setColumnError] = useState<string | null>(null)
+  const columnEditsRef = useRef(columnEdits)
+  columnEditsRef.current = columnEdits
+  // Which candidate the unsaved prose belongs to. A different draft may reuse
+  // the same artifact keys, so its identity is checked before saving.
+  const columnEditsOwner = useRef<string | undefined>(undefined)
+  function editColumn(key: string, content: string) {
+    columnEditsOwner.current = columnDraft?.draft_id
+    setColumnEdits(current => ({ ...current, [key]: content }))
+  }
+  const columnDraftKey = `${columnDraft?.draft_id || ''}:${columnDraft?.draft_version || ''}`
+  const lastColumnDraftKey = useRef(columnDraftKey)
   useEffect(() => {
+    if (lastColumnDraftKey.current === columnDraftKey) return
+    lastColumnDraftKey.current = columnDraftKey
+    // A refresh (supplement result, issue exclusion, another tab) must not
+    // silently discard unsaved hand edits. Keep them visible and let the author
+    // save them against the new version or abandon them deliberately.
+    const dirtyNow = Object.entries(columnEditsRef.current).some(([key, content]) =>
+      pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
+    if (dirtyNow) { setColumnError('候选草稿已更新：未保存的修改仍保留，请核对后保存或放弃'); return }
     setColumnEdits({})
     setColumnError(null)
-  }, [columnDraft?.draft_id, columnDraft?.draft_version])
+  }, [columnDraftKey, pendingArtifacts])
   const columnMissing = columnDraft?.missing_artifacts || []
   const columnStale = columnDraft?.stale_artifacts || []
   const columnIssues = columnDraft?.column_issues || []
   const columnIssueBlocked = blockingColumnIssues(columnIssues).length > 0
+  // Resolve indexes address the stored response-shape list, which is the full
+  // issue list with relationship endpoint issues appended after it.
+  const columnResponseIndexes = columnIssues.flatMap((issue, index) => issue.category.startsWith('relationship_endpoint_') ? [] : [index])
   const columnResponseIssues = columnIssues.filter(issue => !issue.category.startsWith('relationship_endpoint_'))
+  const columnNeedsSupplement = columnSupplementNeeded({ missing: columnMissing, stale: columnStale, issues: columnIssues })
   const columnSourceConflict = Boolean(columnDraft?.source_conflict)
   const columnEditsDirty = Object.entries(columnEdits).some(([key, content]) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
   const columnById = (key: string) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)
   async function saveColumnEdits(): Promise<string | null> {
     if (!columnDraft?.draft_version) return null
+    if (columnEditsOwner.current && columnDraft.draft_id !== columnEditsOwner.current) {
+      setColumnError('候选草稿已更换：未保存的修改属于上一份候选，不能写入当前草稿；请核对后重新编辑')
+      return null
+    }
     const version = columnDraft.draft_version
-    const documents = Object.entries(columnEdits).flatMap(([key, content]) => {
+    const documents: Array<{ id: string; content: string }> = []
+    for (const [key, content] of Object.entries(columnEdits)) {
       const artifact = columnById(key)
-      return artifact && artifact.content !== content ? [{ id: `${artifact.artifact_type}:0`, content }] : []
-    })
+      if (!artifact || artifact.content === content) continue
+      // Use the identity the server assigned to this candidate: an accepted
+      // document's UUID, legacy:characters, or the generated column id. Never
+      // guess it from the artifact type.
+      const candidate = columnDraft.documents.find(item => `${item.artifact_type}:${item.episode_number || 0}` === key)
+      if (!candidate?.id) { setColumnError('无法定位候选文档身份，请刷新后重试'); return null }
+      documents.push({ id: candidate.id, content })
+    }
     if (!documents.length) return version
     setColumnWorking('save'); setColumnError(null)
     try {
       const saved = await api<{ version: string }>(`/projects/${detail.id}/script/director/tool-drafts/${columnDraft.draft_id}`, json('PUT', { version, documents }))
       setColumnEdits({})
+      columnEditsOwner.current = undefined
       await onRefresh()
       onNotice('候选修改已保存，正式资料尚未写入')
       return saved.version
@@ -324,6 +360,10 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   async function supplementColumnDraft() {
     if (!columnDraft?.draft_version || columnWorking) return
     setColumnError(null)
+    if (!columnNeedsSupplement) {
+      setColumnError('当前候选栏目已齐备，无需补齐；请先处理校验问题或直接确认保存')
+      return
+    }
     if (columnEditsDirty) {
       setColumnError('请先保存候选修改，补齐请求会绑定你修改后的正文')
       return
@@ -346,10 +386,14 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   }
   async function resolveColumnIssues() {
     if (!columnDraft?.draft_version || !columnResponseIssues.length || columnWorking) return
+    if (columnEditsDirty) {
+      setColumnError('请先保存候选修改，排除问题会刷新候选版本')
+      return
+    }
     setColumnWorking('save'); setColumnError(null)
     try {
       await api(`/projects/${detail.id}/script/director/tool-drafts/${columnDraft.draft_id}/issues/resolve`, json('POST', {
-        version: columnDraft.draft_version, indexes: columnResponseIssues.map((_, index) => index),
+        version: columnDraft.draft_version, indexes: columnResponseIndexes,
       }))
       await onRefresh()
       onNotice('已明确排除额外/重复项，历史证据保留')
@@ -635,7 +679,7 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
       </div>
       <RichArtifactEditor key={`${artifact.id}:${columnDraft?.draft_version || ''}`} {...artifactSearchProps(artifact)} label={artifact.title} placeholder=""
         value={value} disabled={!editable || Boolean(columnWorking) || disabled} onFocus={clearFormattingFocus} onSelectionChange={clearFormattingFocus}
-        onChange={content => editable && setColumnEdits(current => ({ ...current, [key]: content }))} />
+        onChange={content => editable && editColumn(key, content)} />
     </div>
   }
 
@@ -963,7 +1007,7 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
       <div>
         <Button size="xs" variant="subtle" leftSection={<Save size={13} />} disabled={Boolean(columnWorking) || !columnEditsDirty || disabled} onClick={() => void saveColumnEdits()}>保存候选修改</Button>
         {columnResponseIssues.length > 0 && <Button size="xs" variant="light" disabled={Boolean(columnWorking) || disabled} onClick={() => void resolveColumnIssues()}>排除额外/重复项</Button>}
-        <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>
+        {columnNeedsSupplement && <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>}
         <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict || columnMissing.length > 0 || columnStale.length > 0 || columnIssueBlocked || columnResponseIssues.length > 0 || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
       </div>
     </div>}

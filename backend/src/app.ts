@@ -1464,7 +1464,7 @@ async function directStageDirectorChat(project: Project, data: DirectorInput, mo
           throw error
         }
         const merged = mergeColumnDraft(project.id, column.draft.id, column.version, generatedArtifacts, failure.partial_issues,
-          column.boundContext)
+          column.boundContext, column.requested)
         activity.finish(generation, 'succeeded', { summary: `已保留 ${generatedArtifacts.length} 份补齐栏目；其余缺口仍可继续`, ...combineTextMetrics(measurements) })
         const requested = merged.column_draft?.requested || column.requested
         return { reply: `已保留本次返回的 ${generatedArtifacts.length} 份栏目，缺口与旧依赖已显式保留；请检查候选后继续补齐或确认。`,
@@ -1492,7 +1492,7 @@ async function directStageDirectorChat(project: Project, data: DirectorInput, mo
   if (redesign) return { ...await redesign.finish(generated), creation: creationState(project.id, projectScript(project.id)),
     stage_context: directorStageContext(projectScript(project.id), { explicit: workflow }), generation_options: data.generation_options, activity: activity.entries }
   if (column) {
-    const merged = mergeColumnDraft(project.id, column.draft.id, column.version, generated.draft!.artifacts, [], column.boundContext)
+    const merged = mergeColumnDraft(project.id, column.draft.id, column.version, generated.draft!.artifacts, [], column.boundContext, column.requested)
     clearGenerationCheckpoint(project.id)
     const requested = merged.column_draft?.requested || column.requested
     return { reply: generated.reply, tool_draft: merged, workflow: resolutionWorkflow({ ...(merged.workflow as WorkflowDraft), artifact_types: requested }),

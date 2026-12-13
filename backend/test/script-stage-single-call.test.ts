@@ -120,16 +120,22 @@ test('an old per-document checkpoint is reused instead of being sent with the ne
   assert.equal(draft.artifacts.find(item => item.artifact_type === 'outline')!.content, artifact('outline').content)
 })
 
-test('a single-column task isolates a valid same-stage surplus sibling instead of buying or adopting it', async () => {
+test('a single-column task records a valid same-stage surplus sibling as an issue instead of buying or adopting it', async () => {
   const request = workflowRequest.parse({ stage: 'characters', intent: 'stage_design', artifact_types: ['characters'] })
   const steps = createGenerationSteps(), requested: string[][] = []
-  const draft = await executeScriptWorkPlan({ request, steps, prompt, generate: task => async () => {
+  await assert.rejects(executeScriptWorkPlan({ request, steps, prompt, generate: task => async () => {
     requested.push([...task.artifact_types])
     return JSON.stringify({ artifacts: [artifact('characters'), artifact('relationships')], scenes: [] })
-  } })
-  assert.deepEqual(requested, [['characters']])
-  assert.deepEqual(draft.artifacts.map(item => item.artifact_type), ['characters'])
-  assert.ok(JSON.stringify(steps.checkpoint.steps['work:surplus:characters']?.value).includes('relationships'))
+  } }), (error: unknown) => {
+    const partial = error as { code?: string; partial_issues?: Array<{ category: string; artifact_type?: string }> }
+    assert.equal(partial.code, 'stage_partial_documents')
+    assert.deepEqual(partial.partial_issues?.map(issue => issue.category), ['out_of_scope'])
+    assert.equal(partial.partial_issues?.[0]?.artifact_type, 'relationships')
+    return true
+  })
+  assert.deepEqual(requested, [['characters']], 'the surplus sibling never buys a second request')
+  assert.ok(JSON.stringify(steps.checkpoint.steps['work:surplus:characters']?.value).includes('relationships'),
+    'the original surplus prose stays archived as evidence')
 })
 
 test('episode keeps a valid requested script and scenes when an unrelated outline rides along', async () => {

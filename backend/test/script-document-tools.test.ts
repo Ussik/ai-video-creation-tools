@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { scriptStageArtifacts, scriptArtifactLabels, type ScriptStage } from '@video-studio/shared/script/script-stage-content'
+import { scriptStageArtifacts, scriptArtifactLabels, type ScriptStage, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
 import { creativeReviewCategories, scriptReviewGuidance } from '@video-studio/shared/script/script-quality'
 import type { DocumentReview } from '@video-studio/shared/script/script-review-types'
 import type { Project, ScriptArtifact, ScriptScene } from '../src/infrastructure/database/db.js'
@@ -14,7 +14,7 @@ const testData = await mkdtemp(join(tmpdir(), 'studio-script-tools-'))
 process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { buildApp } = await import('../src/app.js')
 const { db, run, one, all } = await import('../src/infrastructure/database/db.js')
-const { documentTools, runScriptTools, scriptFunctions, getToolDraft, commitToolDraft, discardToolDraft, editToolDraft, storyDecisions, replacePassages, toolConversationStage, creationState, acceptCreationStep } = await import('../src/modules/script/script-document-tools.js')
+const { documentTools, runScriptTools, scriptFunctions, getToolDraft, commitToolDraft, discardToolDraft, editToolDraft, createColumnDraft, mergeColumnDraft, storyDecisions, replacePassages, toolConversationStage, creationState, acceptCreationStep } = await import('../src/modules/script/script-document-tools.js')
 const { directorStageContext } = await import('../src/modules/script/script-workflow.js')
 const { withUnrestrictedScriptExecution } = await import('../src/modules/generation/model-execution.js')
 const { installSkillBundle, configureSkill } = await import('../src/modules/skills/skills.js')
@@ -1453,4 +1453,27 @@ test('natural-language stage jumps cannot create unsaved future-stage drafts', a
   const done = await call<any>('POST', `/api/projects/${project.id}/script/director/chat`, { model_id: model.id, mode: 'script', use_tools: true, messages: [{ role: 'user', text: '先生成全剧人物设定，大纲之后再写。' }] })
   assert.equal(checks, 0); assert.equal(done.tool_draft, undefined); assert.match(done.execution_outcome.summary, /请先完成并保存故事大纲/)
   assert.equal(script().characters, ''); assert.equal(script().outline, ''); assert.equal(done.creation.next_step, null)
+})
+
+test('a supplement echo never flushes dependency evidence with no saved column, one saved column or all saved columns', async () => {
+  for (const savedTypes of [[], ['relationships'], ['characters', 'relationships']] as StageArtifactType[][]) {
+    const label = savedTypes.join('+') || 'no saved column'
+    const { project } = await fixture()
+    for (const type of savedTypes) await artifact(project.id, type, `${type}：已保存正文。`)
+    const request = { stage: 'characters' as const, intent: 'stage_design' as const, operation: 'regenerate' as const,
+      artifact_types: ['characters', 'relationships'] as StageArtifactType[] }
+    const generated = createColumnDraft(project.id, { request, sourceVersion: null, artifacts: [
+      { artifact_type: 'characters', title: '人物设定', content: '## 林舟\n候选小传。\n\n## 阿禾\n修复师。' },
+      { artifact_type: 'relationships', title: '人物关系', content: '## 林舟与阿禾\n候选关系。' },
+    ] })
+    const oldDependencies = structuredClone(generated.column_draft!.dependencies.relationships)
+    const biography = generated.documents.find(doc => doc.artifact_type === 'characters')!
+    const edited = editToolDraft(project.id, generated.id, { version: generated.version,
+      documents: [{ id: biography.id, content: '## 林舟\n改后小传。\n\n## 阿禾\n修复师。' }] })
+    assert.deepEqual(edited.column_draft!.stale, ['relationships'], `${label}: the edited biography expires its dependent`)
+    const merged = mergeColumnDraft(project.id, edited.id, edited.version,
+      [{ artifact_type: 'relationships', title: '人物关系', content: '## 林舟与阿禾\n候选关系。' }], [], undefined, ['relationships'])
+    assert.deepEqual(merged.column_draft!.stale, ['relationships'], `${label}: an unchanged echo cannot certify the old dependent`)
+    assert.deepEqual(merged.column_draft!.dependencies.relationships, oldDependencies, `${label}: old hashes are kept instead of refreshed`)
+  }
 })

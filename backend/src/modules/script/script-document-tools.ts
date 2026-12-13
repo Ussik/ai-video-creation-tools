@@ -313,54 +313,79 @@ export function createColumnDraft(projectId: string, input: {
 
 /** Merge targeted supplement results into the same candidate draft. The write
  * is version-bound: a concurrent manual edit makes the late result a conflict,
- * not an overwrite. */
+ * not an overwrite. `targets` is the dispatch authorization for this round: only
+ * a column that was explicitly missing or stale may replace an accepted
+ * document's candidate, and the formal document is still written only by the
+ * author's later confirmation. */
 export function mergeColumnDraft(projectId: string, id: string, expected: string,
-  artifacts: WorkflowDraft['artifacts'], issues: ColumnContractIssue[] = [], boundContext?: ScriptToolDraft['bound_context']): ScriptToolDraft {
+  artifacts: WorkflowDraft['artifacts'], issues: ColumnContractIssue[] = [], boundContext?: ScriptToolDraft['bound_context'],
+  targets: readonly StageArtifactType[] = []): ScriptToolDraft {
   const draft = getToolDraft(projectId, id)
   if (!draft || draft.status !== 'pending') problem('找不到待确认草稿', 404)
   if (draft.version !== expected) problem('草稿已在补齐期间被修改，本次结果未写入；请查看当前手改后重新补齐', 409)
   if (!draft.column_draft) problem('当前草稿不是逐栏候选，不能定向补齐')
   if (!draft.bound_context?.messages.length && boundContext?.messages.length) draft.bound_context = boundContext
   const saved = savedToolDocuments(projectId)
+  // Only content actually returned anew refreshes dependency evidence. An
+  // unchanged echo of another column must not certify its old dependents.
+  const changed = new Set<StageArtifactType>()
+  const replaced = { ...(draft.column_draft.replaced_candidates || {}) }
   for (const artifact of artifacts) {
     const existing = draft.documents.find(doc => doc.artifact_type === artifact.artifact_type && !doc.episode_number)
     if (existing) {
-      // Never let a late supplement overwrite an accepted document.
-      if (existing.version && existing.original_content.trim() && artifact.content !== existing.original_content) {
+      if (existing.title === artifact.title && existing.content === artifact.content) continue
+      // Never let a late supplement overwrite an accepted document. A stale
+      // dependent explicitly targeted by this round is the one authorized
+      // replacement; anything else stays a conflict.
+      if (existing.version && existing.original_content.trim() && !targets.includes(artifact.artifact_type)) {
         problem(`补齐结果不能改写已保存的「${existing.title}」`, 409)
       }
+      if (existing.version && existing.original_content.trim()) replaced[artifact.artifact_type] = { title: existing.title, content: existing.content }
       existing.title = artifact.title
       existing.content = artifact.content
+      changed.add(artifact.artifact_type)
     } else {
       const original = saved.find(doc => doc.artifact_type === artifact.artifact_type && !doc.episode_number)
       draft.documents.push({ id: original?.id || `${artifact.artifact_type}:0`, artifact_type: artifact.artifact_type, episode_number: 0,
         title: artifact.title, content: artifact.content, version: original?.version || '', original_content: original?.content || '', replacements: [] })
+      changed.add(artifact.artifact_type)
     }
   }
   const requested = columnDraftRequested(draft)
   draft.workflow = workflowDraftSchema.parse({ ...(draft.workflow || { stage: 'outline', episode_number: 0 }), artifact_types: requested,
     artifacts: draft.documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })), scenes: [] })
   const previousDependencies = draft.column_draft.dependencies || {}
-  const generated = new Set(artifacts.map(artifact => artifact.artifact_type))
   const unresolved = [...(draft.column_draft.issues || []), ...issues]
     .filter((issue, index, all) => all.findIndex(other => other.category === issue.category && other.index === issue.index
       && other.artifact_type === issue.artifact_type && other.message === issue.message) === index)
   const built = buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
     { requested, issues: unresolved })
-  // Merge only refreshes evidence for columns actually returned in this run.
+  // Merge only refreshes evidence for columns actually changed in this run.
   // An unreturned relationship keeps its original missing-dependency sentinel
   // and stale status; a later biography must not make it valid by accident.
+  // An unchanged echo keeps its old hashes for the same reason.
   const dependencies = { ...built.dependencies }
   for (const [type, recorded] of Object.entries(previousDependencies)) {
-    if (!generated.has(type as StageArtifactType)) dependencies[type as StageArtifactType] = recorded
+    if (!changed.has(type as StageArtifactType)) dependencies[type as StageArtifactType] = recorded
   }
   const withDependencies = { ...built, dependencies,
     stale: staleColumnArtifacts(projectId, { documents: draft.documents, workflow: draft.workflow,
       column_draft: { ...built, dependencies } }) }
   draft.column_draft = { ...withDependencies,
+    ...(Object.keys(replaced).length ? { replaced_candidates: replaced } : {}),
     ...(draft.column_draft.issue_history?.length ? { issue_history: draft.column_draft.issue_history } : {}) }
   draft.impacts = documentDraftImpacts(projectId, saved, draft.documents, [])
   return persistDraft(projectId, draft, expected)
+}
+
+/** One authorization rule for editing, merging and confirming a saved column.
+ * A full-stage regeneration replaces the stage; a targeted supplement may
+ * rewrite only a column it actually recorded as its authorized replacement.
+ * Ordinary gap filling therefore cannot smuggle a saved-document rewrite. */
+function columnSavedRewriteAuthorized(draft: ScriptToolDraft, document: ToolDraftDocument): boolean {
+  if (!document.version || !document.original_content.trim()) return true
+  if (draft.workflow?.operation === 'regenerate') return true
+  return Boolean(draft.column_draft?.replaced_candidates?.[document.artifact_type])
 }
 
 export function columnDraftCheck(projectId: string, draft: ScriptToolDraft) {
@@ -433,7 +458,7 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
   if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
     workflowGenerationDraftSchema.parse(draft.workflow)
     if (draft.workflow.operation === 'regenerate') validateWorkflowScenes({ scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', projectId) }, draft.workflow)
-    if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && (doc.content !== doc.original_content || savedToolDocuments(projectId).find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
+    if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => !columnSavedRewriteAuthorized(draft, doc) && (doc.content !== doc.original_content || savedToolDocuments(projectId).find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
   }
   if (draft.column_draft) {
     // Same carrier as create/merge/check: the requested contract decides which
@@ -738,7 +763,7 @@ export function commitToolDraft(projectId: string, id: string, expected: string,
     const current = script(), documents = projectDocuments(projectId, current), timestamp = now()
     if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
       workflowGenerationDraftSchema.parse({ ...draft.workflow, artifacts: draft.documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })) })
-      if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && (doc.content !== doc.original_content || documents.find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
+      if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => !columnSavedRewriteAuthorized(draft, doc) && (doc.content !== doc.original_content || documents.find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
     }
     if (draft.revision_task && draft.revision_task.status !== 'ready') revisionProblem('revision_incomplete', revisionSummary(draft), '继续当前任务，读完有效草稿和关联对象，提交review_revision_batch；不能将部分草稿标记为全部完成。', { retryable: false })
     if (draft.kind === 'resource') {
@@ -1782,7 +1807,7 @@ export function documentTools(context: ToolsContext) {
           if (draft.workflow?.operation === 'regenerate' || draft.workflow?.operation === 'supplement') {
             workflowGenerationDraftSchema.parse(draft.workflow)
             if (draft.workflow.operation === 'regenerate') validateWorkflowScenes(context.script(), draft.workflow)
-            if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && doc.content !== doc.original_content)) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
+            if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => !columnSavedRewriteAuthorized(draft, doc) && doc.content !== doc.original_content)) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
           }
           await reviewDialogueDraft(draft)
           if (draft.workflow) await context.validateCreation?.(draft.workflow, draft.workflow.operation === 'regenerate' ? [] : docs())

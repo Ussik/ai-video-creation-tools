@@ -308,7 +308,10 @@ export interface ScriptGenerationProgress {
    * visible/editable for recovery, but supplement and confirmation must stop. */
   source_conflict?: boolean
   column_issues?: ColumnContractIssue[]
-  documents: Array<{ artifact_type: StageArtifactType; title: string; content: string; episode_number: number }>
+  /** `id` is the candidate document identity used by draft edits: a saved
+   * document UUID, `legacy:<type>`, or a generated `<type>:0`. The editor must
+   * send this exact id instead of guessing one from the artifact type. */
+  documents: Array<{ id?: string; artifact_type: StageArtifactType; title: string; content: string; episode_number: number }>
 }
 
 export type VisualKind = 'character' | 'location' | 'prop'

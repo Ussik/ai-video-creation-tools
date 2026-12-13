@@ -7,7 +7,7 @@ import type { RevisionTask } from '@video-studio/shared/script/script-revision-t
 import type { SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import type { ScriptExecution } from '@video-studio/shared/script/script-activity-types'
 import type { ScriptSourceUpdate } from '@video-studio/shared/script/script-source-document'
-import type { ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
+import { blockingColumnIssues, type ColumnContractIssue, type ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
 import { scriptStageForArtifact } from '@video-studio/shared/script/script-stage-content'
 import { scriptReviewGuidance } from '@video-studio/shared/script/script-quality'
 import type { SkillTaskContext } from '@video-studio/shared/skills/skill-recommendation'
@@ -91,6 +91,14 @@ export function editedToolDraft(draft: ScriptToolDraft, artifacts: WorkflowArtif
     || hasScenes && JSON.stringify(scenes) !== JSON.stringify(toolDraftScenes(draft))
     || sourceChanged
   return { changed, input: { version: draft.version, documents, ...(sourceChanged ? { source_content: sourceUpdate!.content } : {}), ...(hasScenes ? { scenes: scenes.map(({ episode_number: _episode, ...scene }) => scene), scene_issues: sceneIssues || [] } : {}) } }
+}
+
+/** One rule for both entry points: a supplement is offered only for a real gap
+ * or stale dependent, never merely because response-shape issues exist. A
+ * relationship endpoint conflict counts because the server treats it as a
+ * targeted repair unit. */
+export function columnSupplementNeeded(input: { missing?: readonly string[]; stale?: readonly string[]; issues?: readonly ColumnContractIssue[] }): boolean {
+  return Boolean(input.missing?.length || input.stale?.length || blockingColumnIssues(input.issues).length)
 }
 
 export function documentTaskPrompt(title: string, operation: DocumentAction['operation'] | 'dialogue') {

@@ -599,6 +599,7 @@ test('current difference includes manual additions and bulk tasks never pretend 
 
 test('manual draft edits synchronize content and scenes; questions for saved stages remain selectable', () => {
   const artifacts = toolDraftArtifacts(draft); assert.equal(editedToolDraft(draft, artifacts, []).changed, false)
+  assert.equal(editedToolDraft(draft, artifacts, []).input.documents[0].id, 'character-doc', 'the director entry sends the candidate document identity unchanged')
   artifacts[0].content += '\n手动补充'; assert.equal(editedToolDraft(draft, artifacts, []).changed, true); assert.equal(editedToolDraft(draft, artifacts, []).input.documents[0].content, artifacts[0].content)
   assert.equal(editedToolDraft(draft, [{ ...artifacts[0], content: '' }], []).input.documents[0].content, '', 'empty edits reach validation instead of silently saving the old text')
   const scene = { heading: '车站', location: '车站', time_of_day: '夜', characters: '林晚', action: '等待', dialogue: '别走', narration: '', duration: 8 }
@@ -1907,4 +1908,31 @@ test('an unsent stage revision restores its target after reopening and cancellin
     assert.equal(window.localStorage.getItem(`script-director-input:${project.id}`), '')
     assert.deepEqual(requests, [])
   } finally { await reopened.destroy() }
+})
+
+test('the director preview offers a supplement only for a real gap, never for response issues alone', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  const candidate = (column: Record<string, unknown>): Candidate => ({
+    outline: '', characters: '', scenes: [],
+    artifacts: [{ title: '人物设定', artifact_type: 'characters', content: '## 林舟\n小传。' }],
+    tool_draft: { id: 'd-director', version: 'v1', kind: 'create', summary: '逐栏候选', status: 'pending', documents: [
+      { id: 'characters:0', artifact_type: 'characters', episode_number: 0, title: '人物设定', content: '## 林舟\n小传。', version: '', original_content: '', replacements: [] },
+    ], column_draft: { requested: ['characters', 'relationships'], missing: [], stale: [], dependencies: {}, ...column } },
+  })
+  const render = (draft: Candidate) => root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={() => {}} onSave={() => {}} onClose={() => {}} onSupplement={() => {}} onResolveIssues={() => {}} /></MantineProvider>)
+  const labels = () => [...container.querySelectorAll('button')].map(node => node.textContent || '')
+  try {
+    await act(() => render(candidate({ issues: [{ category: 'out_of_scope', index: 1, artifact_type: 'outline', message: '多出大纲' }] })))
+    assert.equal(labels().some(label => label.includes('只补齐缺项')), false, 'an issue is excluded explicitly, not supplemented')
+    assert.ok(labels().some(label => label.includes('排除额外/重复项')))
+    assert.equal(button('先补齐缺项').disabled, true)
+    await act(() => render(candidate({ stale: ['relationships'] })))
+    assert.ok(labels().some(label => label.includes('只补齐缺项')), 'a stale dependent is a real supplement target')
+  } finally {
+    await act(() => root.unmount()); container.remove()
+  }
 })

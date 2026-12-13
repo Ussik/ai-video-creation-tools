@@ -54,12 +54,17 @@ export type ColumnDraftState = {
    * current candidate or accepted prose. */
   stale?: StageArtifactType[]
   dependencies: Partial<Record<StageArtifactType, Record<string, string>>>
-  /** Response-shape issues for the latest supplement attempt. Older issues move
-   * to history instead of resurfacing after the affected columns are resolved. */
+  /** Response-shape issues for the latest supplement attempt. They stay
+   * blocking until the author explicitly excludes them; excluded items move to
+   * issue_history as evidence instead of resurfacing. */
   issues?: ColumnContractIssue[]
   issue_history?: ColumnContractIssue[]
   /** Deterministic character/relationship endpoint validation. */
   relationship_issues?: ColumnContractIssue[]
+  /** Candidate prose replaced by an authorized targeted supplement. The saved
+   * document is still untouched; keeping the previous candidate makes the
+   * replacement recoverable instead of silently discarding an earlier result. */
+  replaced_candidates?: Partial<Record<StageArtifactType, { title: string; content: string }>>
 }
 
 /** A column is usable when every dependency that is part of this explicit

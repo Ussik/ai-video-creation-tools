@@ -93,7 +93,7 @@ test('persisted generation drafts appear read-only beside accepted documents wit
 })
 
 test('a persisted per-column candidate is editable and can request only its gap before one confirmation', async t => {
-  const detail = withProgress([{ artifact_type: 'characters', title: '人物小传', content: '原始小传：林舟是返乡记者。', episode_number: 0 }],
+  const detail = withProgress([{ id: '82d371943ab245279d9d65b9e0f18720', artifact_type: 'characters', title: '人物小传', content: '原始小传：林舟是返乡记者。', episode_number: 0 }],
     project, { draft_id: 'draft-1', draft_version: 'v1', missing_artifacts: ['relationships'] })
   const view = await mount(t, detail)
   try {
@@ -107,7 +107,8 @@ test('a persisted per-column candidate is editable and can request only its gap 
     await act(() => button('保存候选修改').click()); await settle()
     const saved = view.requests.find(request => request.path.includes('/tool-drafts/draft-1') && request.method === 'PUT')
     assert.ok(saved, 'the manual candidate revision is persisted')
-    assert.equal((saved!.body.documents as Array<{ content: string }>)[0]!.content, '编辑后的小传：林舟是调查记者。')
+    assert.deepEqual(saved!.body.documents, [{ id: '82d371943ab245279d9d65b9e0f18720', content: '编辑后的小传：林舟是调查记者。' }],
+      'the editor sends the candidate identity the server assigned, not a guessed type index')
     assert.equal(button('确认保存').disabled, true, 'a gap still blocks the single confirmation')
     await view.rerender(withProgress([{ artifact_type: 'characters', title: '人物小传', content: '编辑后的小传：林舟是调查记者。', episode_number: 0 }],
       project, { draft_id: 'draft-1', draft_version: 'v2', missing_artifacts: ['relationships'] }))
@@ -489,5 +490,55 @@ test('a response-shape issue blocks confirmation until the user explicitly exclu
     assert.ok(resolved, 'the explicit exclusion uses the dedicated API')
     assert.equal(resolved!.method, 'POST')
     assert.deepEqual(resolved!.body, { version: 'v1', indexes: [0, 1] })
+  } finally { await view.destroy() }
+})
+
+test('a legacy column identity is saved unchanged and unsaved edits survive a version refresh', async t => {
+  const detail = withProgress([{ id: 'legacy:characters', artifact_type: 'characters', title: '人物小传', content: '旧小传。', episode_number: 0 }],
+    project, { draft_id: 'draft-keep', draft_version: 'v1' })
+  const view = await mount(t, detail)
+  try {
+    await act(() => button('人物设定').click()); await settle()
+    const editor = view.container.querySelector('[data-script-section="characters"] [contenteditable="true"]') as HTMLElement & { editor: Editor }
+    assert.ok(editor)
+    await act(() => editor.editor.commands.setContent('<p>尚未保存的手改。</p>'))
+    await view.rerender(withProgress([{ id: 'legacy:characters', artifact_type: 'characters', title: '人物小传', content: '服务端刷新后的候选。', episode_number: 0 }],
+      project, { draft_id: 'draft-keep', draft_version: 'v2' }))
+    const bar = view.container.querySelector('[aria-label="逐栏候选状态"]')!
+    assert.match(bar.textContent!, /未保存的修改仍保留/, 'a refresh warns instead of silently clearing hand edits')
+    assert.match(view.container.querySelector('[data-script-section="characters"]')!.textContent!, /尚未保存的手改。/)
+    await act(() => button('保存候选修改').click()); await settle()
+    const saved = view.requests.find(request => request.path.includes('/tool-drafts/draft-keep') && request.method === 'PUT')
+    assert.equal(saved!.body.version, 'v2', 'the retained edit is saved against the current version')
+    assert.deepEqual(saved!.body.documents, [{ id: 'legacy:characters', content: '尚未保存的手改。' }])
+  } finally { await view.destroy() }
+})
+
+test('excluding response issues is refused while a column edit is unsaved', async t => {
+  const detail = withProgress([{ id: 'doc-dirty', artifact_type: 'characters', title: '人物小传', content: '小传。', episode_number: 0 }],
+    project, { draft_id: 'draft-dirty', draft_version: 'v1', column_issues: [
+      { category: 'out_of_scope', index: 1, artifact_type: 'outline', message: '多出大纲' },
+    ] })
+  const view = await mount(t, detail)
+  try {
+    await act(() => button('人物设定').click()); await settle()
+    const editor = view.container.querySelector('[data-script-section="characters"] [contenteditable="true"]') as HTMLElement & { editor: Editor }
+    await act(() => editor.editor.commands.setContent('<p>未保存的修改。</p>'))
+    await act(() => button('排除额外/重复项').click()); await settle()
+    assert.equal(view.requests.some(request => request.path.endsWith('/issues/resolve')), false, 'no exclusion is sent over an unsaved edit')
+    assert.match(view.container.querySelector('[aria-label="逐栏候选状态"]')!.textContent!, /请先保存候选修改/)
+  } finally { await view.destroy() }
+})
+
+test('a response issue without a real gap offers no invalid supplement action', async t => {
+  const detail = withProgress([{ id: 'doc-issues', artifact_type: 'characters', title: '人物小传', content: '小传。', episode_number: 0 }],
+    project, { draft_id: 'draft-issues-only', draft_version: 'v1', column_issues: [
+      { category: 'out_of_scope', index: 1, artifact_type: 'outline', message: '多出大纲' },
+    ] })
+  const view = await mount(t, detail)
+  try {
+    const labels = [...view.container.querySelectorAll('button')].map(node => node.textContent || '')
+    assert.equal(labels.some(label => label.includes('补齐缺项')), false, 'nothing is missing or stale, so no supplement is offered')
+    assert.ok(labels.some(label => label.includes('排除额外/重复项')))
   } finally { await view.destroy() }
 })
