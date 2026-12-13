@@ -97,7 +97,7 @@ export function safeOperationFacts(value: unknown): string[] {
   return [...new Set(value.map(safeOperationCode).filter((item): item is string => !!item))].slice(0, 32)
 }
 
-export function operationEnvironment(value: string | undefined = process.env.NODE_ENV): OperationEnvironment {
+export function operationEnvironment(value: string | undefined = process.env.VIDEO_STUDIO_ENVIRONMENT || process.env.NODE_ENV): OperationEnvironment {
   return operationEnvironments.includes(value as OperationEnvironment) ? value as OperationEnvironment : 'unknown'
 }
 

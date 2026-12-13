@@ -1444,15 +1444,18 @@ test('an unrelated route top-level status is not treated as a review conclusion'
 test('clip plan, commit and canvas are linked through the clip identity without claiming node saves', async () => {
   const app = Fastify(); registerOperationCorrelation(app)
   const p = project('片段关联项目'), clip = 'clip-shared-design'
-  app.post('/api/projects/:id/storyboard/clip/plan', async () => ({ directing_review: { status: 'passed' }, signature: 'a'.repeat(64), shots: [{ id: 'one' }] }))
+  app.post('/api/projects/:id/storyboard/clip/plan', async () => ({ directing_review: { status: 'passed' }, signature: 'a'.repeat(64),
+    source_text: '片段原文', total_duration: 10, instructions: '保持原文动作', shots: [{ id: 'one' }] }))
   app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
   app.post('/api/projects/:id/storyboard/clip/canvas', async () => ({ shots: [{ id: 'one' }] }))
   try {
-    const plan = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'clip-plan-op' }, payload: { request_id: clip, signature: 'a'.repeat(64) } })
+    const plan = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'clip-plan-op' },
+      payload: { signature: 'c'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '保持原文动作' } })
     assert.equal(plan.statusCode, 200)
-    const planId = 'storyboard:clip-shared-design'
+    const planId = 'clip-plan-op'
     assert.equal(reconcileOperationCorrelation(planId)!.terminal.state, 'succeeded')
-    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': 'clip-commit-op' }, payload: { request_id: clip, signature: 'a'.repeat(64) } })
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': 'clip-commit-op' },
+      payload: { request_id: clip, signature: 'a'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '保持原文动作', shots: [{ id: 'one' }] } })
     assert.equal(commit.statusCode, 200)
     const commitView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:commit')!
     assert.equal(commitView.terminal.state, 'succeeded'); assert.equal(commitView.confirmation, 'confirmed'); assert.equal(commitView.persistence, 'saved')
@@ -1463,7 +1466,7 @@ test('clip plan, commit and canvas are linked through the clip identity without 
     const canvasView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:canvas')!
     assert.equal(canvasView.terminal.state, 'succeeded'); assert.equal(canvasView.confirmation, 'not_requested'); assert.equal(canvasView.persistence, 'not_requested')
     assert.ok(canvasView.unknown_facts.includes('canvas_nodes_not_confirmed'))
-    assert.ok(canvasView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === planId))
+    assert.ok(canvasView.links.some(link => link.kind === 'storyboard_clip_design' && link.to_id === commitView.id))
   } finally { await app.close() }
 })
 
@@ -1474,6 +1477,10 @@ test('explicit 499 cancellation is cancelled while ordinary review 4xx stays fai
     app.post(path, async (request, reply) => {
       if (request.headers['x-ai-operation-id'] === 'ordinary-422-review') return reply.code(422).send({ code: 'validation_failed' })
       if (request.headers['x-ai-operation-id'] === 'cancel-clip-review-dispatched') recordOperationDispatch('cancel-clip-review-dispatched', { requestId: 'cancel-dispatched-request', transportKind: 'text' })
+      if (request.headers['x-ai-operation-id'] === 'cancel-clip-review-settled-unknown') {
+        recordOperationDispatch('cancel-clip-review-settled-unknown', { requestId: 'cancel-settled-request', transportKind: 'text' })
+        recordOperationSettlement('cancel-clip-review-settled-unknown', { requestId: 'cancel-settled-request', delivery: 'unknown' })
+      }
       throw Object.assign(new Error('复核已取消'), { statusCode: 499 })
     })
   }
@@ -1492,6 +1499,10 @@ test('explicit 499 cancellation is cancelled while ordinary review 4xx stays fai
     const cancelled = reconcileOperationCorrelation('cancel-clip-review-dispatched')!
     assert.equal(cancelled.terminal.state, 'cancelled'); assert.equal(cancelled.model.model_success_count, 0)
     assert.ok(cancelled.unknown_facts.includes('provider_delivery_unknown'))
+    const settledUnknown = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/review`, headers: { 'x-ai-operation-id': 'cancel-clip-review-settled-unknown' }, payload: {} })
+    assert.equal(settledUnknown.statusCode, 499)
+    const settledView = reconcileOperationCorrelation('cancel-clip-review-settled-unknown')!
+    assert.equal(settledView.terminal.state, 'cancelled'); assert.ok(settledView.unknown_facts.includes('provider_delivery_unknown'))
     const rejected = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/review`, headers: { 'x-ai-operation-id': 'ordinary-422-review' }, payload: {} })
     assert.equal(rejected.statusCode, 422)
     const failed = reconcileOperationCorrelation('ordinary-422-review')!
@@ -1574,7 +1585,7 @@ test('inconclusive review conclusions are partial and distinct from explicit nee
         assert.equal(response.statusCode, 200)
         const view = reconcileOperationCorrelation(operation)!
         assert.equal(view.terminal.state, 'partial'); assert.equal(view.terminal.business_success, false)
-        assert.ok(view.unknown_facts.includes('review_inconclusive'))
+        assert.ok(view.unknown_facts.includes(status === 'inconclusive' ? 'review_inconclusive' : status))
         assert.equal(view.unknown_facts.includes('candidate_needs_work'), false)
       }
     }
@@ -1582,5 +1593,89 @@ test('inconclusive review conclusions are partial and distinct from explicit nee
     assert.equal(nested.statusCode, 200)
     const nestedView = reconcileOperationCorrelation('clip-plan-inconclusive')!
     assert.equal(nestedView.terminal.state, 'partial'); assert.ok(nestedView.unknown_facts.includes('review_inconclusive'))
+  } finally { await app.close() }
+})
+
+test('two clip plans with different instructions do not cross-link when committed out of order', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('片段乱序项目')
+  app.post('/api/projects/:id/storyboard/clip/plan', async request => {
+    const body = request.body as { signature: string; source_text: string; total_duration: number; instructions: string }
+    return { directing_review: { status: 'passed' }, signature: body.signature, source_text: body.source_text,
+      total_duration: body.total_duration, instructions: body.instructions, shots: [{ id: body.instructions }] }
+  })
+  app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
+  const base = { signature: 'b'.repeat(64), source_text: '同一片段原文', total_duration: 10 }
+  try {
+    for (const [instructions, operation] of [['动作甲', 'clip-plan-a'], ['动作乙', 'clip-plan-b']] as const) {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': operation },
+        payload: { ...base, instructions } })
+      assert.equal(response.statusCode, 200)
+    }
+    for (const [design, instructions] of [['design-b', '动作乙'], ['design-a', '动作甲']] as const) {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': `clip-commit-${design}` },
+        payload: { ...base, request_id: design, instructions, shots: [{ id: 'one' }] } })
+      assert.equal(response.statusCode, 200)
+    }
+    const commitB = reconcileOperationCorrelation('storyboard-clip:design-b:commit')!
+    const commitA = reconcileOperationCorrelation('storyboard-clip:design-a:commit')!
+    assert.ok(commitB.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-b'))
+    assert.equal(commitB.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-a'), false)
+    assert.ok(commitA.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-a'))
+    assert.equal(commitA.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'clip-plan-b'), false)
+  } finally { await app.close() }
+})
+
+test('a rejected plan does not become a candidate source for a later commit', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('拒绝规划来源项目'), requestId = 'rejected-plan-source', signature = 'c'.repeat(64)
+  app.post('/api/projects/:id/script/storyboard/plan', async (_request, reply) => reply.code(422).send({ code: 'plan_invalid' }))
+  app.post('/api/projects/:id/script/storyboard/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
+  try {
+    const plan = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/plan`, headers: { 'x-ai-operation-id': 'rejected-plan-op' },
+      payload: { request_id: requestId, signature } })
+    assert.equal(plan.statusCode, 422)
+    const rejected = reconcileOperationCorrelation('rejected-plan-op')!
+    assert.equal(rejected.terminal.state, 'failed'); assert.ok(rejected.history_facts.includes('request_rejected'))
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operation_correlation_keys WHERE correlation_id=?').get(rejected.id)!.n, 0)
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/commit`, headers: { 'x-ai-operation-id': 'commit-after-rejected-plan' },
+      payload: { request_id: requestId, signature, shots: [{ id: 'one' }] } })
+    assert.equal(commit.statusCode, 200)
+    const commitView = reconcileOperationCorrelation('commit-after-rejected-plan')!
+    assert.equal(commitView.links.some(link => link.kind === 'storyboard_plan' && link.to_id === rejected.id), false)
+  } finally { await app.close() }
+})
+
+test('source reconcile reused responses record reconcile reuse exactly once without model success', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('原稿对账复用项目')
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/reconcile', async () => ({ reused: true, recovery: { outcome: 'completed' }, analysis: { status: 'ready' } }))
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/reconcile`, headers: { 'x-ai-operation-id': 'source-reconcile-reused' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    const first = reconcileOperationCorrelation('source-reconcile-reused')!
+    assert.equal(first.terminal.state, 'succeeded'); assert.equal(first.model.reuse_count, 1)
+    assert.equal(first.model.dispatch_count, 0); assert.equal(first.model.model_success_count, 0)
+    assert.equal(first.unknown_facts.includes('zero_dispatch_success'), false)
+    assert.ok(first.history_facts.includes('reconcile_reused'))
+    const second = reconcileOperationCorrelation('source-reconcile-reused')!
+    assert.equal(second.model.reuse_count, 1)
+    assert.equal(second.history_facts.filter(fact => fact === 'reconcile_reused').length, 1)
+  } finally { await app.close() }
+})
+
+test('a rejected clip plan is not linked as a candidate source', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('拒绝片段规划项目'), base = { signature: 'd'.repeat(64), source_text: '片段原文', total_duration: 10, instructions: '动作' }
+  app.post('/api/projects/:id/storyboard/clip/plan', async (_request, reply) => reply.code(422).send({ code: 'clip_plan_invalid' }))
+  app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
+  try {
+    const plan = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'rejected-clip-plan' }, payload: base })
+    assert.equal(plan.statusCode, 422)
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': 'clip-commit-after-reject' },
+      payload: { ...base, request_id: 'design-after-reject', shots: [{ id: 'one' }] } })
+    assert.equal(commit.statusCode, 200)
+    const commitView = reconcileOperationCorrelation('storyboard-clip:design-after-reject:commit')!
+    assert.equal(commitView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === 'rejected-clip-plan'), false)
   } finally { await app.close() }
 })

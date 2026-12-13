@@ -43,7 +43,7 @@ const requestStableKeys = new WeakMap<FastifyRequest, StableKeys>()
 const requestRejections = new WeakSet<FastifyRequest>()
 const preexistingCorrelations = new WeakSet<FastifyRequest>()
 const canvasCommitCodes = new WeakMap<FastifyRequest, string>()
-type StableKeys = { signature?: string; designId?: string; shotIds?: string[]; draftId?: string; clipId?: string }
+type StableKeys = { signature?: string; designId?: string; shotIds?: string[]; draftId?: string; clipId?: string; clipPlanKey?: string }
 const runtimeId = operationCorrelationRuntimeId
 export function operationCorrelationForRequest(request: FastifyRequest): string | undefined {
   return requestCorrelations.get(request)
@@ -616,7 +616,12 @@ function stableKeysFrom(value: Record<string, unknown> | undefined): StableKeys 
   const shotIds = [...new Set([...(Array.isArray(value.shot_ids) ? value.shot_ids : []), ...shots.map(item => nested(item)?.id)]
     .filter((item): item is string => typeof item === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(item)))].sort()
   const clipId = [value.request_id, value.design_id].find(item => typeof item === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(item)) as string | undefined
-  return { ...(signature ? { signature } : {}), ...(designId ? { designId } : {}), ...(shotIds.length ? { shotIds } : {}), ...(draftId ? { draftId } : {}), ...(clipId ? { clipId } : {}) }
+  const clipSource = [value.signature, value.source_text, value.total_duration, value.instructions, value.target_video_model_id]
+  const clipPlanKey = typeof clipSource[0] === 'string' && /^[a-f0-9]{64}$/.test(clipSource[0])
+    && typeof clipSource[1] === 'string' && typeof clipSource[2] === 'number' && Number.isSafeInteger(clipSource[2]) && typeof clipSource[3] === 'string'
+    ? createHash('sha256').update(JSON.stringify(clipSource)).digest('hex') : undefined
+  return { ...(signature ? { signature } : {}), ...(designId ? { designId } : {}), ...(shotIds.length ? { shotIds } : {}),
+    ...(draftId ? { draftId } : {}), ...(clipId ? { clipId } : {}), ...(clipPlanKey ? { clipPlanKey } : {}) }
 }
 function payloadVersion(value: unknown): string | undefined {
   return safeOperationVersion(typeof value === 'number' ? String(value) : value)
@@ -697,11 +702,19 @@ function recordStableLinks(target: OperationCorrelationRow, route: string, keys:
       }
     }
   }
+  if (keys.clipPlanKey) {
+    if (/\/storyboard\/clip\/(?:plan|review)$/.test(path)) recordOperationKey(target.id, 'storyboard_clip_plan', keys.clipPlanKey)
+    if (/\/storyboard\/clip\/(?:review|commit)$/.test(path)) {
+      for (const source of operationCorrelationsByKey(target.project_id, 'storyboard_clip_plan', keys.clipPlanKey)) {
+        recordOperationLink(target.id, source, 'storyboard_clip_plan', keys.clipPlanKey)
+      }
+    }
+  }
   if (keys.clipId) {
-    if (/\/storyboard\/clip\/plan$/.test(path)) recordOperationKey(target.id, 'storyboard_clip_plan', keys.clipId)
-    if (/\/storyboard\/clip\/(?:commit|canvas)$/.test(path)) {
-      for (const source of operationCorrelationsByKey(target.project_id, 'storyboard_clip_plan', keys.clipId)) {
-        recordOperationLink(target.id, source, 'storyboard_clip_plan', keys.clipId)
+    if (/\/storyboard\/clip\/commit$/.test(path)) recordOperationKey(target.id, 'storyboard_clip_design', keys.clipId)
+    if (/\/storyboard\/clip\/canvas$/.test(path)) {
+      for (const commit of operationCorrelationsByKey(target.project_id, 'storyboard_clip_design', keys.clipId)) {
+        recordOperationLink(target.id, commit, 'storyboard_clip_design', keys.clipId)
       }
     }
   }
@@ -754,9 +767,9 @@ function reviewConclusion(route: string, payload: Record<string, unknown> | unde
   const status = String(payload?.status || '')
   if (['passed', 'warnings'].includes(status)) return { terminal: 'succeeded', termination: 'completed', unknownFacts: ['candidate_ready'] }
   if (status === 'needs_work') return { terminal: 'partial', termination: 'partial', unknownFacts: ['candidate_needs_work'] }
-  if (['inconclusive', 'review_inconclusive_needs_user', 'review_inconclusive_no_action'].includes(status)) {
-    return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive'] }
-  }
+  if (status === 'inconclusive') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive'] }
+  if (status === 'review_inconclusive_needs_user') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive_needs_user'] }
+  if (status === 'review_inconclusive_no_action') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive_no_action'] }
 }
 
 function clipCanvasConclusion(route: string, payload: Record<string, unknown> | undefined): { terminal: OperationTerminalState; termination: OperationTermination; unknownFacts?: string[] } | undefined {
@@ -806,9 +819,9 @@ function terminalFromPayload(statusCode: number, payload: Record<string, unknown
     || nested(nested(payload.result)?.directing_review)?.status || '')
   if (['passed', 'warnings'].includes(reviewStatus)) return { terminal: 'succeeded', termination: 'completed', unknownFacts: ['candidate_ready'] }
   if (reviewStatus === 'needs_work') return { terminal: 'partial', termination: 'partial', unknownFacts: ['candidate_needs_work'] }
-  if (['inconclusive', 'review_inconclusive_needs_user', 'review_inconclusive_no_action'].includes(reviewStatus)) {
-    return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive'] }
-  }
+  if (reviewStatus === 'inconclusive') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive'] }
+  if (reviewStatus === 'review_inconclusive_needs_user') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive_needs_user'] }
+  if (reviewStatus === 'review_inconclusive_no_action') return { terminal: 'partial', termination: 'partial', unknownFacts: ['review_inconclusive_no_action'] }
   const direct = statusTerminal(directStatus)
   if (direct) return direct
   // No explicit business status: a 2xx response is only an API receipt. Do not
@@ -957,8 +970,12 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       if (!creation.created) preexistingCorrelations.add(request)
       requestCorrelations.set(request, correlation.id)
       if (headerId) linkOperationAlias(correlation.id, headerId)
-      requestStableKeys.set(request, { ...stableKeysFrom((request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : undefined) as Record<string, unknown> | undefined),
-        ...(safeOperationId((request.params as Record<string, unknown> | undefined)?.draftId) ? { draftId: safeOperationId((request.params as Record<string, unknown>).draftId) } : {}) })
+      const requestKeys = { ...stableKeysFrom((request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : undefined) as Record<string, unknown> | undefined),
+        ...(safeOperationId((request.params as Record<string, unknown> | undefined)?.draftId) ? { draftId: safeOperationId((request.params as Record<string, unknown>).draftId) } : {}) }
+      // Clip plan receives the context signature, not the source signature used
+      // by commit/review. Its stable key can only come from the successful response.
+      if (/\/storyboard\/clip\/plan$/.test(route)) delete (requestKeys as StableKeys).clipPlanKey
+      requestStableKeys.set(request, requestKeys)
       requestStartedAt.set(request, Date.now())
       try { reconcileOperationCorrelation(correlation.id) } catch { /* Persist only authoritative facts. */ }
       if (/\/script\/canvas\/prepare$/.test(route)) {
@@ -992,7 +1009,6 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       try { const value: unknown = JSON.parse(payload); if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown> } catch { return }
       if (parsed) {
         for (const alias of idsFromPayload(target.domain, parsed)) linkOperationAlias(target.id, alias)
-        recordStableLinks(target, request.routeOptions.url || request.url, { ...requestStableKeys.get(request), ...stableKeysFrom(parsed) })
         const semantics = routeSemantics(request.routeOptions.url || request.url)
         const control = controlFromPayload(request.routeOptions.url || request.url, parsed)
         if (control) {
@@ -1008,7 +1024,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           // rejection. A dispatched-but-unsettled attempt remains unknown for
           // provider billing, but it is never counted as a model success.
           requestRejections.add(request)
-          const remoteUnknown = counts(target.id).attempts.some(item => item.dispatch_state === 'dispatched' && item.settlement_state === 'unknown')
+          const remoteUnknown = counts(target.id).attempts.some(item => item.dispatch_state === 'dispatched' && (item.settlement_state === 'unknown' || item.delivery === 'unknown'))
           recordOperationOutcome(target.id, { terminalState: 'cancelled', termination: 'cancelled', observedAt: requestStartedAt.get(request),
             propagate: false, historicalFacts: ['request_cancelled'], ...(remoteUnknown ? { unknownFacts: ['provider_delivery_unknown'] } : {}) })
           return
@@ -1028,6 +1044,11 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           return
         }
         const route = request.routeOptions.url || request.url
+        const stableKeys = { ...requestStableKeys.get(request), ...stableKeysFrom(parsed) }
+        // Only a successful response may become a candidate source. A rejected
+        // or aborted plan keeps its failure row but must not be linked from a
+        // later commit/review.
+        if (reply.statusCode < 400) recordStableLinks(target, route, stableKeys)
         const discardedAction = parsed.discarded === true && /\/script\/director\/(?:generation-progress|resolutions\/[^/]+)\/discard$/.test(route)
         const outcome = directorDiscardConclusion(route, parsed)
           || clipCanvasConclusion(route, parsed)
@@ -1050,7 +1071,11 @@ export function registerOperationCorrelation(app: FastifyInstance) {
               : parsed.saved === false ? 'failed' : candidateOnly ? 'not_requested' : target.persistence_state
           const receiptResultCount = businessResultCount(parsed)
           const resultCountUnknown = receiptResultCount === undefined && expectsResultCount(request.routeOptions.url || request.url)
-          const localReuse = parsed.reused === true && /\/script\/source\/analysis\/request-recovery\/prepare$/.test(request.routeOptions.url || request.url)
+          const clipPlanGap = /\/storyboard\/clip\/(?:plan|review)$/.test(route) && !stableKeys.clipPlanKey
+          const clipDesignGap = /\/storyboard\/clip\/(?:commit|canvas)$/.test(route) && !stableKeys.clipId
+          const sourcePrepare = /\/script\/source\/analysis\/request-recovery\/prepare$/.test(request.routeOptions.url || request.url)
+          const sourceReconcile = /\/script\/source\/analysis\/request-recovery\/reconcile$/.test(request.routeOptions.url || request.url)
+          const localReuse = parsed.reused === true && (sourcePrepare || sourceReconcile)
           const reuseCount = localReuse ? 1 : payloadReuse(parsed)
           const replayed = parsed.replayed === true || localReuse || parsed.cache_hit === true || parsed.local_reuse === true
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
@@ -1059,12 +1084,14 @@ export function registerOperationCorrelation(app: FastifyInstance) {
             observedAt: requestStartedAt.get(request),
             allowTerminalChange: semantics.allowTerminalChange || (outcome.terminal === 'succeeded' && (writeReceipt || isActionOnlyRoute(request.routeOptions.url || request.url))),
             propagate,
-            unknownFacts: [...(outcome.unknownFacts || []), ...(resultCountUnknown ? ['result_count_unknown'] : [])],
+            unknownFacts: [...(outcome.unknownFacts || []), ...(resultCountUnknown ? ['result_count_unknown'] : []),
+              ...(clipPlanGap ? ['clip_plan_key_unknown'] : []), ...(clipDesignGap ? ['clip_design_key_unknown'] : [])],
             ...(confirmation !== target.confirmation_state ? { confirmation } : {}),
             ...(persistence !== target.persistence_state ? { persistence } : {}),
             historicalFacts: [
               ...(writeFailure ? ['write_failed'] : []),
               ...(replayed ? [writeReceipt ? 'write_replayed' : 'result_reused'] : []),
+              ...(localReuse ? [sourcePrepare ? 'prepare_reused' : 'reconcile_reused'] : []),
               ...(discardedAction ? ['candidate_discarded'] : []),
             ],
             ...(receiptResultCount !== undefined ? { resultCount: receiptResultCount } : {}),
@@ -1147,7 +1174,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       const status = typeof value?.statusCode === 'number' ? value.statusCode : undefined
       const code = safeOperationCode(value?.code)
       if (status === 499) {
-        const remoteUnknown = counts(target.id).attempts.some(item => item.dispatch_state === 'dispatched' && item.settlement_state === 'unknown')
+        const remoteUnknown = counts(target.id).attempts.some(item => item.dispatch_state === 'dispatched' && (item.settlement_state === 'unknown' || item.delivery === 'unknown'))
         recordOperationOutcome(target.id, { terminalState: 'cancelled', termination: 'cancelled', observedAt: requestStartedAt.get(request),
           propagate: false, historicalFacts: ['request_cancelled'], ...(remoteUnknown ? { unknownFacts: ['provider_delivery_unknown'] } : {}) })
       } else if (status && status >= 400 && status < 500) {

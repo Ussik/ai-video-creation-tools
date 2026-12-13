@@ -470,7 +470,7 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
   })()
 }
 
-const linkKinds = new Set(['storyboard_plan', 'storyboard_review_plan', 'storyboard_repair_plan', 'storyboard_commit_plan', 'storyboard_clip_plan', 'canvas_handoff_commit', 'director_tool_draft'])
+const linkKinds = new Set(['storyboard_plan', 'storyboard_review_plan', 'storyboard_repair_plan', 'storyboard_commit_plan', 'storyboard_clip_plan', 'storyboard_clip_design', 'canvas_handoff_commit', 'director_tool_draft'])
 export function recordOperationKey(correlationId: string | undefined, kind: string, key: string): void {
   initOperationCorrelation()
   if (!tablesAvailable) return
