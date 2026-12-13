@@ -1120,6 +1120,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         sourceSignature: originalTarget.source_signature,
         sourceFingerprints: Object.fromEntries(committed.scenes.map(scene => [scene.id, committed.sourceFingerprints.get(scene.id)!])),
         sceneDurations: Object.fromEntries(committed.scenes.map(scene => [scene.id, scene.duration])),
+        shotDurations: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.duration])),
         originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
         saveOnly: input.save_only })
       const savedCredentialIds = [...(credential ? [credential.credential_id] : []), ...recoveredCredentialIds]
@@ -1150,7 +1151,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // explicit legacy state, never a fresh pass.
       const shotIds = state.shots.map(shot => shot.id)
       const acceptance = findStoryboardPlanAcceptance({ projectId: id, sceneIds: input.scene_ids, shotIds, designId: input.design_id ?? null })
-      if (!acceptance && hasSavedStoryboardCredentialForSceneScope(id, input.scene_ids)) {
+      if (!acceptance && hasSavedStoryboardCredentialForSceneScope(id, input.scene_ids, new Set(shotIds))) {
         throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
           { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
       }
@@ -1159,7 +1160,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         // Missing original shots are a target failure (409). After that, the
         // remaining original shots still need complete content; a new manual
         // shot with empty prompts must not make the whole plan incomplete.
-        production = assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids, shotIds,
+        production = assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids,
+          shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, duration: shot.duration })),
           sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
           sourceDurations: acceptance.original_target.scene_durations })
         const mapped = Object.keys(acceptance.shot_scenes).length > 0

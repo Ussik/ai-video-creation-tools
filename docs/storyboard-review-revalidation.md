@@ -69,12 +69,20 @@ plan_acceptance?: {
 
 - `verified`：已按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration` 可直接用于画布侧判断。
 - `legacy_unverified`：历史分镜没有新凭据和验收记录，按当前有效镜头继续；画布不得把这种结果改称“已复核通过”。这是旧项目仍可打开的明确兼容状态。
-- 新流程保存过同选场、且该凭据实际保存过计划（`saved_request_id` 非空）但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。只有同场存在未保存预览凭据时不会封锁旧方案。
+- 新流程保存过同选场、且该凭据实际保存过计划（`saved_request_id` 非空）但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。部分选场时只要所选场次属于该已保存方案的活跃镜头，也同样拒绝；只有同场存在未保存预览凭据或完全无关的旧方案时不会封锁。
+- 已保存方案的镜头时长是原目标的一部分：转制作会逐个核对已验收镜头的当前时长。手动把 4+4 改成 5+4 返回 422 `storyboard_production_shot_duration_changed`，不写入画布节点、不新增模型派发。恢复原时长，或按明确的新目标（如 `reestimate`）重新规划并保存后，可正常交接。
+- 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
 - 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
 - 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
-- 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_*`；画布不应重试写图或交接。
+- 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
+
+## 现有数据能证明到的边界
+
+- 已保存镜头仍活跃时，凭据的 `saved_request_id` + `shot_plan_requests.shot_ids` + 当前镜头身份可以证明部分选场属于缺验收的新方案，因此拒绝降级。
+- 如果原方案镜头被彻底删除或全部被新方案替换，旧凭据无法再把当前镜头证明为同一方案；此时按显式历史兼容处理，避免封锁无关旧稿。需要重新保存新方案后才能获得新的验收。
+- 旧验收缺少 `shot_durations` 时，只能按已验收镜头集合的时长合计与场次目标核对；缺少分场映射时只能做整组合计核对，并在错误中说明这是旧证据限制。
 
 ## 兼容与边界
 

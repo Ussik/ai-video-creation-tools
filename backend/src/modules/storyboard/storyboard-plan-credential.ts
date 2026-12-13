@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { db, now, one, run } from '../../infrastructure/database/db.js'
+import { all, db, now, one, run } from '../../infrastructure/database/db.js'
 import type { StoryboardProductionJudgment } from '@video-studio/shared/storyboard/storyboard-planning-types'
 import { reviewModelSignature } from '../generation/candidate-review-evidence.js'
 import { storyboardValueSignature } from './storyboard-review-scope.js'
@@ -56,14 +56,16 @@ export type StoryboardPlanAcceptance = {
   source_signature: string
   source_fingerprints: Record<string, string>
   scene_durations: Record<string, number>
+  /** Per-shot durations at save time. Empty for acceptances created before this field. */
+  shot_durations: Record<string, number>
   original_target: StoryboardPlanTarget
   credential_id: string | null
   credential_status: StoryboardCredentialStatus | null
   save_only: boolean
   created_at: string
 }
-const problem = (message: string, code = 'storyboard_target_changed'): never => {
-  throw Object.assign(new Error(message), { statusCode: 409, code })
+const problem = (message: string, code = 'storyboard_target_changed', statusCode = 409): never => {
+  throw Object.assign(new Error(message), { statusCode, code })
 }
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort()
 export const storyboardTargetSignature = (target: StoryboardPlanTarget) => storyboardValueSignature(target)
@@ -270,17 +272,29 @@ export function markStoryboardCredentialsSaved(projectId: string, credentialIds:
 
 /** A credential for the same scene scope proves this project used the new
  * target-bound flow, so a missing acceptance is not historical data. */
-export function hasSavedStoryboardCredentialForSceneScope(projectId: string, sceneIds: string[]): boolean {
+export function hasSavedStoryboardCredentialForSceneScope(projectId: string, sceneIds: string[], activeShotIds: Set<string>): boolean {
   initialize()
-  const wanted = sorted(sceneIds).join(',')
+  const selected = new Set(sceneIds)
   const rows = db.prepare('SELECT target, saved_request_id FROM storyboard_plan_credentials WHERE project_id=?').all(projectId) as Array<{ target: string; saved_request_id: string }>
-  return rows.some(row => {
-    if (!row.saved_request_id) return false
-    try {
-      const target = JSON.parse(row.target) as { scene_ids?: unknown }
-      return Array.isArray(target.scene_ids) && sorted(target.scene_ids as string[]).join(',') === wanted
-    } catch { return false }
-  })
+  for (const row of rows) {
+    if (!row.saved_request_id) continue
+    let target: { scene_ids?: unknown }
+    try { target = JSON.parse(row.target) as { scene_ids?: unknown } } catch { continue }
+    // The saved plan may cover more scenes than this partial transfer, but it
+    // must cover every selected scene; an unrelated scene set is not evidence.
+    if (!Array.isArray(target.scene_ids) || ![...selected].every(id => (target.scene_ids as string[]).includes(id))) continue
+    const request = one<{ shot_ids: string }>('SELECT shot_ids FROM shot_plan_requests WHERE request_id=? AND project_id=?', row.saved_request_id, projectId)
+    if (!request) continue
+    let savedShotIds: string[]
+    try { savedShotIds = JSON.parse(request.shot_ids) as string[] } catch { continue }
+    const relevant = savedShotIds.filter(id => activeShotIds.has(id))
+    if (!relevant.length) continue
+    const placeholders = relevant.map(() => '?').join(',')
+    const active = all<{ source_scene_id: string | null }>(`SELECT source_scene_id FROM shots
+      WHERE project_id=? AND deleted_at IS NULL AND superseded_by IS NULL AND id IN (${placeholders})`, projectId, ...relevant)
+    if (active.some(shot => shot.source_scene_id && selected.has(shot.source_scene_id))) return true
+  }
+  return false
 }
 
 /** Legacy planning results recorded a rule pass as a model review. Never show
@@ -334,6 +348,7 @@ export function saveStoryboardPlanAcceptance(input: {
   projectId: string; sceneIds: string[]; shotIds: string[]; shotScenes: Record<string, string>; designId: string | null
   mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetDuration: number | null
   sourceSignature: string; sourceFingerprints: Record<string, string>; sceneDurations: Record<string, number>
+  shotDurations: Record<string, number>
   originalTarget: StoryboardPlanTarget; credentialId: string | null; credentialStatus: StoryboardCredentialStatus | null
   saveOnly: boolean
 }): StoryboardPlanAcceptance {
@@ -343,7 +358,7 @@ export function saveStoryboardPlanAcceptance(input: {
   const createdAt = now(), value: StoryboardPlanAcceptance = { acceptance_id: randomUUID(), project_id: input.projectId,
     scene_ids: sceneIds, shot_ids: shotIds, shot_scenes: input.shotScenes, design_id: input.designId, mode: input.mode, duration_mode: input.durationMode,
     target_duration: input.targetDuration, source_signature: input.sourceSignature, source_fingerprints: input.sourceFingerprints,
-    scene_durations: input.sceneDurations, original_target: input.originalTarget, credential_id: input.credentialId,
+    scene_durations: input.sceneDurations, shot_durations: input.shotDurations, original_target: input.originalTarget, credential_id: input.credentialId,
     credential_status: input.credentialStatus, save_only: input.saveOnly, created_at: createdAt }
   run(`INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at)
     VALUES (?,?,?,?,?,?) ON CONFLICT(project_id, acceptance_key) DO UPDATE SET
@@ -356,7 +371,8 @@ function parseAcceptance(value: unknown): StoryboardPlanAcceptance | undefined {
   const item = value as Partial<StoryboardPlanAcceptance> | null
   if (!item || typeof item !== 'object' || typeof item.acceptance_id !== 'string' || !Array.isArray(item.scene_ids)
     || !Array.isArray(item.shot_ids) || !item.original_target) return undefined
-  return { ...item, shot_scenes: item.shot_scenes && typeof item.shot_scenes === 'object' ? item.shot_scenes : {} } as StoryboardPlanAcceptance
+  return { ...item, shot_scenes: item.shot_scenes && typeof item.shot_scenes === 'object' ? item.shot_scenes : {},
+    shot_durations: item.shot_durations && typeof item.shot_durations === 'object' ? item.shot_durations : {} } as StoryboardPlanAcceptance
 }
 
 /** Find the newest accepted plan that covers this production request. Partial
@@ -390,7 +406,8 @@ export function findStoryboardPlanAcceptance(input: {
  * requested shots must still exist, scene durations must be the accepted ones,
  * and an explicit total-duration target must still add up. */
 export function assertStoryboardPlanAcceptance(input: {
-  acceptance: StoryboardPlanAcceptance; sceneIds: string[]; shotIds: string[]
+  acceptance: StoryboardPlanAcceptance; sceneIds: string[]
+  shots: Array<{ id: string; source_scene_id: string | null; duration: number }>
   sceneDurations: Record<string, number>; sourceDurations: Record<string, number>
 }): StoryboardProductionJudgment {
   const { acceptance } = input
@@ -398,12 +415,43 @@ export function assertStoryboardPlanAcceptance(input: {
   if (missingScene) problem('所选场次不属于已保存的分镜目标，请返回分镜管理重新选择。', 'storyboard_production_scope_changed')
   // Current shots may include legitimate manual additions. The accepted old
   // shots must still exist, but an extra new shot is not a scope violation.
-  const presentShots = new Set(input.shotIds)
+  const currentShots = new Map(input.shots.map(shot => [shot.id, shot]))
+  const presentShots = new Set(currentShots.keys())
   // Every accepted shot in the requested scenes must still exist. Manual
   // additions are allowed; a lost old shot is not.
   for (const sceneId of input.sceneIds) {
     const expected = acceptance.shot_ids.filter(id => acceptance.shot_scenes?.[id] === sceneId)
     if (expected.some(id => !presentShots.has(id))) problem('已保存分镜的原有镜头已丢失，请从回收站恢复或重新保存分镜后再加入画布。', 'storyboard_production_shots_lost')
+  }
+  const durationProblem = (message: string): never => problem(message, 'storyboard_production_shot_duration_changed', 422)
+  const mapped = Object.keys(acceptance.shot_scenes || {}).length > 0
+  if (mapped) {
+    for (const sceneId of input.sceneIds) {
+      const accepted = acceptance.shot_ids.filter(id => acceptance.shot_scenes[id] === sceneId)
+      let missingDurationEvidence = false
+      for (const id of accepted) {
+        const saved = acceptance.shot_durations[id]
+        const current = currentShots.get(id)
+        if (!current) continue
+        if (saved === undefined) missingDurationEvidence = true
+        else if (current.duration !== saved) {
+          durationProblem(`镜头时长为 ${current.duration} 秒，与已保存目标的 ${saved} 秒不一致。请恢复原时长，或按明确的新目标重新规划并保存后再加入画布。`)
+        }
+      }
+      if (missingDurationEvidence) {
+        const sum = accepted.reduce((total, id) => total + (currentShots.get(id)?.duration || 0), 0)
+        const target = acceptance.scene_durations[sceneId]
+        if (target !== undefined && sum !== target) {
+          durationProblem(`旧验收只保存了镜头集合和场次时长；当前镜头合计 ${sum} 秒，与目标 ${target} 秒不一致。请重新保存分镜后再加入画布。`)
+        }
+      }
+    }
+  } else if (input.sceneIds.length === acceptance.scene_ids.length) {
+    // Old acceptance without shot-to-scene mapping: only the whole-plan total
+    // can be checked safely. Partial old transfers keep the existing boundary.
+    const sum = acceptance.shot_ids.reduce((total, id) => total + (currentShots.get(id)?.duration || 0), 0)
+    const target = acceptance.scene_ids.reduce((total, id) => total + (acceptance.scene_durations[id] || 0), 0)
+    if (sum !== target) durationProblem(`旧验收缺少镜头分场信息；当前已验收镜头合计 ${sum} 秒，与目标 ${target} 秒不一致。请重新保存分镜后再加入画布。`)
   }
   for (const sceneId of acceptance.scene_ids) {
     const expected = acceptance.scene_durations[sceneId]
