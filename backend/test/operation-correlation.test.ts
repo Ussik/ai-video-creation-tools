@@ -613,6 +613,7 @@ test('canvas and storyboard control routes attach evidence without rewriting a c
     assert.equal(stopped.statusCode, 200)
     const stopRound = listOperationCorrelations(p).find(item => item.parent_id === stop.id)!
     assert.ok(stopRound.unknown_facts.includes('local_stop_requested'))
+    assert.equal(stopRound.stage, 'operation_stop')
     assert.equal(reconcileOperationCorrelation(stop.id)!.terminal.state, 'succeeded')
   } finally { await app.close() }
 })
@@ -809,4 +810,38 @@ test('real HTTP canvas prepare aborted before a run id keeps unknown delivery an
     assert.equal(reconcileOperationCorrelation(root)!.terminal.state, 'unknown')
     assert.equal(operationCorrelationMetadataForTrace(root)!.terminal_state, 'unknown')
   } finally { await app.close() }
+})
+
+test('source dispatch and settlement follow delivery enums, not failed status or arbitrary strings', () => {
+  const p = project(), runId = 'source-delivery-run', stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-delivery-revision', p, '{}', '正文', 'd'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'failed','{}',?,?)`).run(runId, p, 'source-delivery-revision', '{}', 'cfg', 'v1', 'p', 's', 'v', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'failed','{}',?,?)`).run('source-delivery-task', runId, 'story:delivery', '{}', stamp, stamp)
+  const rows = [
+    ['not-sent', 'failed', 'not_sent'],
+    ['rejected', 'failed', 'rejected'],
+    ['accepted', 'failed', 'accepted'],
+    ['completed', 'completed', null],
+    ['failed-no-evidence', 'failed', null],
+    ['dispatched', 'dispatched', null],
+    ['settled', 'settled', null],
+  ] as const
+  for (const [name, status, delivery] of rows) db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,status,delivery,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,'model','contract-v1',?,?,'{}',?,?)`).run(`delivery-${name}`, 'source-delivery-task',
+      rows.findIndex(item => item[0] === name) + 1, '{}', `hash-${name}`, status, delivery, stamp, stamp)
+  const root = beginBusinessOperation({ id: 'source-delivery-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.model.attempt_count, 7)
+  assert.equal(view.model.dispatch_count, 5)
+  assert.equal(view.model.settlement_count, 3)
+  assert.equal(view.model.unknown_dispatch_count, 1)
+  assert.equal(view.model.auxiliary_dispatch_count, 0)
+  assert.equal(view.model.model_success_count, 1)
+  assert.ok(view.unknown_facts.includes('provider_rejected'))
+  assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
 })

@@ -112,12 +112,18 @@ function sourceFacts(input: { analysisId?: string; operationId?: string; operati
     `SELECT m.id,m.status,m.trace_context,m.provider_request_id,m.source_request_key,m.response_key,m.delivery
       FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id WHERE t.run_id=?`, analysisId) : []
   const attemptTrace = attempts.map(item => traceFrom(safeJson(item.trace_context))).find((item): item is NonNullable<typeof item> => !!item?.trace_id)
-  const dispatched = attempts.filter(item => ['dispatched', 'output_started', 'settled', 'completed'].includes(item.status)
-    || !!item.provider_request_id || !!item.source_request_key || !!item.response_key || !!item.delivery)
+  const deliveryDispatch = new Set(['rejected', 'accepted', 'output_started', 'completed'])
+  const deliverySettled = new Set(['rejected', 'completed'])
+  const dispatched = attempts.filter(item => item.delivery === 'not_sent' ? false
+    : item.delivery && deliveryDispatch.has(item.delivery) ? true
+      : ['dispatched', 'output_started', 'settled', 'completed'].includes(item.status))
   const dispatch = dispatched.length
   const success = attempts.filter(item => item.status === 'completed' && dispatched.includes(item)).length
-  const unknownDispatch = attempts.length - dispatch
-  const settled = attempts.filter(item => ['settled', 'completed'].includes(item.status) || !!item.delivery).length
+  const unknownDispatch = attempts.filter(item => item.delivery === 'unknown' || !item.delivery && !dispatched.includes(item)).length
+  const settled = attempts.filter(item => item.delivery === 'not_sent' ? false
+    : item.delivery && deliverySettled.has(item.delivery) ? true
+      : ['settled', 'completed'].includes(item.status)).length
+  const providerRejected = attempts.some(item => item.delivery === 'rejected')
   const artifacts = hasTable('analysis_artifacts') ? one<{ n: number }>('SELECT count(*) AS n FROM analysis_artifacts a JOIN analysis_tasks t ON t.id=a.task_id WHERE t.run_id=?', analysisId)?.n || 0 : 0
   const reuse = attempts.filter(item => {
     const context = safeJson(item.trace_context) as { local_replay?: unknown; replay?: unknown; legacy_checkpoint_replay?: unknown; local_projection?: unknown; completed_request_read?: unknown } | undefined
@@ -129,7 +135,8 @@ function sourceFacts(input: { analysisId?: string; operationId?: string; operati
   return { terminal, trace: trace || attemptTrace, modelTaskIds: [`source:${analysisId}`],
     resultCount: artifacts, reuseCount: reuse, contractVersion: safeOperationVersion(run.schema_version),
     validationVersion: safeOperationVersion(run.validator_version), attemptCount: attempts.length, dispatchCount: dispatch,
-    settlementCount: settled, modelSuccessCount: success, auxiliaryDispatchCount: 0, unknownDispatchCount: unknownDispatch, unknown: [] }
+    settlementCount: settled, modelSuccessCount: success, auxiliaryDispatchCount: 0, unknownDispatchCount: unknownDispatch,
+    unknown: providerRejected ? ['provider_rejected'] : [] }
 }
 
 function directorFacts(input: { taskId?: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
@@ -394,6 +401,7 @@ function stageForRoute(domain: OperationDomain, route: string) {
   if (domain === 'source') return /retry|request-recovery|pause/.test(path) ? 'source_recovery' : 'source_analysis'
   if (domain === 'director') return /continue|cancel/.test(path) ? 'director_recovery' : 'director_creation'
   if (domain === 'storyboard') return /resume|cancel/.test(path) ? 'storyboard_recovery' : /clip/.test(path) ? 'clip_storyboard' : 'storyboard_planning'
+  if (domain === 'other') return /ai-operations\/[^/]+\/stop$/.test(path) ? 'operation_stop' : 'other'
   return /visual-profiles/.test(path) ? 'visual_organization' : /node-proposals/.test(path) ? 'canvas_adjustment' : 'canvas_preparation'
 }
 
