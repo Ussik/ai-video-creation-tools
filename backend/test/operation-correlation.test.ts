@@ -1440,3 +1440,147 @@ test('an unrelated route top-level status is not treated as a review conclusion'
     assert.equal(view.terminal.state !== 'partial', true)
   } finally { await app.close() }
 })
+
+test('clip plan, commit and canvas are linked through the clip identity without claiming node saves', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('片段关联项目'), clip = 'clip-shared-design'
+  app.post('/api/projects/:id/storyboard/clip/plan', async () => ({ directing_review: { status: 'passed' }, signature: 'a'.repeat(64), shots: [{ id: 'one' }] }))
+  app.post('/api/projects/:id/storyboard/clip/commit', async () => ({ shots: [{ id: 'one' }], replayed: false }))
+  app.post('/api/projects/:id/storyboard/clip/canvas', async () => ({ shots: [{ id: 'one' }] }))
+  try {
+    const plan = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'clip-plan-op' }, payload: { request_id: clip, signature: 'a'.repeat(64) } })
+    assert.equal(plan.statusCode, 200)
+    const planId = 'storyboard:clip-shared-design'
+    assert.equal(reconcileOperationCorrelation(planId)!.terminal.state, 'succeeded')
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/commit`, headers: { 'x-ai-operation-id': 'clip-commit-op' }, payload: { request_id: clip, signature: 'a'.repeat(64) } })
+    assert.equal(commit.statusCode, 200)
+    const commitView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:commit')!
+    assert.equal(commitView.terminal.state, 'succeeded'); assert.equal(commitView.confirmation, 'confirmed'); assert.equal(commitView.persistence, 'saved')
+    assert.equal(commitView.model.result_count, 1)
+    assert.ok(commitView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === planId))
+    const canvas = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/canvas`, headers: { 'x-ai-operation-id': 'clip-canvas-op' }, payload: { design_id: clip } })
+    assert.equal(canvas.statusCode, 200)
+    const canvasView = reconcileOperationCorrelation('storyboard-clip:clip-shared-design:canvas')!
+    assert.equal(canvasView.terminal.state, 'succeeded'); assert.equal(canvasView.confirmation, 'not_requested'); assert.equal(canvasView.persistence, 'not_requested')
+    assert.ok(canvasView.unknown_facts.includes('canvas_nodes_not_confirmed'))
+    assert.ok(canvasView.links.some(link => link.kind === 'storyboard_clip_plan' && link.to_id === planId))
+  } finally { await app.close() }
+})
+
+test('explicit 499 cancellation is cancelled while ordinary review 4xx stays failed', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('取消终态项目')
+  for (const path of ['/api/projects/:id/script/storyboard/review', '/api/projects/:id/storyboard/clip/plan', '/api/projects/:id/storyboard/clip/review']) {
+    app.post(path, async (request, reply) => {
+      if (request.headers['x-ai-operation-id'] === 'ordinary-422-review') return reply.code(422).send({ code: 'validation_failed' })
+      if (request.headers['x-ai-operation-id'] === 'cancel-clip-review-dispatched') recordOperationDispatch('cancel-clip-review-dispatched', { requestId: 'cancel-dispatched-request', transportKind: 'text' })
+      throw Object.assign(new Error('复核已取消'), { statusCode: 499 })
+    })
+  }
+  try {
+    for (const [path, operation] of [['/api/projects/:id/script/storyboard/review', 'cancel-storyboard-review'],
+      ['/api/projects/:id/storyboard/clip/plan', 'cancel-clip-plan'], ['/api/projects/:id/storyboard/clip/review', 'cancel-clip-review']] as const) {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}${path.replace('/api/projects/:id', '')}`, headers: { 'x-ai-operation-id': operation }, payload: {} })
+      assert.equal(response.statusCode, 499)
+      const view = reconcileOperationCorrelation(operation)!
+      assert.equal(view.terminal.state, 'cancelled'); assert.equal(view.terminal.business_success, false)
+      assert.ok(view.history_facts.includes('request_cancelled'))
+      assert.equal(view.history_facts.includes('request_rejected'), false)
+    }
+    const cancellation = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/review`, headers: { 'x-ai-operation-id': 'cancel-clip-review-dispatched' }, payload: {} })
+    assert.equal(cancellation.statusCode, 499)
+    const cancelled = reconcileOperationCorrelation('cancel-clip-review-dispatched')!
+    assert.equal(cancelled.terminal.state, 'cancelled'); assert.equal(cancelled.model.model_success_count, 0)
+    assert.ok(cancelled.unknown_facts.includes('provider_delivery_unknown'))
+    const rejected = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/review`, headers: { 'x-ai-operation-id': 'ordinary-422-review' }, payload: {} })
+    assert.equal(rejected.statusCode, 422)
+    const failed = reconcileOperationCorrelation('ordinary-422-review')!
+    assert.equal(failed.terminal.state, 'failed'); assert.ok(failed.history_facts.includes('request_rejected'))
+  } finally { await app.close() }
+})
+
+test('director generation-progress and resolution discards end as cancelled actions', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('导演丢弃项目')
+  app.post('/api/projects/:id/script/director/generation-progress/discard', async () => ({ discarded: true }))
+  app.post('/api/projects/:id/script/director/resolutions/:resolutionId/discard', async () => ({ discarded: true }))
+  try {
+    const progress = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/generation-progress/discard`,
+      headers: { 'x-ai-operation-id': 'discard-progress-op' }, payload: { checkpoint_key: 'checkpoint-one', updated_at: now() } })
+    assert.equal(progress.statusCode, 200)
+    const progressView = reconcileOperationCorrelation('director-progress:checkpoint-one:discard')!
+    assert.equal(progressView.terminal.state, 'cancelled'); assert.equal(progressView.terminal.business_success, false)
+    assert.ok(progressView.history_facts.includes('candidate_discarded'))
+    assert.equal((db.prepare('SELECT model_expected FROM operation_correlations WHERE id=?').get(progressView.id) as { model_expected: number }).model_expected, 0)
+    const resolution = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/resolutions/resolution-one/discard`,
+      headers: { 'x-ai-operation-id': 'discard-resolution-op' }, payload: { version: 'v1' } })
+    assert.equal(resolution.statusCode, 200)
+    const resolutionView = reconcileOperationCorrelation('director-resolution:resolution-one:discard')!
+    assert.equal(resolutionView.terminal.state, 'cancelled'); assert.equal(resolutionView.terminal.business_success, false)
+    assert.ok(resolutionView.history_facts.includes('candidate_discarded'))
+  } finally { await app.close() }
+})
+
+test('build version uses injected build identity and package version is a separate field', () => {
+  const p = project('构建版本项目'), oldBuild = process.env.VIDEO_STUDIO_BUILD_VERSION,
+    oldEnvBuild = process.env.BUILD_VERSION, oldPackage = process.env.npm_package_version
+  try {
+    process.env.VIDEO_STUDIO_BUILD_VERSION = 'build-2026-12-14'; delete process.env.BUILD_VERSION; process.env.npm_package_version = '0.1.0'
+    const built = beginBusinessOperation({ id: 'build-version-operation', projectId: p, domain: 'other' })!
+    const row = db.prepare('SELECT build_version,package_version FROM operation_correlations WHERE id=?').get(built.id) as { build_version: string; package_version: string }
+    assert.equal(row.build_version, 'build-2026-12-14'); assert.equal(row.package_version, '0.1.0')
+    assert.equal(reconcileOperationCorrelation(built.id)!.package_version, '0.1.0')
+    delete process.env.VIDEO_STUDIO_BUILD_VERSION; delete process.env.BUILD_VERSION
+    const unknown = beginBusinessOperation({ id: 'build-version-unknown', projectId: p, domain: 'other' })!
+    assert.equal((db.prepare('SELECT build_version FROM operation_correlations WHERE id=?').get(unknown.id) as { build_version: string }).build_version, 'unknown')
+    assert.ok(reconcileOperationCorrelation(unknown.id)!.unknown_facts.includes('build_version_unknown'))
+  } finally {
+    if (oldBuild === undefined) delete process.env.VIDEO_STUDIO_BUILD_VERSION; else process.env.VIDEO_STUDIO_BUILD_VERSION = oldBuild
+    if (oldEnvBuild === undefined) delete process.env.BUILD_VERSION; else process.env.BUILD_VERSION = oldEnvBuild
+    if (oldPackage === undefined) delete process.env.npm_package_version; else process.env.npm_package_version = oldPackage
+  }
+})
+
+test('a succeeded parent with dispatched child rounds does not report zero dispatch', () => {
+  const p = project('父轮派发项目')
+  const parent = beginBusinessOperation({ id: 'parent-with-child-dispatch', projectId: p, domain: 'storyboard' })!
+  const first = beginOperationRound(parent.id, { domain: 'storyboard', roundKind: 'subtask', projectId: p })!
+  const second = beginOperationRound(parent.id, { domain: 'storyboard', roundKind: 'subtask', projectId: p })!
+  for (const [round, request] of [[first, 'child-one'], [second, 'child-two']] as const) {
+    recordOperationDispatch(round.id, { requestId: request, transportKind: 'text' })
+    recordOperationSettlement(round.id, { requestId: request, delivery: 'completed', httpStatus: 200 })
+  }
+  recordOperationOutcome(parent.id, { terminalState: 'succeeded', termination: 'completed', observedAt: Date.now() })
+  const view = reconcileOperationCorrelation(parent.id)!
+  assert.equal(view.terminal.state, 'succeeded')
+  assert.equal(view.model.model_success_count, 0, 'child successes are not promoted into the parent count')
+  assert.equal(view.unknown_facts.includes('zero_dispatch_success'), false)
+})
+
+test('inconclusive review conclusions are partial and distinct from explicit needs_work', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const p = project('不确定复核项目')
+  for (const path of ['/api/projects/:id/script/storyboard/review', '/api/projects/:id/storyboard/clip/review']) {
+    app.post(path, async request => ({ review_id: 'review', content_signature: 'a'.repeat(64), source_signature: 'b'.repeat(64),
+      status: String((request.body as { status?: string } | undefined)?.status || 'inconclusive'), issues: [] }))
+  }
+  app.post('/api/projects/:id/storyboard/clip/plan', async () => ({ directing_review: { status: 'inconclusive' } }))
+  try {
+    for (const route of ['/api/projects/:id/script/storyboard/review', '/api/projects/:id/storyboard/clip/review']) {
+      for (const status of ['inconclusive', 'review_inconclusive_no_action', 'review_inconclusive_needs_user']) {
+        const operation = `inconclusive-${status}-${route.includes('clip') ? 'clip' : 'storyboard'}`
+        const response = await app.inject({ method: 'POST', url: `/api/projects/${p}${route.replace('/api/projects/:id', '')}`,
+          headers: { 'x-ai-operation-id': operation }, payload: { status } })
+        assert.equal(response.statusCode, 200)
+        const view = reconcileOperationCorrelation(operation)!
+        assert.equal(view.terminal.state, 'partial'); assert.equal(view.terminal.business_success, false)
+        assert.ok(view.unknown_facts.includes('review_inconclusive'))
+        assert.equal(view.unknown_facts.includes('candidate_needs_work'), false)
+      }
+    }
+    const nested = await app.inject({ method: 'POST', url: `/api/projects/${p}/storyboard/clip/plan`, headers: { 'x-ai-operation-id': 'clip-plan-inconclusive' }, payload: {} })
+    assert.equal(nested.statusCode, 200)
+    const nestedView = reconcileOperationCorrelation('clip-plan-inconclusive')!
+    assert.equal(nestedView.terminal.state, 'partial'); assert.ok(nestedView.unknown_facts.includes('review_inconclusive'))
+  } finally { await app.close() }
+})

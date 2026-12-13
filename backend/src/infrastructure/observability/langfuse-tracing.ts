@@ -190,6 +190,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
     if (safe.round_index !== undefined) result.correlation_round_index = safe.round_index
     if (safe.environment) result.environment = safe.environment
     if (safe.build_version) result.build_version = safe.build_version
+    if (safe.package_version) result.package_version = safe.package_version
     if (safe.contract_version) result.contract_version = safe.contract_version
     if (safe.validation_version) result.validation_version = safe.validation_version
     if (safe.source_fingerprint) result.source_fingerprint = safe.source_fingerprint

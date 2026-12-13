@@ -43,6 +43,7 @@ export type OperationCorrelationMetadata = Readonly<{
   round_index?: number
   environment?: OperationEnvironment
   build_version?: string
+  package_version?: string
   contract_version?: string
   validation_version?: string
   source_fingerprint?: string
@@ -119,11 +120,13 @@ export function correlationMetadata(value: Partial<OperationCorrelationMetadata>
   if (roundIndex !== undefined) result.round_index = roundIndex
   if (operationEnvironments.includes(value.environment as OperationEnvironment)) result.environment = value.environment
   const buildVersion = safeOperationVersion(value.build_version)
+  const packageVersion = safeOperationVersion(value.package_version)
   const contractVersion = safeOperationVersion(value.contract_version)
   const validationVersion = safeOperationVersion(value.validation_version)
   const sourceFingerprint = safeFingerprint(value.source_fingerprint)
   const inputFingerprint = safeFingerprint(value.input_fingerprint)
   if (buildVersion) result.build_version = buildVersion
+  if (packageVersion) result.package_version = packageVersion
   if (contractVersion) result.contract_version = contractVersion
   if (validationVersion) result.validation_version = validationVersion
   if (sourceFingerprint) result.source_fingerprint = sourceFingerprint

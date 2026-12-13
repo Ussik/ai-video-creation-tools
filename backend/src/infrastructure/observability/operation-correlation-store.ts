@@ -16,7 +16,7 @@ export type OperationTerminalSource = 'correlation' | 'domain' | 'operation' | '
 export type OperationCorrelationRow = {
   id: string; project_id: string; domain: OperationDomain; parent_id: string | null; round_kind: OperationRoundKind;
   round_index: number; round_key: string | null; operation_id: string | null; business_task_id: string | null;
-  model_task_id: string | null; stage: string | null; environment: OperationEnvironment; build_version: string;
+  model_task_id: string | null; stage: string | null; environment: OperationEnvironment; build_version: string; package_version: string | null;
   contract_version: string | null; validation_version: string | null; source_fingerprint: string | null; input_fingerprint: string | null;
   quota_source: OperationQuotaSource;
   trace_name: string; trace_state: OperationTraceState; trace_reason: string | null; trace_id: string | null; root_span_id: string | null;
@@ -69,7 +69,10 @@ function notifyOperationTerminal(correlationId: string, terminal: OperationTermi
 let tablesReady = false, tablesAvailable = true
 
 function buildVersion() {
-  return safeOperationVersion(process.env.VIDEO_STUDIO_BUILD_VERSION) || safeOperationVersion(process.env.npm_package_version) || 'unknown'
+  return safeOperationVersion(process.env.VIDEO_STUDIO_BUILD_VERSION) || safeOperationVersion(process.env.BUILD_VERSION) || 'unknown'
+}
+function packageVersion() {
+  return safeOperationVersion(process.env.npm_package_version)
 }
 
 export function initOperationCorrelation() {
@@ -79,7 +82,7 @@ export function initOperationCorrelation() {
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     domain TEXT NOT NULL, parent_id TEXT, round_kind TEXT NOT NULL, round_index INTEGER NOT NULL DEFAULT 0,
     round_key TEXT, operation_id TEXT, business_task_id TEXT, model_task_id TEXT, stage TEXT,
-    environment TEXT NOT NULL, build_version TEXT NOT NULL, contract_version TEXT, validation_version TEXT,
+    environment TEXT NOT NULL, build_version TEXT NOT NULL, package_version TEXT, contract_version TEXT, validation_version TEXT,
     source_fingerprint TEXT, input_fingerprint TEXT, quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown', trace_reason TEXT,
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
@@ -110,6 +113,7 @@ export function initOperationCorrelation() {
     alias TEXT PRIMARY KEY, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_aliases_target ON operation_correlation_aliases(correlation_id);`)
     const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'package_version')) db.exec('ALTER TABLE operation_correlations ADD COLUMN package_version TEXT')
     if (!columns.some(column => column.name === 'source_fingerprint')) db.exec('ALTER TABLE operation_correlations ADD COLUMN source_fingerprint TEXT')
     if (!columns.some(column => column.name === 'input_fingerprint')) db.exec('ALTER TABLE operation_correlations ADD COLUMN input_fingerprint TEXT')
     if (!columns.some(column => column.name === 'terminal_source')) db.exec("ALTER TABLE operation_correlations ADD COLUMN terminal_source TEXT NOT NULL DEFAULT 'correlation'")
@@ -201,15 +205,15 @@ export function beginBusinessOperation(input: BeginOperationInput, meta?: { crea
   const stamp = now()
   db.prepare(`INSERT INTO operation_correlations
     (id,project_id,domain,parent_id,round_kind,round_index,round_key,operation_id,business_task_id,model_task_id,stage,
-     environment,build_version,contract_version,validation_version,source_fingerprint,input_fingerprint,quota_source,trace_name,trace_state,
+     environment,build_version,package_version,contract_version,validation_version,source_fingerprint,input_fingerprint,quota_source,trace_name,trace_state,
      confirmation_state,persistence_state,terminal_state,termination,terminal_source,terminal_at,result_count,reuse_count,
      http_accepted,model_expected,unknown_facts,historical_facts,runtime_id,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown','correlation',0,0,0,?,?,?,'[]',?,?,?)`)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown','correlation',0,0,0,?,?,?,'[]',?,?,?)`)
     .run(id, input.projectId, input.domain, parent?.id || safeOperationId(input.parentId) || null, roundKind, roundIndex,
       safeOperationId(input.roundKey) || null, crossProject ? null : safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
       safeOperationId(input.modelTaskId) || null, safeOperationStage(input.stage) || null,
       operationEnvironments.includes(input.environment as OperationEnvironment) ? input.environment : operationEnvironment(),
-      safeOperationVersion(input.buildVersion) || buildVersion(),
+      safeOperationVersion(input.buildVersion) || buildVersion(), packageVersion() || null,
       safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null, null, null,
       operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : 'unknown',
       input.httpAccepted === true ? 1 : 0, input.modelExpected === false ? 0 : 1, JSON.stringify(safeOperationFacts(input.unknownFacts)), runtimeId, stamp, stamp)
@@ -466,7 +470,7 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
   })()
 }
 
-const linkKinds = new Set(['storyboard_plan', 'storyboard_review_plan', 'storyboard_repair_plan', 'storyboard_commit_plan', 'canvas_handoff_commit', 'director_tool_draft'])
+const linkKinds = new Set(['storyboard_plan', 'storyboard_review_plan', 'storyboard_repair_plan', 'storyboard_commit_plan', 'storyboard_clip_plan', 'canvas_handoff_commit', 'director_tool_draft'])
 export function recordOperationKey(correlationId: string | undefined, kind: string, key: string): void {
   initOperationCorrelation()
   if (!tablesAvailable) return
