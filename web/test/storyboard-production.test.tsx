@@ -27,7 +27,7 @@ const detail = { id: 'project', shots: [{ id: 'shot', source_scene_id: 'scene', 
   script: { scenes: [{ id: 'scene' }] } } as unknown as ProjectDetail
 const signature = 'a'.repeat(64)
 const result = { scene_ids: ['scene'], design_id: 'design', target_canvas_id: 'new-canvas', shots: detail.shots, visual_profiles: [],
-  shot_visual_bindings: [], created_shots: 0, created_profiles: 0 } as ScriptCanvasResult
+  shot_visual_bindings: [], created_shots: 0, created_profiles: 0, handoff_signature: 'c'.repeat(64) } as ScriptCanvasResult
 function button(text: string) { const value = [...document.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === text || node.getAttribute('aria-label') === text); assert.ok(value, text); return value }
 async function mount(options: { models?: Model[]; complete?: (result: ScriptCanvasResult) => void | Promise<void>; cancel?: () => void; designId?: string | null; sceneIds?: string[]; shotIds?: string[] } = {}) {
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
@@ -208,9 +208,10 @@ test('prepared references can go to production without any text model and preser
   const view = await mount({ models: [], complete: value => { completed.push(value) } })
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.deepEqual(requests.map(request => request.path), ['/api/projects/project', '/api/projects/project/script/canvas/check', '/api/projects/project/script/storyboard/canvas'])
+    assert.deepEqual(requests.map(request => request.path), ['/api/projects/project', '/api/projects/project/script/canvas/check', '/api/projects/project/script/storyboard/canvas', '/api/projects/project/script/storyboard/canvas'])
     assert.deepEqual(requests[1].body, { scene_ids: ['scene'], design_id: 'design' })
     assert.deepEqual(requests[2].body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: true })
+    assert.deepEqual(requests[3].body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: false, handoff_signature: 'c'.repeat(64) })
     assert.deepEqual(completed, [result])
   } finally { await view.destroy() }
 })
@@ -220,7 +221,7 @@ test('production prepares references with automatic skill selection and commits 
   const view = await mount()
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas'])
+    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas', 'storyboard/canvas'])
     assert.match(requests[2].body.request_id, /^[a-f0-9-]{36}$/)
     assert.deepEqual({ ...requests[2].body, request_id: undefined }, { scene_ids: ['scene'], design_id: 'design', signature, model_id: 'default-text', request_id: undefined })
     assert.deepEqual(requests[3].body, { scene_ids: ['scene'], design_id: 'design', signature, profiles: [], reference_usage_version: 1 })
@@ -323,7 +324,7 @@ test('reference commit failures reuse the preparation when its source signature 
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.equal(requests.filter(request => request.path.endsWith('/canvas/prepare')).length, 1)
     assert.equal(requests.filter(request => request.path.endsWith('/canvas/commit')).length, 2)
-    assert.equal(requests.filter(request => request.path.endsWith('/storyboard/canvas')).length, 1)
+    assert.equal(requests.filter(request => request.path.endsWith('/storyboard/canvas')).length, 2)
   } finally { await view.destroy() }
 })
 
@@ -352,7 +353,7 @@ test('a reference commit locks closing and repeated confirmation until the write
     assert.equal(commits, 1)
     assert.equal(cancelled, 0)
     await act(async () => resolveCommit(Response.json(result)))
-    assert.equal(requests.filter(path => path.endsWith('/storyboard/canvas')).length, 1)
+    assert.equal(requests.filter(path => path.endsWith('/storyboard/canvas')).length, 2)
     assert.equal(button('已加入画布').disabled, true)
   } finally { await view.destroy() }
 })
@@ -370,9 +371,10 @@ test('a verified historical pending design prepares its own references after ano
   const view = await mount()
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'project/shot-management', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas'])
+    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'project/shot-management', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas', 'storyboard/canvas'])
     for (const request of requests.filter(request => /\/script\/canvas\/(check|prepare|commit)$/.test(request.path))) assert.equal(request.body.design_id, 'design')
-    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: true })
+    assert.deepEqual(requests.at(-2)!.body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: true })
+    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: false, handoff_signature: 'c'.repeat(64) })
     assert.equal(document.querySelector('[role="alert"]'), null)
   } finally { await view.destroy() }
 })
@@ -389,14 +391,15 @@ test('a historical design with an existing canvas prepares a later scene using t
   const view = await mount({ sceneIds: ['second-scene'], shotIds: ['second-shot'] })
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'project/shot-management', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas'])
+    assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'project/shot-management', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas', 'storyboard/canvas'])
     const references = requests.filter(request => /\/script\/canvas\/(check|prepare|commit)$/.test(request.path))
     assert.equal(references.length, 3)
     for (const request of references) {
       assert.equal(request.body.design_id, 'design')
       assert.deepEqual(request.body.scene_ids, ['second-scene'])
     }
-    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['second-scene'], shot_ids: ['second-shot'], design_id: 'design', mode: 'existing', preflight: true })
+    assert.deepEqual(requests.at(-2)!.body, { scene_ids: ['second-scene'], shot_ids: ['second-shot'], design_id: 'design', mode: 'existing', preflight: true })
+    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['second-scene'], shot_ids: ['second-shot'], design_id: 'design', mode: 'existing', preflight: false, handoff_signature: 'c'.repeat(64) })
     assert.equal(document.querySelector('[role="alert"]'), null)
   } finally { await view.destroy() }
 })
@@ -579,7 +582,7 @@ test('successful reference adoption is not committed again when canvas import ne
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.equal(commits, 1); assert.match(document.body.textContent!, /画布暂时不可用/)
     await act(async () => { button('重试加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
-    assert.equal(commits, 1); assert.equal(imports, 2); assert.equal(reads, 2)
+    assert.equal(commits, 1); assert.equal(imports, 3); assert.equal(reads, 2)
     assert.equal(button('已加入画布').disabled, true)
   } finally { await view.destroy() }
 })
@@ -695,7 +698,7 @@ test('a freshly completed full-scope preparation saves and opens in the same use
   try {
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.equal(opened, 1)
-    assert.deepEqual(requests.filter(r => /\/(prepare|commit|canvas)$/.test(r.path)).map(r => r.path.split('/').at(-1)), ['prepare', 'commit', 'canvas'])
+    assert.deepEqual(requests.filter(r => /\/(prepare|commit|canvas)$/.test(r.path)).map(r => r.path.split('/').at(-1)), ['prepare', 'commit', 'canvas', 'canvas'])
     assert.equal(requests.find(r => r.path.endsWith('/canvas/commit'))!.body.run_id, 'fresh')
   } finally { await view.destroy() }
 })
@@ -864,5 +867,70 @@ test('an incomplete manual addition blocks handoff with the baseline business co
     assert.ok(requests.some(request => request.path.endsWith('/storyboard/canvas')))
     assert.match(document.querySelector('[role="alert"]')!.textContent!, /已有分镜内容不完整/)
     assert.equal(completed, 0)
+  } finally { await view.destroy() }
+})
+
+test('a preflight version change rejects the immediate confirmation and requires a fresh review', async t => {
+  let completed = 0, handoffs = 0
+  const passed = { status: 'verified' as const, reason: '按提交时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: 8, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: 'passed' as const }
+  const changed = { ...passed, reason: '按保存时的原始目标复验通过', review_status: 'not_reviewed' as const }
+  const requests = mockRequests(t, { handoff: init => {
+    const body = JSON.parse(String(init?.body)); handoffs++
+    if (body.preflight) return Response.json({ ...result, plan_acceptance: handoffs === 1 ? passed : changed,
+      handoff_signature: (handoffs === 1 ? 'a' : 'b').repeat(64) })
+    if (handoffs === 2) return Response.json({ code: 'storyboard_production_handoff_changed',
+      detail: '预检后分镜版本、选场、目标或评审状态已变化；请重新查看后再明确确认。' }, { status: 409 })
+    return Response.json({ ...result, plan_acceptance: changed, handoff_signature: 'b'.repeat(64) })
+  } })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0, 'a changed version is never handed to the canvas')
+    assert.match(document.querySelector('[role="alert"]')!.textContent!, /已变化/)
+    const canvasRequests = () => requests.filter(request => request.path.endsWith('/storyboard/canvas'))
+    assert.deepEqual(canvasRequests().map(request => [request.body.preflight, request.body.handoff_signature]),
+      [[true, undefined], [false, 'a'.repeat(64)]])
+
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.match(document.querySelector('[role="status"]')!.textContent!, /成稿独立评审未进行/)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+    assert.deepEqual(canvasRequests().slice(-2).map(request => [request.body.preflight, request.body.handoff_signature]),
+      [[true, undefined], [false, 'b'.repeat(64)]])
+  } finally { await view.destroy() }
+})
+
+test('a paused existing-canvas handoff revalidates the exact version before calling completion', async t => {
+  let completed = 0, handoffs = 0
+  const judgment = { status: 'verified' as const, reason: '按提交时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: 8, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: 'not_reviewed' as const }
+  const requests = mockRequests(t, { handoff: init => {
+    const body = JSON.parse(String(init?.body)); handoffs++
+    if (body.preflight) return Response.json({ ...result, plan_acceptance: judgment, handoff_signature: (handoffs < 3 ? 'a' : 'b').repeat(64) })
+    if (handoffs === 2) return Response.json({ code: 'storyboard_production_handoff_changed',
+      detail: '预检后分镜版本、选场、目标或评审状态已变化；请重新查看后再明确确认。' }, { status: 409 })
+    return Response.json({ ...result, plan_acceptance: judgment, handoff_signature: 'b'.repeat(64) })
+  } })
+  const view = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(button('仍然加入画布').disabled, false)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0)
+    assert.match(document.querySelector('[role="alert"]')!.textContent!, /已变化/)
+    assert.equal([...document.querySelectorAll('button')].some(node => node.textContent === '仍然加入画布'), false,
+      'a rejected confirmation returns to the review step instead of reusing the stale result')
+    const canvasRequests = () => requests.filter(request => request.path.endsWith('/storyboard/canvas'))
+    assert.deepEqual(canvasRequests().map(request => [request.body.preflight, request.body.handoff_signature]),
+      [[true, undefined], [false, 'a'.repeat(64)]])
+    assert.ok(canvasRequests().every(request => request.body.design_id === 'design'))
+
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.match(document.querySelector('[role="status"]')!.textContent!, /成稿独立评审未进行/)
+    await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 1)
+    assert.deepEqual(canvasRequests().slice(-2).map(request => [request.body.preflight, request.body.handoff_signature]),
+      [[true, undefined], [false, 'b'.repeat(64)]])
   } finally { await view.destroy() }
 })

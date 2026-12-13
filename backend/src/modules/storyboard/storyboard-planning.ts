@@ -1239,7 +1239,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
   })
   app.post('/api/projects/:id/script/storyboard/canvas', async request => {
     const { id } = z.object({ id: z.string().min(1) }).parse(request.params), input = scope.extend({ mode: z.enum(['existing', 'scene']),
-      design_id: z.string().min(1).nullable().optional(), shot_ids: ids.min(1).optional(), preflight: z.boolean().optional() }).parse(request.body)
+      design_id: z.string().min(1).nullable().optional(), shot_ids: ids.min(1).optional(), preflight: z.boolean().optional(),
+      handoff_signature: z.string().length(64).optional() }).parse(request.body)
     if (input.mode !== 'existing') fail('加入画布前必须先规划并确认分镜，不再支持直接按场次创建镜头')
     return db.transaction(() => {
       const state = snapshot(id, input.scene_ids, context, input.design_id)
@@ -1277,6 +1278,25 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       if (checkScriptCanvasPreparation(id, input.scene_ids, context, input.design_id).needs_analysis.length) {
         fail('所选场次的分镜参考设定尚未整理，请先整理人物、场景与道具引用后加入画布')
       }
+      // Bind the reviewed version, selected scope, target and review evidence,
+      // not the canvas creation outcome. This keeps a retry after a committed
+      // response idempotent while any content/target/review change is rejected.
+      const handoffSignature = storyboardValueSignature({ version: 1, production,
+        design_id: designScope, source_signature: state.signature,
+        scene_ids: [...input.scene_ids].sort(), selected_shot_ids: input.shot_ids ? [...input.shot_ids].sort() : null,
+        shots: state.shots.map(shot => ({ id: shot.id, content: storyboardShotContentSignature(shot) })).sort((left, right) => left.id.localeCompare(right.id)),
+        scene_durations: Object.fromEntries(input.scene_ids.map(sceneId =>
+          [sceneId, context.script(id).scenes.find(scene => scene.id === sceneId)?.duration ?? null])) })
+      if (input.preflight === false) {
+        if (!input.handoff_signature) {
+          throw Object.assign(new Error('正式确认缺少预检版本回执；请重新查看分镜、选场和评审状态后再确认。'),
+            { statusCode: 409, code: 'storyboard_production_confirmation_required' })
+        }
+        if (input.handoff_signature !== handoffSignature) {
+          throw Object.assign(new Error('预检后分镜版本、选场、目标或评审状态已变化；请重新查看后再明确确认。'),
+            { statusCode: 409, code: 'storyboard_production_handoff_changed' })
+        }
+      }
       // Preflight runs the same target and scope checks without creating the
       // pending design canvas. A cancelled review notice therefore leaves no
       // empty canvas, node, or handoff observation behind. Confirmation calls
@@ -1287,7 +1307,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
           is_new_model_call: false, request_category: 'local_reuse', reused_items: input.shot_ids?.length ?? state.shots.length })
       }
       return { ...canvasResult(id, input.scene_ids, undefined, input.shot_ids || (input.design_id ? state.shots.map(shot => shot.id) : undefined)),
-        plan_acceptance: production }
+        plan_acceptance: production, handoff_signature: handoffSignature }
     }).immediate()
   })
 }

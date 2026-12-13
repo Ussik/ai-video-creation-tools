@@ -26,12 +26,14 @@ type Phase = 'checking' | 'preparing' | 'committing' | 'handoff' | null
 const progress: Record<NonNullable<Phase>, string> = {
   checking: '正在检查分镜与参考设定', preparing: '正在整理参考', committing: '正在保存设定并准备画布', handoff: '正在打开画布',
 }
+const handoffConflict = (issue: unknown) => ['storyboard_production_handoff_changed', 'storyboard_production_confirmation_required']
+  .includes((issue as { code?: string } | null)?.code || '')
 
 export default function StoryboardProductionDialog(props: StoryboardProductionDialogProps) {
   const { projectId, sceneIds, shotIds, designId, models } = props
   const eligibleModels = useMemo(() => models.filter(model => model.modality === 'text' && model.enabled), [models])
   const [phase, setPhase] = useState<Phase>(null), [error, setError] = useState(''), [completed, setCompleted] = useState(false)
-  const [paused, setPaused] = useState<{ result: ScriptCanvasResult; message: string; unverified: boolean; pendingCanvas: boolean } | null>(null)
+  const [paused, setPaused] = useState<{ result: ScriptCanvasResult; message: string; unverified: boolean } | null>(null)
   const scopeKey = JSON.stringify([projectId, sceneIds, shotIds, designId])
   const latest = useRef(props); latest.current = props
   const liveScope = useRef(scopeKey); liveScope.current = scopeKey
@@ -69,6 +71,12 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     else controller.current?.abort()
     operation.current = false; transition(null)
     latest.current.onCancel()
+  }
+  async function confirmHandoff(preflight: ScriptCanvasResult, signal: AbortSignal) {
+    return api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
+      scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: false,
+      ...(preflight.handoff_signature ? { handoff_signature: preflight.handoff_signature } : {}),
+    }), signal })
   }
   async function start(action: ReferenceAction = 'continue') {
     if (operation.current || completed || recovery.loading || recovery.restoreError || uncertainReference && action !== 'abandon' || !sceneIds.length || !shotIds.length) return
@@ -140,20 +148,18 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
         if (!active()) return
         if (storyboardAcceptanceReviewGap(result.plan_acceptance)) {
           setPaused({ result, unverified: result.plan_acceptance?.status === 'legacy_unverified',
-            pendingCanvas: !!result.design_id && !result.target_canvas_id,
             message: storyboardAcceptanceNotice(result.plan_acceptance, {
               scene: sceneId => detail.script.scenes.find(scene => scene.id === sceneId)?.heading,
               shot: shotId => detail.shots.find(shot => shot.id === shotId)?.title,
             }) })
           return
         }
-        if (result.design_id && !result.target_canvas_id) {
-          const confirmed = await api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
-            scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: false,
-          }), signal: abort.signal })
-          if (!active()) return
-          imported.current = confirmed
-        } else imported.current = result
+        // Building a new canvas, reusing one, or updating an existing plan all
+        // go through the formal confirmation against the exact preflight
+        // revision. The client never hands the preflight result straight to
+        // the canvas writer.
+        imported.current = await confirmHandoff(result, abort.signal)
+        if (!active()) return
       }
       transition('handoff')
       await latest.current.onComplete(imported.current)
@@ -171,33 +177,35 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
         if (!active()) return
         if (snapshot?.preparation?.state === 'failed' && snapshot.preparation.can_continue) return
       }
-      if (active()) setError(`${imported.current ? '分镜已准备，打开画布失败：' : ''}${issue instanceof Error ? issue.message : String(issue)}`)
+      if (active()) setError(handoffConflict(issue)
+        ? `预检或确认凭据已失效，未加入画布。${issue instanceof Error ? issue.message : String(issue)}`
+        : `${imported.current ? '分镜已准备，打开画布失败：' : ''}${issue instanceof Error ? issue.message : String(issue)}`)
     } finally {
       if (active()) { operation.current = false; transition(null) }
     }
   }
   async function completePaused() {
     if (!paused || operation.current) return
-    const { result, unverified, pendingCanvas } = paused
+    const { result, unverified } = paused
     operation.current = true; transition('committing'); setError('')
     const abort = new AbortController(); controller.current = abort
     try {
-      // The first call was a read-only preflight. Confirmation revalidates the
-      // current saved version before creating a pending design canvas and hands
-      // the returned result to the caller. A double click is blocked by
-      // operation.current, and the server creates at most one canvas.
-      const confirmed = pendingCanvas
-        ? await api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
-          scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: false,
-        }), signal: abort.signal })
-        : result
+      // The first call was a read-only preflight. Formal confirmation is a
+      // second, complete server revalidation against the exact revision the
+      // user saw. A double click is blocked by operation.current.
+      const confirmed = await confirmHandoff(result, abort.signal)
       if (!mounted.current || abort.signal.aborted) return
       imported.current = confirmed
       transition('handoff')
       await latest.current.onComplete(confirmed)
       if (mounted.current) { setCompleted(true); setPaused(null) }
     } catch (issue) {
-      if (mounted.current) setError(`${unverified ? '分镜目标未核验' : '分镜仍有未独立评审的内容'}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
+      if (mounted.current) {
+        if (handoffConflict(issue)) {
+          imported.current = null; setPaused(null)
+          setError(`预检或确认凭据已失效，未加入画布。${issue instanceof Error ? issue.message : String(issue)}`)
+        } else setError(`${unverified ? '分镜目标未核验' : '分镜仍有未独立评审的内容'}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
+      }
     } finally {
       if (mounted.current) { operation.current = false; transition(null) }
     }

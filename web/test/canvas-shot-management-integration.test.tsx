@@ -161,7 +161,7 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
     if (path.endsWith('/script/canvas/check')) return Response.json({ signature, scene_ids: [scene.id], needs_analysis: references ? (prepared ? [] : [scene.id]) : historicalExisting ? [scene.id] : [], profiles: [] })
     if (references && path.endsWith('/script/canvas/prepare')) return Response.json({ signature, scene_ids: [scene.id], profiles: [], reference_usage_version: 1 })
     if (references && path.endsWith('/script/canvas/commit')) { prepared = true; installReferences(); return Response.json({}) }
-    if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design',
+    if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design', handoff_signature: 'd'.repeat(64),
       target_canvas_id: references.pending && body.preflight ? null : projectId,
       shots: detail.shots.filter(shot => body.shot_ids.includes(shot.id)), visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0,
       ...(references.reviewGap ? { plan_acceptance: { status: 'verified', reason: '按提交时的原始目标复验通过', mode: 'update', duration_mode: 'preserve',
@@ -389,7 +389,7 @@ test('preparing references for an existing canvas keeps the complete result duri
     assert.ok(save)
     assert.equal(save.body.nodes.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
     assert.equal(save.body.nodes.find((node: any) => node.shot_id === 'old-shot').settings.visual_dependencies, true)
-    assert.equal(server.requests.filter(request => request.path.endsWith('/script/storyboard/canvas')).length, 1)
+    assert.equal(server.requests.filter(request => request.path.endsWith('/script/storyboard/canvas')).length, 2)
     assert.equal(server.requests.filter(request => request.path.endsWith('/canvas/prepare')).length, 1)
   } finally { await view.destroy() }
 })

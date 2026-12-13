@@ -56,6 +56,7 @@
 `POST /api/projects/:id/script/storyboard/canvas` 的响应新增：
 
 ```ts
+handoff_signature?: string
 plan_acceptance?: {
   status: 'verified' | 'legacy_unverified'
   reason: string
@@ -87,7 +88,7 @@ plan_acceptance?: {
 ```
 
 - `verified`：所选范围全部按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration`、`review_status` 可直接用于画布侧判断。`scene_ids`/`shot_ids` 是完整原目标，不一定等于本次交接镜头；`scene_judgments`、`verified_scene_ids` 只列本次实际选择的场次。
-- `legacy_unverified`：所选范围并非全部可复验。可能是纯历史分镜，也可能是新方案与历史场次混选；`verified_scene_ids` / `legacy_scene_ids` / `scene_judgments` 给出逐场结果。画布不得把这种结果改称“已复核通过”，也不得把混合状态显示成全体已验。
+- `legacy_unverified`：所选范围并非全部可复验。可能是纯历史分镜，也可能是新方案与历史场次混选；`verified_scene_ids` / `legacy_scene_ids` / `scene_judgments` 给出逐场结果。画布不得把这种结果改称“已复核通过”，也不得把混合状态显示成全体已验；前端提示逐场列出“已复验通过 / 成稿独立评审未进行 / 含未评审补加或手改 / 缺少原始目标验收记录”，不能把新验收场次也归成历史。
 - 每个场次按最新已保存世代及其验收证据判定：较新的保存版本缺少 acceptance 时，旧 acceptance 不能抵新，返回 409 `storyboard_production_acceptance_missing`；未保存预览不构成世代。多个场次分别保存时逐场选用各自最新验收；多份目标不同时 `credential_id`、`target_duration`、`review_status` 为 null。同一时刻存在多个无法唯一归属的已保存版本时返回 409 `storyboard_production_acceptance_ambiguous`。
 - 共享总时长目标的验收在部分选场时仍核对全部场次、固定逐镜时长、丢镜和合计；独立逐场目标只核对所选场次，未选场次的时长/镜头时长/旧镜变化不阻塞当前部分制作。共享目标不能通过只选子集绕过。
 - 一次 update 保存可以沿用分属不同方案的旧镜；验收按场次绑定实际镜头所属方案，不把跨方案更新当成项目级歧义。显式或省略 `design_id` 交接时，都取该场最新保存版本及其对应方案。只有同一场次内部镜头归属互相冲突或证据缺失时，才对该场返回 409 `storyboard_production_acceptance_ambiguous`，其他场次仍可交接；重新保存该场次即可恢复。旧数据没有 `shot_designs` 时按仍可查到的镜头归属兼容；无法确证归属的旧记录只保守拒绝相关场次。
@@ -98,13 +99,15 @@ plan_acceptance?: {
 - 固定场次时长、指定总时长与 `reestimate` 分别以保存时的场次/逐镜时长和总时长为目标；不会因为源库旧时长是 30 秒而拦截合法的指定总时长 40 秒。只有无总时长且 `preserve` 时才额外核对源场次时长。
 - 旧规则证据直接转制作形成的验收记录没有 target-bound 凭据，`review_status` 返回 `not_reviewed`，表示独立评审未进行，不表示通过。
 - 来源在保存后变化返回 422 `storyboard_production_source_changed`，与历史 422 行为一致。
-- 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_*`；画布不应重试写图或交接。
+- 失败时接口返回 409/422，`code` 可能是 `storyboard_candidate_changed`、`storyboard_candidate_scope_shrunk`、`storyboard_model_changed`、`storyboard_target_ambiguous`、`storyboard_target_*`、`storyboard_review_not_accepted`、`storyboard_production_source_changed`、`storyboard_production_shot_duration_changed`、`storyboard_production_confirmation_required`、`storyboard_production_handoff_changed`、`storyboard_production_*`；画布不应重试写图或交接。
 
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
 
 规划页、制作确认弹窗和画布直接交接都会读取 `scene_judgments` 与 `unreviewed_shot_ids`：逐场列出缺少独立评审的场次、补加镜头或历史场次，制作弹窗在继续前要求明确确认。提示只复用现有展示，不新增模型评审，也不写入画布节点。
 
-制作确认弹窗先以 `preflight: true` 调用同一个 canvas 交接接口：完整执行目标、选场、丢镜、时长、评审和参考准备检查，但不创建待建方案画布、不写节点、不记录交接派发。用户取消、关闭、按 ESC 或点外只结束预检。明确继续时以 `preflight: false` 再调用一次，服务端按当前版本重新复验后才创建待建画布；创建是幂等的，双击或重试不会重复建画布。确认接口的 `plan_acceptance` 与响应镜头仍是同一份交接结果；创建失败时停在原提示，可重试或关闭。
+制作确认弹窗先以 `preflight: true` 调用同一个 canvas 交接接口：完整执行目标、选场、丢镜、时长、评审和参考准备检查，但不创建待建方案画布、不写节点、不记录交接派发。响应携带 `handoff_signature`，绑定用户看到的实际版本：完整 `plan_acceptance`（含逐场评审状态、acceptance id、补加/手改镜头）、实际选场与镜头、逐镜内容签名、来源签名、设计范围和目标时长。`handoff_signature` 不包含画布创建结果，因此确认成功后的网络重试仍可幂等返回同一画布。
+
+用户取消、关闭、按 ESC 或点外只结束预检。明确继续时，新建画布、已有画布、update 以及暂停后继续都统一以 `preflight: false` + 原 `handoff_signature` 再调用一次。服务端在任何画布创建/更新和完成回调之前重新复验并比较签名；同内容重存产生新 acceptance、`audio_plan` 或评审相关文本变化、选场/目标/来源变化都会返回 409 `storyboard_production_handoff_changed`。缺少签名返回 409 `storyboard_production_confirmation_required`。发生冲突时不创建/更新画布、不写节点、不调用完成回调；客户端丢弃旧预检，要求重新查看后明确确认。直接调用可继续省略 `preflight` 字段；一旦显式发送 `preflight: false` 就必须带签名，不能凭无凭证的确认绕过。
 
 ## 预览过期与重新打开
 

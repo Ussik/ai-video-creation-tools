@@ -1520,6 +1520,8 @@ test('canvas preflight leaves a pending design untouched until an idempotent con
     pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
   }
   assert.equal(before.pending, 1)
+  const originalAudio = JSON.stringify({ version: 1, speech: [], sound_effects: [], music: '', silent: true })
+  run('UPDATE shots SET audio_plan=? WHERE id=?', originalAudio, saved.shots[0].id)
   const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
   assert.equal(preflight.plan_acceptance.status, 'verified')
   assert.deepEqual({
@@ -1528,23 +1530,32 @@ test('canvas preflight leaves a pending design untouched until an idempotent con
     pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
   }, before, 'preflight and cancellation create no canvas, node or pending change')
 
-  run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), saved.shots[0].id)
-  const stale = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false }, 409)
-  assert.equal(stale.code, 'storyboard_production_shots_lost')
+  const signature = preflight.handoff_signature as string
+  assert.match(signature, /^[a-f0-9]{64}$/)
+  const missingSignature = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false }, 409)
+  assert.equal(missingSignature.code, 'storyboard_production_confirmation_required')
+  run('UPDATE shots SET audio_plan=? WHERE id=?', JSON.stringify({ version: 1, speech: [], sound_effects: [], music: '', silent: false }), saved.shots[0].id)
+  const changedVersion = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: signature }, 409)
+  assert.equal(changedVersion.code, 'storyboard_production_handoff_changed')
   assert.deepEqual({
     canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
     pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
-  }, { canvases: before.canvases, pending: 1 }, 'confirmation revalidates before creating anything')
+  }, { canvases: before.canvases, pending: 1 }, 'a changed version creates nothing')
+  run('UPDATE shots SET audio_plan=? WHERE id=?', originalAudio, saved.shots[0].id)
+
+  run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), saved.shots[0].id)
+  const stale = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: signature }, 409)
+  assert.equal(stale.code, 'storyboard_production_shots_lost')
   run('UPDATE shots SET deleted_at=NULL WHERE id=?', saved.shots[0].id)
 
-  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false })
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: signature })
   assert.equal(confirmed.plan_acceptance.status, 'verified')
   assert.ok(confirmed.target_canvas_id)
   assert.equal(one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending, 0)
   assert.equal(all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length, before.canvases + 1)
   assert.equal(all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length, before.nodes,
     'confirmation creates the empty canvas only; node writes remain a canvas concern')
-  const again = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false })
+  const again = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: signature })
   assert.equal(again.target_canvas_id, confirmed.target_canvas_id)
   assert.equal(all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length, before.canvases + 1,
     'a double confirmation or retry does not create a second canvas')
@@ -1569,4 +1580,105 @@ test('a shared total target still blocks a partial selection when a sibling shot
   run('UPDATE shots SET deleted_at=NULL WHERE id=?', aShot.id)
   const restored = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' })
   assert.equal(restored.plan_acceptance.status, 'verified')
+})
+
+test('a same-content resave after preflight changes the review version and requires a fresh confirmation', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const redesign = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  f.setReview({ issues: [] })
+  const review = await f.invoke('review', { signature: redesign.signature, model_id: 'mock-text', mode: 'redesign',
+    instructions: redesign.instructions, duration_mode: 'preserve', plan_credential_id: redesign.plan_credential_id, scenes: draftScenes(redesign) })
+  assert.equal(review.status, 'passed')
+  const saved = await f.invoke('commit', { signature: redesign.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: review.review_id, mode: 'redesign', instructions: redesign.instructions, scenes: draftScenes(redesign) })
+  const designId = saved.design_id as string
+  const shotIds = saved.shots.map((item: { id: string }) => item.id)
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
+  assert.equal(preflight.plan_acceptance.review_status, 'passed')
+  assert.match(preflight.handoff_signature, /^[a-f0-9]{64}$/)
+  const before = {
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+    pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
+  }
+
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [
+    { ...shot(4), shot_id: shotIds[0] }, { ...shot(4, 'A收束'), shot_id: shotIds[1] },
+  ] }] })
+  const update = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: update.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: update.plan_credential_id, mode: 'update', instructions: update.instructions, scenes: draftScenes(update) })
+
+  const stale = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature }, 409)
+  assert.equal(stale.code, 'storyboard_production_handoff_changed')
+  assert.deepEqual({
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+    pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
+  }, before, 'the stale confirmation creates no canvas, node or pending change')
+
+  const fresh = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
+  assert.equal(fresh.plan_acceptance.status, 'verified')
+  assert.equal(fresh.plan_acceptance.scene_judgments[0].review_status, 'not_reviewed')
+  assert.notEqual(fresh.plan_acceptance.scene_judgments[0].acceptance_id, preflight.plan_acceptance.scene_judgments[0].acceptance_id)
+  const confirmed = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: fresh.handoff_signature })
+  assert.equal(confirmed.plan_acceptance.scene_judgments[0].review_status, 'not_reviewed')
+  assert.ok(confirmed.target_canvas_id)
+})
+
+test('a source change after preflight rejects confirmation before any canvas write', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '来源收束')] }] })
+  const plan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: 'redesign', instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
+  const before = {
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+    pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
+  }
+  const changed = await app.inject({ method: 'PATCH', url: `/api/script-scenes/${f.scene.id}`, payload: { action: '预检后改写来源动作' } })
+  assert.equal(changed.statusCode, 200, changed.body)
+  const rejected = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing',
+    preflight: false, handoff_signature: preflight.handoff_signature }, 422)
+  assert.equal(rejected.code, 'storyboard_production_source_changed')
+  assert.deepEqual({
+    canvases: all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length,
+    nodes: all<{ id: string }>('SELECT id FROM canvas_nodes WHERE project_id=?', f.project.id).length,
+    pending: one<{ canvas_pending: number }>('SELECT canvas_pending FROM storyboard_designs WHERE id=?', designId)!.canvas_pending,
+  }, before)
+})
+
+test('a preflight signature still works after a service restart and remains idempotent', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '重启收束')] }] })
+  const plan = await f.plan({ scene_ids: [f.scene.id], mode: 'redesign' })
+  const saved = await f.invoke('commit', { signature: plan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: plan.plan_credential_id, mode: 'redesign', instructions: plan.instructions, scenes: draftScenes(plan) })
+  const designId = saved.design_id as string
+  await f.prepareReferences([f.scene.id])
+  const preflight = await f.invoke('canvas', { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: true })
+  const restarted = Fastify(); t.after(() => restarted.close())
+  registerStoryboardPlanningRoutes(restarted, f.context)
+  registerScriptCanvasRoutes(restarted, f.context)
+  const confirm = async () => restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/canvas`,
+    payload: { scene_ids: [f.scene.id], design_id: designId, mode: 'existing', preflight: false, handoff_signature: preflight.handoff_signature } })
+  const first = await confirm()
+  assert.equal(first.statusCode, 200, first.body)
+  assert.equal(first.json().plan_acceptance.status, 'verified')
+  const before = all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length
+  const retry = await confirm()
+  assert.equal(retry.statusCode, 200, retry.body)
+  assert.equal(retry.json().target_canvas_id, first.json().target_canvas_id)
+  assert.equal(all<{ id: string }>('SELECT id FROM project_canvases WHERE project_id=?', f.project.id).length, before)
 })

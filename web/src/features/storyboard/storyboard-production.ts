@@ -19,17 +19,29 @@ export function storyboardAcceptanceNotice(acceptance?: StoryboardProductionJudg
   if (!acceptance) return ''
   const sceneLabel = (id: string) => labels.scene?.(id) || acceptanceScene(id)
   const shotLabel = (id: string) => labels.shot?.(id) || acceptanceShot(id)
-  if (acceptance.status === 'legacy_unverified') {
+  const judgments = acceptance.scene_judgments || []
+  if (acceptance.status === 'legacy_unverified' && !judgments.length) {
     const reason = (acceptance.reason || '按当前有效镜头继续').replace(/[。；;]\s*$/, '')
     return `历史分镜没有原始目标验收记录：${reason}；继续只会使用当前已保存镜头，不会显示为独立评审通过。`
   }
-  const judgments = acceptance.scene_judgments || []
-  const legacyScenes = judgments.filter(judgment => judgment.status === 'legacy_unverified')
+  // A mixed handoff is not one historical batch. Name every selected scene and
+  // its actual state instead of saying all of them lack an original target.
+  if (acceptance.status === 'legacy_unverified') {
+    const parts = judgments.map(judgment => {
+      const label = sceneLabel(judgment.scene_id)
+      if (judgment.status === 'legacy_unverified') return `${label}缺少原始目标验收记录`
+      if (judgment.unreviewed_shot_ids?.length) return `${label}含未独立评审的${quote(judgment.unreviewed_shot_ids.map(shotLabel))}`
+      if (judgment.review_status === 'passed') return `${label}已按原目标复验并通过`
+      if (judgment.review_status === 'warnings') return `${label}已按原目标复验但有提醒`
+      if (judgment.review_status === 'not_reviewed') return `${label}已按原目标复验，成稿独立评审未进行`
+      return `${label}含未独立评审的补加内容或混合评审状态`
+    })
+    return `分镜未全部按原始目标复验；${parts.join('；')}。`
+  }
   const notReviewed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === 'not_reviewed')
   const mixed = judgments.filter(judgment => judgment.status === 'verified' && judgment.review_status === null)
   const manual = judgments.filter(judgment => judgment.unreviewed_shot_ids?.length)
   const gaps: string[] = []
-  if (legacyScenes.length) gaps.push(`${quote(legacyScenes.map(judgment => sceneLabel(judgment.scene_id)))}缺少原始目标验收记录`)
   if (notReviewed.length) gaps.push(`${quote(notReviewed.map(judgment => sceneLabel(judgment.scene_id)))}的成稿独立评审未进行`)
   if (mixed.length) gaps.push(`${quote(mixed.map(judgment => sceneLabel(judgment.scene_id)))}含未独立评审的补加内容或混合评审状态`)
   for (const judgment of manual) {

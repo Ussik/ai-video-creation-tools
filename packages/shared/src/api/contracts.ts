@@ -486,6 +486,10 @@ export interface ScriptCanvasResult {
   updated_shot_ids?: string[]
   /** Present on storyboard handoff: server revalidation of the original plan target. */
   plan_acceptance?: import('../storyboard/storyboard-planning-types.js').StoryboardProductionJudgment
+  /** Opaque server revision of the exact handoff the user reviewed. A formal
+   * confirmation must send it back; any version, scope, target, shot content or
+   * review change is rejected before creating/updating a canvas. */
+  handoff_signature?: string
 }
 export interface VisualBoardPreview {
   prompt_document?: boolean
