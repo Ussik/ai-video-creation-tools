@@ -19,7 +19,7 @@ export type OperationCorrelationRow = {
   trace_name: string; trace_state: OperationTraceState; trace_id: string | null; root_span_id: string | null;
   confirmation_state: OperationConfirmationState; persistence_state: OperationPersistenceState;
   terminal_state: OperationTerminalState; termination: OperationTermination; terminal_at: number; result_count: number; reuse_count: number;
-  unknown_facts: string; runtime_id: string; created_at: string; updated_at: string;
+  http_accepted: number; unknown_facts: string; runtime_id: string; created_at: string; updated_at: string;
 }
 export type OperationCorrelationAttemptRow = {
   correlation_id: string; request_id: string; model_task_id: string | null; round_key: string | null; stage: string | null;
@@ -48,7 +48,7 @@ type BeginOperationInput = {
   id?: string; projectId: string; domain: OperationDomain; operationId?: string; businessTaskId?: string; modelTaskId?: string;
   stage?: string; roundKind?: OperationRoundKind; parentId?: string; roundIndex?: number; roundKey?: string;
   contractVersion?: string; validationVersion?: string; quotaSource?: OperationQuotaSource;
-  environment?: OperationEnvironment; buildVersion?: string; unknownFacts?: readonly string[];
+  environment?: OperationEnvironment; buildVersion?: string; unknownFacts?: readonly string[]; httpAccepted?: boolean;
 }
 type DispatchInput = { requestId?: unknown; modelTaskId?: unknown; projectId?: string; stage?: unknown; transportKind?: unknown;
   resultReused?: unknown; resultCount?: unknown; reuseCount?: unknown }
@@ -62,7 +62,22 @@ type OutcomeInput = { terminalState?: OperationTerminalState; termination?: Oper
   observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean }
 
 const runtimeId = randomUUID()
-let tablesReady = false
+const terminalListeners = new Map<string, Set<() => void>>()
+export function onOperationTerminal(correlationId: string, listener: () => void): () => void {
+  const safeId = safeOperationId(correlationId)
+  if (!safeId) return () => {}
+  const listeners = terminalListeners.get(safeId) || new Set<() => void>()
+  listeners.add(listener); terminalListeners.set(safeId, listeners)
+  return () => { listeners.delete(listener); if (!listeners.size && terminalListeners.get(safeId) === listeners) terminalListeners.delete(safeId) }
+}
+function notifyOperationTerminal(correlationId: string, terminal: OperationTerminalState) {
+  if (terminal === 'running') return
+  const listeners = terminalListeners.get(correlationId)
+  if (!listeners) return
+  terminalListeners.delete(correlationId)
+  for (const listener of listeners) { try { listener() } catch { /* Export listeners never own business execution. */ } }
+}
+let tablesReady = false, tablesAvailable = true
 
 function buildVersion() {
   return safeOperationVersion(process.env.VIDEO_STUDIO_BUILD_VERSION) || safeOperationVersion(process.env.npm_package_version) || 'unknown'
@@ -70,7 +85,8 @@ function buildVersion() {
 
 export function initOperationCorrelation() {
   if (tablesReady) return
-  db.exec(`CREATE TABLE IF NOT EXISTS operation_correlations (
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS operation_correlations (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     domain TEXT NOT NULL, parent_id TEXT, round_kind TEXT NOT NULL, round_index INTEGER NOT NULL DEFAULT 0,
     round_key TEXT, operation_id TEXT, business_task_id TEXT, model_task_id TEXT, stage TEXT,
@@ -79,7 +95,7 @@ export function initOperationCorrelation() {
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
     termination TEXT NOT NULL DEFAULT 'unknown', terminal_at INTEGER NOT NULL DEFAULT 0, result_count INTEGER NOT NULL DEFAULT 0, reuse_count INTEGER NOT NULL DEFAULT 0,
-    unknown_facts TEXT NOT NULL DEFAULT '[]', runtime_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    http_accepted INTEGER NOT NULL DEFAULT 0, unknown_facts TEXT NOT NULL DEFAULT '[]', runtime_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_project ON operation_correlations(project_id,created_at);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_parent ON operation_correlations(parent_id,round_index);
     CREATE TABLE IF NOT EXISTS operation_correlation_attempts (
@@ -94,18 +110,31 @@ export function initOperationCorrelation() {
     CREATE TABLE IF NOT EXISTS operation_correlation_aliases (
     alias TEXT PRIMARY KEY, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_aliases_target ON operation_correlation_aliases(correlation_id);`)
-  const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
-  if (!columns.some(column => column.name === 'terminal_at')) db.exec('ALTER TABLE operation_correlations ADD COLUMN terminal_at INTEGER NOT NULL DEFAULT 0')
+    const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'terminal_at')) db.exec('ALTER TABLE operation_correlations ADD COLUMN terminal_at INTEGER NOT NULL DEFAULT 0')
+    if (!columns.some(column => column.name === 'http_accepted')) db.exec('ALTER TABLE operation_correlations ADD COLUMN http_accepted INTEGER NOT NULL DEFAULT 0')
+  } catch { tablesAvailable = false }
   tablesReady = true
+}
+
+export function operationCorrelationAvailable() {
+  initOperationCorrelation()
+  return tablesAvailable
+}
+
+export function operationCorrelationHttpAccepted(correlationId: string): boolean {
+  return row(correlationId)?.http_accepted === 1
 }
 
 function row(id: string): OperationCorrelationRow | undefined {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   return one<OperationCorrelationRow>('SELECT * FROM operation_correlations WHERE id=?', id)
 }
 
 function aliasTarget(alias: string): OperationCorrelationRow | undefined {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const target = one<{ correlation_id: string }>('SELECT correlation_id FROM operation_correlation_aliases WHERE alias=?', alias)
   return target ? row(target.correlation_id) : undefined
 }
@@ -123,6 +152,7 @@ export function resolveOperationCorrelation(value: string): OperationCorrelation
 
 export function beginBusinessOperation(input: BeginOperationInput): OperationCorrelationRow | undefined {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const requested = safeOperationId(input.id) || randomUUID()
   const existing = row(requested) || aliasTarget(requested)
   if (existing) {
@@ -137,9 +167,9 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
       unknown_facts: mergeOperationFacts(existing.unknown_facts, input.unknownFacts),
     }
     db.prepare(`UPDATE operation_correlations SET operation_id=?,business_task_id=?,model_task_id=?,stage=?,contract_version=?,
-      validation_version=?,quota_source=?,unknown_facts=?,updated_at=? WHERE id=?`).run(next.operation_id || null, next.business_task_id || null,
+      validation_version=?,quota_source=?,http_accepted=max(http_accepted,?),unknown_facts=?,updated_at=? WHERE id=?`).run(next.operation_id || null, next.business_task_id || null,
       next.model_task_id || null, next.stage || null, next.contract_version || null, next.validation_version || null, next.quota_source,
-      JSON.stringify(next.unknown_facts), now(), existing.id)
+      input.httpAccepted === true ? 1 : 0, JSON.stringify(next.unknown_facts), now(), existing.id)
     return row(existing.id)
   }
   const id = requested
@@ -151,8 +181,8 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
   db.prepare(`INSERT INTO operation_correlations
     (id,project_id,domain,parent_id,round_kind,round_index,round_key,operation_id,business_task_id,model_task_id,stage,
      environment,build_version,contract_version,validation_version,quota_source,trace_name,trace_state,
-     confirmation_state,persistence_state,terminal_state,termination,terminal_at,result_count,reuse_count,unknown_facts,runtime_id,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown',0,0,0,?,?,?,?)`)
+     confirmation_state,persistence_state,terminal_state,termination,terminal_at,result_count,reuse_count,http_accepted,unknown_facts,runtime_id,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown',0,0,0,?,?,?,?,?)`)
     .run(id, input.projectId, input.domain, parent?.id || safeOperationId(input.parentId) || null, roundKind, roundIndex,
       safeOperationId(input.roundKey) || null, safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
       safeOperationId(input.modelTaskId) || null, safeOperationStage(input.stage) || null,
@@ -160,7 +190,7 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
       safeOperationVersion(input.buildVersion) || buildVersion(),
       safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
       operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : 'unknown',
-      JSON.stringify(safeOperationFacts(input.unknownFacts)), runtimeId, stamp, stamp)
+      input.httpAccepted === true ? 1 : 0, JSON.stringify(safeOperationFacts(input.unknownFacts)), runtimeId, stamp, stamp)
   if (parent && id !== parent.id) db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)')
     .run(id, parent.id, stamp)
   return row(id)
@@ -186,6 +216,7 @@ function updateRootModelTask(correlationId: string, modelTaskId?: unknown) {
 
 export function recordOperationDispatch(correlationId: string | undefined, input: DispatchInput): void {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   if (!resolved) return
   const requestId = safeOperationId(input.requestId)
@@ -211,6 +242,7 @@ export function recordOperationDispatch(correlationId: string | undefined, input
 
 export function recordOperationSettlement(correlationId: string | undefined, input: SettlementInput): void {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   if (!resolved) return
   const requestId = safeOperationId(input.requestId)
@@ -247,6 +279,7 @@ export function recordOperationSettlement(correlationId: string | undefined, inp
 
 export function recordOperationTrace(correlationId: string | undefined, value: Partial<OperationCorrelationMetadata> | undefined): void {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   if (!resolved) return
   const traceId = safeOperationId(value?.trace_id)
@@ -259,6 +292,7 @@ export function recordOperationTrace(correlationId: string | undefined, value: P
 
 export function recordOperationOutcome(correlationId: string | undefined, input: OutcomeInput): void {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const resolved = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   if (!resolved) return
   const requestedTerminal: OperationTerminalState = operationTerminalStates.includes(input.terminalState as OperationTerminalState)
@@ -291,6 +325,7 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
     safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
     operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : null,
     JSON.stringify(facts), now(), resolved.id)
+  if (terminal !== 'running') notifyOperationTerminal(resolved.id, terminal)
   // A recovery round is still the same business operation. Intermediate
   // preparation/préflight responses disable propagation explicitly; a known
   // failure/cancel still updates a parent that has not reached a newer terminal.
@@ -310,19 +345,35 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
           JSON.stringify(mergeOperationFacts(parent.unknown_facts, facts)), now(), parent.id)
       } else db.prepare('UPDATE operation_correlations SET unknown_facts=?,updated_at=? WHERE id=?')
         .run(JSON.stringify(mergeOperationFacts(parent.unknown_facts, ['late_terminal_ignored'])), now(), parent.id)
+      if (terminal !== 'running') notifyOperationTerminal(parent.id, terminal)
     }
   }
 }
 
 export function linkOperationAlias(correlationId: string | undefined, aliasValue: unknown): void {
   initOperationCorrelation()
+  if (!tablesAvailable) return
   const target = correlationId ? resolveOperationCorrelation(correlationId) : undefined
   const alias = safeOperationId(aliasValue)
   if (!target || !alias || alias === target.id) return
   const other = row(alias)
   const stamp = now()
+  const lineage = (ancestorId: string, descendant: OperationCorrelationRow) => {
+    let current = descendant.parent_id, seen = new Set<string>()
+    while (current && !seen.has(current)) {
+      if (current === ancestorId) return true
+      seen.add(current)
+      current = row(current)?.parent_id || null
+    }
+    return false
+  }
+  // Never merge a stable parent or an existing round into its own descendant.
+  // Storyboard task ids are also request ids, so a recovery response can echo
+  // the root id; deleting it here loses the original model task and self-links
+  // the child. Lineage aliases are retained as separate rows instead.
+  if (other && (other.id === target.id || lineage(other.id, target) || lineage(target.id, other))) return
   db.transaction(() => {
-    if (other && other.id !== target.id) {
+    if (other) {
       for (const item of all<AttemptRow>('SELECT * FROM operation_correlation_attempts WHERE correlation_id=?', other.id)) {
         db.prepare(`INSERT OR IGNORE INTO operation_correlation_attempts
           (correlation_id,request_id,model_task_id,stage,transport,dispatch_state,settlement_state,delivery,model_success,metrics_only,
@@ -346,6 +397,7 @@ export function correlationIdForModelTask(modelTaskId: unknown, projectId?: stri
   const id = safeOperationId(modelTaskId)
   if (!id) return currentOperationCorrelation()?.id
   initOperationCorrelation()
+  if (!tablesAvailable) return currentOperationCorrelation()?.id
   const existing = one<{ id: string }>('SELECT id FROM operation_correlations WHERE model_task_id=? ORDER BY created_at LIMIT 1', id)
   if (existing) return existing.id
   const aliased = aliasTarget(id)?.id

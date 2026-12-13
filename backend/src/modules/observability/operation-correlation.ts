@@ -12,7 +12,8 @@ import {
 } from '../../infrastructure/observability/operation-correlation.js'
 import { withOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
 import {
-  beginBusinessOperation, beginOperationRound, initOperationCorrelation, linkOperationAlias, operationCorrelationRuntimeId, recordOperationOutcome,
+  beginBusinessOperation, beginOperationRound, initOperationCorrelation, linkOperationAlias, operationCorrelationAvailable,
+  operationCorrelationRuntimeId, recordOperationOutcome,
   resolveOperationCorrelation, operationCorrelationRow as row, type OperationCorrelationAttemptRow, type OperationCorrelationRow,
 } from '../../infrastructure/observability/operation-correlation-store.js'
 
@@ -152,8 +153,9 @@ function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operat
   const snapshot = state?.snapshot && typeof state.snapshot === 'object' ? state.snapshot as Record<string, unknown> : undefined
   const id = taskId || safeOperationId(snapshot?.id)
   const status = String(snapshot?.status || '')
-  const terminal: OperationTerminalState = status === 'succeeded' ? 'succeeded' : status === 'failed' ? 'failed'
-    : status === 'cancelled' ? 'cancelled' : status === 'interrupted' ? 'interrupted' : status === 'running' ? 'running' : 'unknown'
+  const terminal: OperationTerminalState | undefined = !snapshot ? undefined
+    : status === 'succeeded' ? 'succeeded' : status === 'failed' ? 'failed'
+      : status === 'cancelled' ? 'cancelled' : status === 'interrupted' ? 'interrupted' : status === 'running' ? 'running' : 'unknown'
   const resultObject = snapshot?.result && typeof snapshot.result === 'object' ? snapshot.result as Record<string, unknown> : undefined
   const scenes = Array.isArray(resultObject?.scenes) ? resultObject.scenes.length : undefined
   const modelTaskIds = id ? [`storyboard:${id}`] : []
@@ -164,7 +166,7 @@ function storyboardFacts(input: { taskId?: string; requestIds?: string[]; operat
     trace = task ? traceFrom(safeJson(task.trace_context)) : undefined
     if (trace?.trace_id) break
   }
-  return { terminal, trace, modelTaskIds, ...(scenes !== undefined ? { resultCount: scenes } : {}), unknown: snapshot ? [] : ['storyboard_snapshot_unknown'] }
+  return { ...(terminal ? { terminal } : {}), trace, modelTaskIds, ...(scenes !== undefined ? { resultCount: scenes } : {}), unknown: snapshot ? [] : ['storyboard_snapshot_unknown'] }
 }
 
 function canvasFacts(input: { runId?: string; projectId: string; operationResult?: Record<string, unknown> }): DomainFacts | undefined {
@@ -181,10 +183,11 @@ function canvasFacts(input: { runId?: string; projectId: string; operationResult
     const found = runs.find(item => item.id === runId)
     if (found) { status = String(found.state || ''); const profiles = (found.plan as { profiles?: unknown[] } | undefined)?.profiles; resultCount = Array.isArray(profiles) ? profiles.length : undefined; break }
   }
-  const terminal: OperationTerminalState = status === 'complete' ? 'succeeded' : status === 'failed' ? 'failed'
-    : status === 'cancelled' ? 'cancelled' : status === 'partial' ? 'partial' : status === 'unknown' || status === 'interrupted' ? 'interrupted'
-      : status === 'running' || status === 'idle' ? 'running' : 'unknown'
-  return { terminal, ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [], unknown: status ? [] : ['canvas_run_not_persisted'] }
+  const terminal: OperationTerminalState | undefined = !status ? undefined
+    : status === 'complete' ? 'succeeded' : status === 'failed' ? 'failed'
+      : status === 'cancelled' ? 'cancelled' : status === 'partial' ? 'partial' : status === 'unknown' || status === 'interrupted' ? 'interrupted'
+        : status === 'running' || status === 'idle' ? 'running' : 'unknown'
+  return { ...(terminal ? { terminal } : {}), ...(resultCount !== undefined ? { resultCount } : {}), modelTaskIds: [], unknown: status ? [] : ['canvas_run_not_persisted'] }
 }
 
 function operationFacts(operationId?: string) {
@@ -321,6 +324,7 @@ export function operationCorrelationMetadataForTrace(value: string): OperationCo
 export function listOperationCorrelations(projectId: string): OperationReconciliation[] {
   required<Project>('projects', projectId)
   initOperationCorrelation()
+  if (!operationCorrelationAvailable()) return []
   return all<{ id: string }>('SELECT id FROM operation_correlations WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 200', projectId)
     .map(item => reconcileOperationCorrelation(item.id)).filter((item): item is OperationReconciliation => !!item)
 }
@@ -332,6 +336,12 @@ function domainForRoute(route: string): OperationDomain | undefined {
   if (/\/script\/storyboard\//.test(path) || /\/storyboard\/clip\//.test(path)) return 'storyboard'
   if (/\/script\/canvas\/prepare$/.test(path) || /\/visual-profiles\/analyze$/.test(path) || /\/canvases\/[^/]+\/node-proposals$/.test(path)) return 'canvas'
   return undefined
+}
+
+function quotaSourceForDomain(domain: OperationDomain): OperationQuotaSource {
+  if (domain === 'director') return 'workflow'
+  if (domain === 'source' || domain === 'storyboard' || domain === 'canvas') return 'task'
+  return 'unknown'
 }
 
 function stageForRoute(domain: OperationDomain, route: string) {
@@ -398,7 +408,6 @@ function routeSemantics(route: string): RouteSemantics | undefined {
   const path = route.split('?')[0] || ''
   const base = { terminal: true, propagate: true, allowTerminalChange: false, prepare: false, directorTask: false, stream: false, discard: false }
   if (/\/script\/source\/analysis\/request-recovery\/prepare$/.test(path)) return { ...base, propagate: false, prepare: true }
-  if (/\/script\/source\/analysis\/revalidate$/.test(path)) return { ...base, terminal: false, propagate: false }
   if (/\/script\/source\/analysis\/(?:request-recovery|request-recovery\/reconcile|retry|pause)$/.test(path)) return { ...base, allowTerminalChange: true }
   if (/\/script\/source\/analysis$/.test(path)) return base
   if (/\/script\/director\//.test(path)) {
@@ -409,11 +418,16 @@ function routeSemantics(route: string): RouteSemantics | undefined {
     if (/\/tasks\/[^/]+\/stream$/.test(path)) return { ...base, terminal: false, propagate: false, directorTask: true, stream: true }
     return { ...base, directorTask: true }
   }
-  if (/\/script\/storyboard\/(?:tasks\/[^/]+\/(?:resume|cancel)|plan|review|repair)$/.test(path) || /\/storyboard\/clip\/(?:plan|review)$/.test(path)) {
-    return { ...base, allowTerminalChange: /resume|cancel/.test(path) }
+  if (/\/script\/storyboard\/(?:tasks|tasks\/[^/]+\/(?:resume|cancel)|plan|review|repair|commit|canvas)$/.test(path) || /\/storyboard\/clip\/(?:plan|review)$/.test(path)) {
+    return { ...base, allowTerminalChange: /resume|cancel|commit|canvas/.test(path) }
   }
   if (/\/script\/canvas\/prepare$/.test(path)) return { ...base, allowTerminalChange: true }
   return undefined
+}
+
+function isWriteReceiptRoute(route: string) {
+  const path = route.split('?')[0] || ''
+  return /\/script\/storyboard\/(?:commit|canvas)$/.test(path) || /\/script\/canvas\/commit$/.test(path)
 }
 
 function statusTerminal(status: string): { terminal: OperationTerminalState; termination: OperationTermination } | undefined {
@@ -506,7 +520,8 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       const route = request.routeOptions.url || request.url
       if (request.method !== 'POST') return done()
       const domain = domainForRoute(route)
-      if (!domain) return done()
+      const semantics = routeSemantics(route)
+      if (!domain || !semantics) return done()
       const projectId = projectIdForRequest(request)
       if (!projectId) return done()
       const headerValue = request.headers[aiOperationHeader]
@@ -518,17 +533,18 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         if (parent && stable.roundKind !== 'business') {
           correlation = beginOperationRound(parent.id, { domain, operationId: headerId, stage: stageForRoute(domain, route),
             roundKind: stable.roundKind, roundKey: safeOperationId(`${domain}:${request.method}:${route}`) || undefined,
-            projectId })
+            projectId, quotaSource: quotaSourceForDomain(domain), httpAccepted: true })
         } else {
           correlation = beginBusinessOperation({ id: stable.id, projectId, domain, operationId: headerId,
-            stage: stageForRoute(domain, route) })
+            stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true })
         }
       } else {
         correlation = beginBusinessOperation({ id: stable.id, projectId, domain, operationId: headerId,
-          stage: stageForRoute(domain, route) })
+          stage: stageForRoute(domain, route), quotaSource: quotaSourceForDomain(domain), httpAccepted: true })
       }
       if (!correlation) return done()
       requestCorrelations.set(request, correlation.id)
+      if (headerId) linkOperationAlias(correlation.id, headerId)
       requestStartedAt.set(request, Date.now())
       return withOperationCorrelation({ id: correlation.id, projectId, domain, stage: stageForRoute(domain, route), operationId: headerId,
         roundKind: correlation.round_kind, parentId: correlation.parent_id || undefined }, done)
@@ -548,12 +564,16 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         for (const alias of idsFromPayload(target.domain, parsed)) linkOperationAlias(target.id, alias)
         const semantics = routeSemantics(request.routeOptions.url || request.url)
         if (!semantics || !semantics.terminal) return
+        const writeReceipt = isWriteReceiptRoute(request.routeOptions.url || request.url)
         const outcome = terminalFromPayload(reply.statusCode, parsed, request.raw.aborted, semantics)
+          || (writeReceipt && reply.statusCode < 400 ? { terminal: 'succeeded' as const, termination: 'completed' as const } : undefined)
         if (outcome) {
-          const confirmation = parsed.saved === true || parsed.committed === true ? 'confirmed'
-            : parsed.saved === false ? 'failed' : target.confirmation_state
-          const persistence = parsed.saved === true || parsed.committed === true ? 'saved'
-            : parsed.saved === false ? 'failed' : target.persistence_state
+          const confirmation = writeReceipt ? (reply.statusCode < 400 ? 'confirmed' : 'failed')
+            : parsed.saved === true || parsed.committed === true ? 'confirmed'
+              : parsed.saved === false ? 'failed' : target.confirmation_state
+          const persistence = writeReceipt ? (reply.statusCode < 400 ? 'saved' : 'failed')
+            : parsed.saved === true || parsed.committed === true ? 'saved'
+              : parsed.saved === false ? 'failed' : target.persistence_state
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
             observedAt: requestStartedAt.get(request), allowTerminalChange: semantics.allowTerminalChange, propagate,
@@ -630,5 +650,5 @@ export function registerOperationCorrelation(app: FastifyInstance) {
 export { operationCorrelationRuntimeId }
 export {
   beginBusinessOperation, beginOperationRound, correlationIdForModelTask, linkOperationAlias,
-  recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace,
+  recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace, resolveOperationCorrelation,
 } from '../../infrastructure/observability/operation-correlation-store.js'

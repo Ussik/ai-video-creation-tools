@@ -12,7 +12,7 @@ const { db, initDb, now } = await import('../src/infrastructure/database/db.js')
 const {
   beginBusinessOperation, beginOperationRound, listOperationCorrelations, linkOperationAlias, operationCorrelationRuntimeId,
   reconcileOperationCorrelation, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace,
-  registerOperationCorrelation,
+  registerOperationCorrelation, resolveOperationCorrelation,
 } = await import('../src/modules/observability/operation-correlation.js')
 const { registerAiOperations } = await import('../src/modules/generation/ai-operations.js')
 const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
@@ -39,6 +39,14 @@ function capture() {
   const batches: LangfuseBatch[] = []
   const tracer = createLangfuseTracer(enabled(), { salt: 'correlation-test-salt', random: () => 0, now: () => 1770000000000,
     clientFactory: () => ({ async send(batch) { batches.push(structuredClone(batch)) } }) })
+  return { tracer, batches, spans: () => batches.flatMap(batch => batch.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans))) }
+}
+
+
+function otlpCapture() {
+  const batches: LangfuseBatch[] = []
+  const tracer = createLangfuseTracer(enabled(), { salt: 'correlation-otlp-salt', random: () => 0, now: () => 1770000000000,
+    fetch: async (_input, init) => { batches.push(JSON.parse(String(init?.body)) as LangfuseBatch); return Response.json({}) } })
   return { tracer, batches, spans: () => batches.flatMap(batch => batch.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans))) }
 }
 
@@ -312,4 +320,139 @@ test('correlation storage failure cannot change the business response', async ()
     assert.deepEqual(response.json(), { status: 'ready' })
     assert.equal(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(operation), undefined)
   } finally { db.exec('DROP TRIGGER fail_correlation_insert'); await app.close() }
+})
+
+test('storyboard request id echoed by resume and cancel never deletes or self-links the business parent', async () => {
+  const app = Fastify(); registerOperationCorrelation(app); registerAiOperations(app)
+  const requestId = 'storyboard-request-echo'
+  app.post('/api/projects/:id/script/storyboard/tasks', async () => ({ id: requestId, status: 'running' }))
+  app.post('/api/projects/:id/script/storyboard/tasks/:taskId/resume', async () => ({ id: requestId, status: 'running' }))
+  app.post('/api/projects/:id/script/storyboard/tasks/:taskId/cancel', async () => ({ id: requestId, status: 'cancelled' }))
+  app.post('/api/projects/:id/script/storyboard/commit', async () => ({ shots: [], replayed: false }))
+  const p = project()
+  try {
+    const first = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks`, headers: { 'x-ai-operation-id': 'storyboard-accept-op' }, payload: { request_id: requestId } })
+    assert.equal(first.statusCode, 200)
+    const parent = beginBusinessOperation({ id: `storyboard:${requestId}`, projectId: p, domain: 'storyboard', modelTaskId: 'storyboard:model-task' })!
+    recordOperationDispatch(parent.id, { requestId: 'storyboard-model-request', modelTaskId: 'storyboard:model-task', transportKind: 'text' })
+    for (let round = 0; round < 2; round++) {
+      const resumed = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks/${requestId}/resume`, headers: { 'x-ai-operation-id': `storyboard-resume-${round}` }, payload: {} })
+      assert.equal(resumed.statusCode, 200)
+    }
+    const cancelled = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks/${requestId}/cancel`, headers: { 'x-ai-operation-id': 'storyboard-cancel-op' }, payload: {} })
+    assert.equal(cancelled.statusCode, 200)
+    assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(`storyboard:${requestId}`), 'the stable parent must remain')
+    const rows = db.prepare('SELECT id,parent_id,model_task_id FROM operation_correlations WHERE project_id=?').all(p) as Array<{ id: string; parent_id: string | null; model_task_id: string | null }>
+    assert.ok(rows.every(item => item.parent_id !== item.id), 'no round may point to itself')
+    const root = rows.find(item => item.id === `storyboard:${requestId}`)!
+    assert.equal(root.model_task_id, 'storyboard:model-task')
+    assert.equal(rows.filter(item => item.parent_id === root.id).length, 3)
+    assert.equal(resolveOperationCorrelation('storyboard-accept-op')!.id, `storyboard:${requestId}`, 'the page operation id remains an alias of the request identity')
+    assert.equal(rows.find(item => item.id === 'storyboard-accept-op'), undefined, 'the operation alias does not replace the request identity row')
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/commit`, payload: { request_id: 'storyboard-commit-request' } })
+    assert.equal(commit.statusCode, 200)
+    const commitView = reconcileOperationCorrelation('storyboard:storyboard-commit-request')!
+    assert.equal(commitView.terminal.state, 'succeeded'); assert.equal(commitView.confirmation, 'confirmed'); assert.equal(commitView.persistence, 'saved')
+  } finally { await app.close() }
+})
+
+test('real HTTP response and model observation export the final business terminal, not a stale running root', async () => {
+  const c = capture(), app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer); registerAiOperations(app)
+  app.post('/api/projects/:id/script/source/analysis', async () => {
+    const context = currentModelRequestContext()!
+    for (const request of ['export-one', 'export-two', 'export-three']) {
+      context.onDispatch?.({ request_id: request, transport_kind: 'text', operation_stage: 'source_analysis' })
+      context.onMetrics?.({ request_id: request, delivery: 'completed', http_status: 200 })
+    }
+    return { id: 'export-analysis', status: 'ready' }
+  })
+  const p = project()
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'export-operation' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    await c.tracer.flush()
+    const root = c.spans().find(span => !span.parentSpanId)!
+    const data = metadata(root)
+    assert.equal(data.terminal_state, 'succeeded')
+    assert.equal(data.business_success, true)
+    assert.equal(data.operation_model_success_count, 3)
+    assert.equal(data.state, 'succeeded')
+    const children = c.spans().filter(span => !!span.parentSpanId)
+    assert.equal(children.length, 3)
+    for (const child of children) assert.equal(metadata(child).terminal_state, undefined, 'child spans do not carry a stale business terminal')
+  } finally { await app.close() }
+})
+
+
+test('a durable model root is exported only after the business terminal and carries the final receipt', async () => {
+  const c = otlpCapture(), app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer)
+  const requestId = 'durable-export-request'
+  app.post('/api/projects/:id/script/storyboard/tasks', async () => {
+    const context = currentModelRequestContext()!
+    context.onDispatch?.({ request_id: 'durable-model-request', transport_kind: 'text' })
+    context.onMetrics?.({ request_id: 'durable-model-request', delivery: 'completed', http_status: 200 })
+    return { id: requestId, status: 'running' }
+  })
+  const p = project()
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks`, payload: { request_id: requestId } })
+    assert.equal(response.statusCode, 200)
+    await c.tracer.flush()
+    assert.equal(c.spans().some(span => !span.parentSpanId), false, 'no root before the business terminal')
+    recordOperationOutcome(`storyboard:${requestId}`, { terminalState: 'succeeded', observedAt: Date.now() })
+    await c.tracer.flush()
+    const root = c.spans().find(span => !span.parentSpanId)!
+    const data = metadata(root)
+    assert.equal(root.name, 'ai_operation')
+    assert.equal(data.terminal_state, 'succeeded')
+    assert.equal(data.business_success, true)
+    assert.equal(data.operation_model_success_count, 1)
+    assert.equal(data.state, 'succeeded')
+  } finally { await app.close() }
+})
+
+test('deferred export observes a DB-only storyboard success through the real route', async () => {
+  const c = otlpCapture(), app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app, c.tracer)
+  const requestId = 'deferred-db-request'
+  app.post('/api/projects/:id/script/storyboard/tasks', async () => {
+    const context = currentModelRequestContext()!
+    context.onDispatch?.({ request_id: 'deferred-model-request', transport_kind: 'text' })
+    context.onMetrics?.({ request_id: 'deferred-model-request', delivery: 'completed', http_status: 200 })
+    return { id: requestId, status: 'running' }
+  })
+  const p = project()
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks`, payload: { request_id: requestId } })
+    assert.equal(response.statusCode, 200)
+    await c.tracer.flush()
+    assert.equal(c.spans().some(span => !span.parentSpanId), false)
+    db.prepare('INSERT INTO script_step_checkpoints (project_id,namespace,cache_key,payload,updated_at) VALUES (?,?,?,?,?)')
+      .run(p, `storyboard-planning-task:${requestId}`, 'key', JSON.stringify({ snapshot: { id: requestId, project_id: p, status: 'succeeded' } }), now())
+    await new Promise(resolve => setTimeout(resolve, 2_200))
+    await c.tracer.flush()
+    const root = c.spans().find(span => !span.parentSpanId)!
+    const data = metadata(root)
+    assert.equal(data.terminal_state, 'succeeded')
+    assert.equal(data.business_success, true)
+    assert.equal(data.operation_model_success_count, 1)
+  } finally { await app.close() }
+})
+
+
+test('read-only context and lookup 200 responses do not create a business operation or write receipt', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/storyboard/context', async () => ({ scenes: [] }))
+  app.post('/api/projects/:id/script/storyboard/tasks/lookup', async () => ({ task: null }))
+  app.post('/api/projects/:id/script/source/analysis/revalidate', async () => ({ status: 'ready' }))
+  const p = project()
+  try {
+    for (const path of ['script/storyboard/context', 'script/storyboard/tasks/lookup', 'script/source/analysis/revalidate']) {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/${path}`, headers: { 'x-ai-operation-id': `readonly-${path}` }, payload: {} })
+      assert.equal(response.statusCode, 200)
+    }
+    assert.equal(listOperationCorrelations(p).length, 0)
+  } finally { await app.close() }
 })

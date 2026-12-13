@@ -178,7 +178,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
     if (finite(source.input_tokens) && outputKnown) { const total = source.input_tokens + (source.output_tokens as number); if (Number.isFinite(total)) value.total = total }
     return Object.keys(value).length ? value : undefined
   }
-  const correlationAttributes = (value?: OperationCorrelationMetadata) => {
+  const correlationAttributes = (value?: OperationCorrelationMetadata, business = true) => {
     const safe = correlationMetadata(value), result: Record<string, unknown> = {}
     for (const [name, kind] of [['operation_ref', 'operation'], ['parent_operation_ref', 'operation'], ['business_task_ref', 'business-task'], ['model_task_ref', 'model-task']] as const) {
       const id = name === 'operation_ref' ? safe.operation_id : name === 'parent_operation_ref' ? safe.parent_operation_id
@@ -195,6 +195,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
     if (safe.stage) result.correlation_stage = safe.stage
     if (safe.quota_source) result.quota_source = safe.quota_source
     if (safe.trace_state) result.trace_state = safe.trace_state
+    if (!business) return result
     const traceRef = opaque('trace', safe.trace_id), rootRef = opaque('trace-root', safe.root_span_id)
     if (traceRef) result.trace_ref = traceRef
     if (rootRef) result.root_span_ref = rootRef
@@ -245,7 +246,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
           if (children.size >= 256 || state.pending >= valid.maxPending) { state.dropped++; suppressed = true; return }
           const at = clock()
           if (!root) { root = { id: options.owner === 'job' ? jobTraceId(options.taskId) : randomBytes(16).toString('hex'), spanId: randomBytes(8).toString('hex'), startedAt: at, metadata: identity() }; state.lastTraceId = root.id; state.lastRootSpanId = root.spanId }
-          const id = randomBytes(8).toString('hex'), metadata = { ...safeMetadata(source), request_ref: key, ...correlationAttributes(correlation) }
+          const id = randomBytes(8).toString('hex'), metadata = { ...safeMetadata(source), request_ref: key, ...correlationAttributes(correlation, false) }
           const purpose = stages.has(String(source.trace_stage)) ? String(source.trace_stage) : purposes.has(String(source.request_purpose)) ? String(source.request_purpose) : 'text'
           const generation = transport === 'text'
           children.set(key, { id, name: (modelOperationStages.includes(source.operation_stage as ModelOperationStage)
@@ -254,7 +255,7 @@ export function createLangfuseTracer(config: LangfuseConfig, dependencies: Depen
         metrics(value) { safely(() => {
           const source = record(value), key = opaque('request', source.request_id), child = key ? children.get(key) : undefined
           if (!child || !root || child.settled) return
-          const metadata = { ...child.metadata, ...safeMetadata(source), ...correlationAttributes(correlation), settlement: 'settled' }, used = usage(source)
+          const metadata = { ...child.metadata, ...safeMetadata(source), ...correlationAttributes(correlation, false), settlement: 'settled' }, used = usage(source)
           const issue = typeof source.failure_reason === 'string' && failures.has(source.failure_reason) ? source.failure_reason : finite(source.http_status) && source.http_status >= 400 ? 'http_error' : ['unknown', 'accepted', 'output_started'].includes(String(source.delivery)) ? 'unknown_result' : undefined
           const firstEvent = child.generation && finite(source.first_text_ms) && Number.isFinite(child.startedAt + source.first_text_ms) && child.startedAt + source.first_text_ms <= clock() ? child.startedAt + source.first_text_ms : undefined
           const complete = span({ traceId: root.id, id: child.id, parentId: root.spanId, name: child.name, startedAt: child.startedAt, generation: child.generation,

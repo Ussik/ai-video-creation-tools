@@ -6,7 +6,7 @@ import { all, db, now, required, type Project } from '../../infrastructure/datab
 import { createScriptRequestUsage, withTextRequestUsage, type ScriptRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext, type ModelTaskPolicy, type ModelUnitProgress } from './model-task-policy.js'
 import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
-import { correlationIdForModelTask, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from '../../infrastructure/observability/operation-correlation-store.js'
+import { correlationIdForModelTask, onOperationTerminal, operationCorrelationHttpAccepted, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from '../../infrastructure/observability/operation-correlation-store.js'
 import { operationCorrelationMetadataForTrace } from '../observability/operation-correlation.js'
 
 type Owner = 'request' | 'job' | 'director'
@@ -177,7 +177,40 @@ export function createModelRequestObservation(options: ObservationOptions, trace
   const safely = (work: () => void) => { try { work() } catch (error) { console.error('模型请求记录保存失败', error) } }
   const finish = (next: 'succeeded' | 'failed' | 'cancelled') => {
     if (closed) return
-    state = next; safely(persist); quietTrace(() => { trace?.finish(next, correlationForTrace()); persistTrace() }); closed = true
+    state = next; safely(persist)
+    quietTrace(() => {
+      const metadata = correlationForTrace()
+      let finalized = false
+      const finalize = (timedOut = false) => {
+        if (finalized) return; finalized = true
+        quietTrace(() => {
+          const latest = correlationForTrace()
+          const finalMetadata = timedOut && latest?.terminal_state === 'running'
+            ? { ...latest, terminal_state: 'unknown' as const, termination: 'unknown' as const, business_success: false,
+              unknown_facts: [...(latest.unknown_facts || []), 'terminal_export_timeout'] }
+            : latest
+          trace?.finish(next, finalMetadata); persistTrace()
+        })
+      }
+      if (correlationId && trace && metadata?.terminal_state === 'running' && operationCorrelationHttpAccepted(correlationId)) {
+        // A durable request can finish before its business task. Export the
+        // immutable root only after the same correlation reaches a terminal,
+        // then reconcile the final receipt in that root. A bounded poll keeps
+        // DB-only task completion observable without changing the task path.
+        let timer: ReturnType<typeof setInterval> | undefined
+        let off = () => {}
+        const stop = () => { if (timer) { clearInterval(timer); timer = undefined } off() }
+        const deadline = Date.now() + 10 * 60_000
+        timer = setInterval(() => {
+          const latest = correlationForTrace()
+          if (latest?.terminal_state && latest.terminal_state !== 'running') { stop(); finalize() }
+          else if (Date.now() >= deadline) { stop(); finalize(true) }
+        }, 2_000)
+        timer.unref()
+        off = onOperationTerminal(correlationId, () => { stop(); finalize() })
+      } else finalize()
+    })
+    closed = true
     if (observationOwners.get(id) === owner) observationOwners.delete(id)
     options.signal?.removeEventListener('abort', aborted)
   }
