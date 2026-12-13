@@ -215,20 +215,30 @@ test('duplicate and out-of-scope columns are recorded instead of silently swallo
   assert.deepEqual(progress.column_issues.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'])
   const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
   assert.equal(blocked.statusCode, 422, blocked.body)
-  assert.match(blocked.body, /人物关系/)
+  assert.match(blocked.body, /未解决的越界\/重复\/非法项/)
+  assert.deepEqual(draft.column_draft.missing, ['relationships'])
   assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
 
   const supplemented = await f.supplement(draft)
   assert.equal(supplemented.statusCode, 200, supplemented.body)
   const completed = supplemented.json().tool_draft
   assert.deepEqual(completed.column_draft.missing, [])
-  assert.deepEqual(completed.column_draft.issues, [], 'a clean supplement clears the resolved response-shape issues')
-  assert.deepEqual(completed.column_draft.issue_history.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'],
+  assert.deepEqual(completed.column_draft.issues.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'],
+    'a supplement for an unrelated missing column does not silently erase response-shape issues')
+  const stillBlocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${completed.id}/commit`, payload: { version: completed.version, approved: true } })
+  assert.equal(stillBlocked.statusCode, 422, stillBlocked.body)
+  assert.equal(JSON.parse(stillBlocked.body).code, 'column_issues_unresolved')
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
+  const resolved = await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${completed.id}/issues/resolve`,
+    { version: completed.version, indexes: [0, 1] })
+  assert.deepEqual(resolved.column_draft.issues, [], 'the explicit exclusion resolves the selected issues')
+  assert.deepEqual(resolved.column_draft.issue_history.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'],
     'resolved issues remain available as history evidence')
   const after = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
   assert.equal(after.column_issues, undefined)
-  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${completed.id}/commit`, { version: completed.version, approved: true })
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${resolved.id}/commit`, { version: resolved.version, approved: true })
   assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 2)
+  assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 1, 'the out-of-scope outline in the response is never written')
 })
 
 test('a late supplement cannot overwrite a biography edited after dispatch, and the next request re-binds the new text', async t => {
@@ -555,6 +565,30 @@ test('a relationship generated before its biography stays stale when the supplem
   assert.match(stageDocuments(f, ['characters', 'relationships']).find(doc => doc.artifact_type === 'relationships')!.content, /新关系/)
 })
 
+test('editing a relationship before its biography arrives keeps the missing-dependency sentinel', async t => {
+  const f = await fixture(), calls: StageArtifactType[][] = []
+  await f.seedCharactersPrerequisite()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    calls.push(types)
+    if (calls.length === 1) return response(types, [artifact('relationships', '## 林舟与许宁\n旧关系：小传尚未返回。')])
+    return response(types, [artifact('characters', '## 林舟\n调查记者。\n\n## 许宁\n修复师。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  assert.deepEqual(draft.column_draft.stale, ['relationships'], 'a relationship without its biography starts stale')
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: 'relationships:0', content: '关系修订，暂不写端点。' }] })
+  const partial = await f.supplement(edited)
+  assert.equal(partial.statusCode, 200, partial.body)
+  const afterBio = partial.json().tool_draft
+  assert.deepEqual(afterBio.column_draft.stale, ['relationships'],
+    'editing the relationship text must not clear the evidence that it predates the biography')
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${afterBio.id}/commit`, payload: { version: afterBio.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'column_dependency_changed')
+})
+
 test('a complete character draft becomes column-aware so editing the biography only supplements the relationship', async t => {
   const f = await fixture(), calls: StageArtifactType[][] = [], prompts: string[] = []
   await f.seedCharactersPrerequisite()
@@ -677,4 +711,93 @@ test('every outline column position can be the single missing column while the o
     await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${done.id}/commit`, { version: done.version, approved: true })
     assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 9)
   }
+})
+
+test('a complete target with extra or duplicate artifacts stays blocked until the user explicitly excludes them', async t => {
+  const f = await fixture()
+  await f.seedCharactersPrerequisite()
+  const bio = artifact('characters', '## 林舟\n返乡记者。\n\n## 阿禾\n修复师。')
+  const relationship = artifact('relationships', '## 林舟与阿禾\n第1集建立信任。')
+  t.mock.method(globalThis, 'fetch', async (_url, init) => response(wireTypes(JSON.parse(String(init?.body))),
+    [bio, relationship, bio, artifact('outline', 'EXTRA_OUTLINE：不应写入。')]))
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.deepEqual(draft.column_draft.missing, [])
+  assert.deepEqual(draft.column_draft.issues.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'])
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
+  assert.equal(blocked.statusCode, 422, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'column_issues_unresolved')
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
+  assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 1, 'the extra outline is only in the prerequisite, not this response')
+  const resolved = await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/issues/resolve`,
+    { version: draft.version, indexes: [0, 1] })
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${resolved.id}/commit`, { version: resolved.version, approved: true })
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 2)
+  assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 1, 'the extra outline is never adopted')
+})
+
+test('editing only the outline marks exactly its dependents stale, and unchanged reserialization does not reset them', async t => {
+  const f = await fixture()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    return response(types, types.map(type => artifact(type)))
+  })
+  const generated = await f.chat({ stage: 'outline', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  const outline = draft.documents.find((doc: any) => doc.artifact_type === 'outline')
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: outline.id, content: '作者只改了概要设计。' }] })
+  const stale = [...edited.column_draft.stale].sort()
+  assert.deepEqual(stale, scriptStageArtifacts.outline.filter(type => type !== 'outline').sort(), 'only columns depending on outline are stale')
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: edited.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+  assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 0)
+  const unchanged = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: edited.version, documents: edited.documents.map((doc: any) => ({ id: doc.id, content: doc.content })) })
+  assert.deepEqual([...unchanged.column_draft.stale].sort(), stale, 'resending the unchanged body cannot certify old dependents')
+  const stillBlocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: unchanged.version, approved: true } })
+  assert.equal(stillBlocked.statusCode, 409, stillBlocked.body)
+})
+
+test('editing only locations expires the three downstream location columns', async t => {
+  const f = await fixture()
+  await api('PUT', `/api/projects/${f.project.id}/script/artifacts`, { artifacts: [
+    { artifact_type: 'outline', title: '主线', content: '林舟返乡。', episode_number: 0, status: 'ready' },
+    { artifact_type: 'characters', title: '人物', content: '## 林舟\n记者。', episode_number: 0, status: 'ready' },
+  ] })
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    return response(types, types.map(type => artifact(type)))
+  })
+  const generated = await f.chat({ stage: 'locations', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  const locations = draft.documents.find((doc: any) => doc.artifact_type === 'locations')
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: locations.id, content: '只改场景清单。' }] })
+  assert.deepEqual([...edited.column_draft.stale].sort(), ['location_atmosphere', 'location_continuity', 'location_layouts'])
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: edited.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
+})
+
+test('regenerate does not bypass the biography-to-relationship expiry', async t => {
+  const f = await fixture()
+  await api('PUT', `/api/projects/${f.project.id}/script/artifacts`, { artifacts: [
+    { artifact_type: 'outline', title: '主线', content: '林舟返乡。', episode_number: 0, status: 'ready' },
+    { artifact_type: 'characters', title: '人物', content: '## 林舟\n记者。', episode_number: 0, status: 'ready' },
+    { artifact_type: 'relationships', title: '关系', content: '## 林舟与阿禾\n旧关系。', episode_number: 0, status: 'ready' },
+  ] })
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    return response(types, [artifact('characters', '## 林舟\n新记者。\n\n## 阿禾\n修复师。'), artifact('relationships', '## 林舟与阿禾\n新关系。')])
+  })
+  const generated = await f.chat({ stage: 'characters', operation: 'regenerate', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  const characters = draft.documents.find((doc: any) => doc.artifact_type === 'characters')
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: characters.id, content: '## 林舟\n只改小传。\n\n## 阿禾\n修复师。' }] })
+  assert.deepEqual(edited.column_draft.stale, ['relationships'])
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: edited.version, approved: true } })
+  assert.equal(blocked.statusCode, 409, blocked.body)
 })

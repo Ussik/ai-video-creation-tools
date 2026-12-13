@@ -47,6 +47,7 @@ async function mount(t: TestContext, detail = project, extraProps: Partial<Pick<
     if (path.includes('/script/director/tool-drafts/') && (init?.method || 'GET') === 'PUT') return Response.json({ ...body, version: 'v2' })
     if (path.endsWith('/script/director/chat')) return Response.json({ tool_draft: { id: 'draft-1', version: 'v2' }, reply: '已补齐' })
     if (path.endsWith('/script/director/tool-drafts/draft-1/commit')) return Response.json({ status: 'saved' })
+    if (path.endsWith('/script/director/tool-drafts/draft-issues/issues/resolve')) return Response.json({ ...body, version: 'v3' })
     throw new Error(`Unexpected request: ${path}`)
   })
   const container = document.createElement('div'); document.body.append(container)
@@ -469,5 +470,24 @@ test('a source-changed column candidate stays visible and editable without dispa
     const candidate = view.container.querySelector('[data-script-section="characters"] [contenteditable="true"]')!
     assert.ok(candidate, 'the old candidate and manual edits remain inspectable')
     assert.deepEqual(view.requests, [], 'a source conflict never dispatches a paid request')
+  } finally { await view.destroy() }
+})
+
+test('a response-shape issue blocks confirmation until the user explicitly excludes it', async t => {
+  const detail = withProgress([{ artifact_type: 'characters', title: '人物小传', content: '## 林舟\n返乡记者。', episode_number: 0 }],
+    project, { draft_id: 'draft-issues', draft_version: 'v1', column_issues: [
+      { category: 'duplicate', index: 1, artifact_type: 'characters', message: '重复返回人物小传' },
+      { category: 'out_of_scope', index: 2, artifact_type: 'outline', message: '多出大纲' },
+    ] })
+  const view = await mount(t, detail)
+  try {
+    const bar = view.container.querySelector('[aria-label="逐栏候选状态"]')!
+    assert.match(bar.textContent!, /重复返回人物小传/, bar.textContent || '')
+    assert.equal(button('确认保存').disabled, true, 'unresolved extra/duplicate items cannot be confirmed')
+    await act(() => button('排除额外/重复项').click()); await settle()
+    const resolved = view.requests.find(request => request.path.endsWith('/issues/resolve'))
+    assert.ok(resolved, 'the explicit exclusion uses the dedicated API')
+    assert.equal(resolved!.method, 'POST')
+    assert.deepEqual(resolved!.body, { version: 'v1', indexes: [0, 1] })
   } finally { await view.destroy() }
 })

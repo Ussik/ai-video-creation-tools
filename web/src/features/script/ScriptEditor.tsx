@@ -297,6 +297,7 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   const columnStale = columnDraft?.stale_artifacts || []
   const columnIssues = columnDraft?.column_issues || []
   const columnIssueBlocked = blockingColumnIssues(columnIssues).length > 0
+  const columnResponseIssues = columnIssues.filter(issue => !issue.category.startsWith('relationship_endpoint_'))
   const columnSourceConflict = Boolean(columnDraft?.source_conflict)
   const columnEditsDirty = Object.entries(columnEdits).some(([key, content]) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
   const columnById = (key: string) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)
@@ -343,6 +344,19 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
       await onRefresh().catch(() => undefined)
     } finally { setColumnWorking(null) }
   }
+  async function resolveColumnIssues() {
+    if (!columnDraft?.draft_version || !columnResponseIssues.length || columnWorking) return
+    setColumnWorking('save'); setColumnError(null)
+    try {
+      await api(`/projects/${detail.id}/script/director/tool-drafts/${columnDraft.draft_id}/issues/resolve`, json('POST', {
+        version: columnDraft.draft_version, indexes: columnResponseIssues.map((_, index) => index),
+      }))
+      await onRefresh()
+      onNotice('已明确排除额外/重复项，历史证据保留')
+    } catch (issue) { setColumnError(`处理校验问题失败：${errorMessage(issue)}`) }
+    finally { setColumnWorking(null) }
+  }
+
   async function commitColumnDraft() {
     if (!columnDraft?.draft_version || columnWorking) return
     if (columnMissing.length || columnStale.length) {
@@ -942,13 +956,15 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
     {columnDraft && <div className="script-column-draft-bar" role="status" aria-label="逐栏候选状态">
       <div><strong>逐栏候选草稿</strong>
         <span>{columnSourceConflict ? '原稿已变化：候选仅可查看并保留手改，需按当前原稿重新生成后再补齐' : columnMissing.length ? `缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : columnStale.length ? `依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : '栏目已齐备，可确认保存'}</span>
+        {columnIssues.length > 0 && <span>校验提示：{columnIssues.map(issue => issue.message).join('；')}</span>}
         {columnEditsDirty && <span>有未保存的候选修改</span>}
         {columnError && <span className="script-column-draft-error" role="alert">{columnError}</span>}
       </div>
       <div>
         <Button size="xs" variant="subtle" leftSection={<Save size={13} />} disabled={Boolean(columnWorking) || !columnEditsDirty || disabled} onClick={() => void saveColumnEdits()}>保存候选修改</Button>
+        {columnResponseIssues.length > 0 && <Button size="xs" variant="light" disabled={Boolean(columnWorking) || disabled} onClick={() => void resolveColumnIssues()}>排除额外/重复项</Button>}
         <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>
-        <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict || columnMissing.length > 0 || columnStale.length > 0 || columnIssueBlocked || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
+        <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict || columnMissing.length > 0 || columnStale.length > 0 || columnIssueBlocked || columnResponseIssues.length > 0 || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
       </div>
     </div>}
 

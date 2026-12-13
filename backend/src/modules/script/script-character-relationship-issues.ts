@@ -10,15 +10,15 @@ export type CharacterIndex = { byKey: Map<string, Set<string>>; names: string[];
 const normalize = (value: string) => value.trim().replace(/\s+/g, '').replace(/[。；;，,]+$/u, '').replace(/^[：:]+|[：:]+$/gu, '')
 const heading = (line: string) => line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/u)?.[1]
 const generic = /^(人物关系|全剧人物关系|关系|人物设定|人物小传|角色关系|主要关系|角色|人物)$/u
-const aliasLine = (line: string) => line.match(/^\s*(?:\*\*)?(?:别名|又称|别称)(?:\*\*)?\s*[:：]\s*(.+?)\s*$/u)?.[1]
+const aliasLine = (line: string) => line.match(/^\s*(?:(?:\d+[.、]|[-*+])\s*)?(?:\*\*)?(?:别名|又称|别称)(?:\*\*)?\s*[:：]\s*(.+?)\s*$/u)?.[1]
 const separators = /(?:VS|vs|与|和|、|＆|&|—|–|\/)/gu
 const separatorRank = (value: string) => ({ '与': 0, '、': 1, '—': 2, '–': 3, '&': 4, '＆': 4, '/': 5, 'VS': 6, 'vs': 6, '和': 7 })[value] ?? 9
 
 function characterEntry(line: string): string | undefined {
   const title = heading(line)
   if (title) return title
-  const bold = line.match(/^\s*(?:\d+[.、]|[-*+])\s*\*\*(.+?)\*\*\s*(?:[:：].*)?$/u)?.[1]
-  if (bold) return bold
+  const bold = line.match(/^\s*(?:(?:\d+[.、]|[-*+])\s*)?\*\*(.+?)\*\*\s*(?:[:：].*)?$/u)?.[1]
+  if (bold && !/^(?:别名|又称|别称)$/u.test(normalize(bold))) return bold
   return line.match(/^\s*\d+[.、]\s*([^：:，,。]{1,40})\s*[:：]/u)?.[1]
 }
 
@@ -62,8 +62,8 @@ export function indexCharacters(content: string | undefined): CharacterIndex {
 
 type Split = { left: string; right: string; rank: number }
 function splitCandidates(text: string): Split[] {
-  const body = text.replace(/^\s*(?:[-*+]|\d+[.、])\s*/u, '').replace(/^\|/u, '').replace(/\|.*$/u, '')
-    .replace(/\s*[：:].*$/u, '').trim()
+  const body = text.replace(/\*\*/gu, '').replace(/^\s*(?:[-*+]\s+|\d+[.、]\s*)/u, '')
+    .replace(/^\|/u, '').replace(/\|.*$/u, '').replace(/\s*[：:].*$/u, '').trim()
   if (!body || generic.test(normalize(body))) return []
   const splits: Split[] = []
   for (const found of body.matchAll(separators)) {
@@ -76,13 +76,22 @@ function splitCandidates(text: string): Split[] {
   return splits
 }
 
-function chooseSplit(splits: Split[], index: CharacterIndex): [string, string] | null {
+function chooseSplit(splits: Split[], index: CharacterIndex, headingEntry = false): [string, string] | null {
   if (!splits.length) return null
   // Prefer a split where both sides are known names/aliases; this resolves
   // 「阿和与林舟」 at 与 rather than at the 和 inside 阿和.
   const known = splits.find(split => index.byKey.has(split.left) && index.byKey.has(split.right))
-  const chosen = known || [...splits].sort((a, b) => a.rank - b.rank)[0]!
-  return [chosen.left, chosen.right]
+  if (known) return [known.left, known.right]
+  const structural = /^(?:人物关系|关系|冲突|人物|角色|其他|其他人物|主要人物|关系变化)$/u
+  const fallback = [...splits].sort((a, b) => a.rank - b.rank)
+    .find(split => !structural.test(split.left) && !structural.test(split.right))
+  if (!fallback) return null
+  // Only a heading can be a pure section title such as 「人物关系与冲突」: it has
+  // separators but neither side is an indexed character. An explicit bullet,
+  // table row or labelled paragraph with two unknown endpoints is still an
+  // edge and must be reported, not waved through as structure.
+  if (headingEntry && index.names.length && !index.byKey.has(fallback.left) && !index.byKey.has(fallback.right)) return null
+  return [fallback.left, fallback.right]
 }
 
 function tableCells(text: string): string[] | undefined {
@@ -90,7 +99,7 @@ function tableCells(text: string): string[] | undefined {
   return text.trim().replace(/^\|/u, '').replace(/\|$/u, '').split('|').map(cell => cell.trim())
 }
 
-function pairFrom(text: string, index: CharacterIndex): [string, string] | null {
+function pairFrom(text: string, index: CharacterIndex, headingEntry = false): [string, string] | null {
   const cells = tableCells(text)
   if (cells) {
     const header = /^(关系|人物|姓名|角色|端点|对方)$/u
@@ -99,7 +108,7 @@ function pairFrom(text: string, index: CharacterIndex): [string, string] | null 
     if (first) return first
     return chooseSplit(splitCandidates(`${cells[0] || ''}与${cells[1] || ''}`), index)
   }
-  return chooseSplit(splitCandidates(text), index)
+  return chooseSplit(splitCandidates(text), index, headingEntry)
 }
 
 function entries(content: string, index: CharacterIndex): { pairs: Array<{ index: number; pair: [string, string] }>; missing: number[] } {
@@ -113,7 +122,7 @@ function entries(content: string, index: CharacterIndex): { pairs: Array<{ index
     const paragraph = line.match(/^\s*([^：:\n]{1,80})\s*[：:]/u)?.[1]
     const candidate = title || (table || bullet ? line : paragraph)
     if (!candidate) continue
-    const pair = pairFrom(candidate, index)
+    const pair = pairFrom(candidate, index, Boolean(title))
     if (pair) {
       if (!pairs.some(item => item.pair[0] === pair[0] && item.pair[1] === pair[1])) pairs.push({ index: slot, pair })
       slot++
@@ -121,7 +130,7 @@ function entries(content: string, index: CharacterIndex): { pairs: Array<{ index
     }
     // A heading/table/bullet that names a known character but has no pair is a
     // locatable missing-endpoint entry, not silently ignored prose.
-    const cleaned = normalize(candidate.replace(/^\s*(?:[-*+]|\d+[.、])\s*/u, '').replace(/^\|/u, '').replace(/\|.*$/u, ''))
+    const cleaned = normalize(candidate.replace(/\*\*/gu, '').replace(/^\s*(?:[-*+]\s+|\d+[.、]\s*)/u, '').replace(/^\|/u, '').replace(/\|.*$/u, ''))
     if ((title || table || bullet) && index.names.some(name => cleaned.includes(name))) { missing.push(slot); slot++ }
   }
   return { pairs, missing }

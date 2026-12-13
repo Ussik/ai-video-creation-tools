@@ -123,7 +123,7 @@ import { startScriptDraftRepairRounds, completeScriptDraftRepairRound } from './
 import { prepareConfirmedScriptContext, type PreparedScriptContext } from './modules/script/script-confirmed-context.js'
 import { findingIdentity, rememberFindingResolutions, reconcileFindingResolutions, resolutionContext, type FindingResolutionRecord } from './modules/script/script-finding-state.js'
 import { semanticContinuitySchema, semanticContinuityPrompt, parseSemanticContinuity } from './modules/storyboard/continuity-semantics.js'
-import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, createColumnDraft, mergeColumnDraft, type ScriptToolDraft } from './modules/script/script-document-tools.js'
+import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, createColumnDraft, mergeColumnDraft, resolveColumnDraftIssues, type ScriptToolDraft } from './modules/script/script-document-tools.js'
 import { columnDraftTargets } from './modules/script/script-column-drafts.js'
 import type { ColumnContractIssue } from '@video-studio/shared/script/script-column-draft'
 import { documentHealth, documentReviewSchema } from './modules/script/script-document-review.js'
@@ -3864,6 +3864,12 @@ export function buildApp(): FastifyInstance {
     required<Project>('projects', id)
     const data = z.object({ version: z.string().min(1), approved: z.literal(true), scene_coverage_confirmed: z.literal(true).optional() }).strict().parse(request.body)
     return commitToolDraft(id, draftId, data.version, () => projectScript(id), undefined, data.scene_coverage_confirmed)
+  })
+  app.post('/api/projects/:id/script/director/tool-drafts/:draftId/issues/resolve', async request => {
+    const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)
+    required<Project>('projects', id)
+    const data = z.object({ version: z.string().min(1), indexes: z.array(z.number().int().nonnegative()).min(1).max(50) }).strict().parse(request.body)
+    return resolveColumnDraftIssues(id, draftId, data.version, data.indexes)
   })
   app.post('/api/projects/:id/script/director/tool-drafts/:draftId/discard', async request => {
     const { id, draftId } = z.object({ id: z.string().min(1), draftId: z.string().min(1) }).parse(request.params)

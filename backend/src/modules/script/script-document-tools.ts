@@ -340,11 +340,13 @@ export function mergeColumnDraft(projectId: string, id: string, expected: string
   const requested = columnDraftRequested(draft)
   draft.workflow = workflowDraftSchema.parse({ ...(draft.workflow || { stage: 'outline', episode_number: 0 }), artifact_types: requested,
     artifacts: draft.documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })), scenes: [] })
-  const issue_history = [...(draft.column_draft.issue_history || []), ...(draft.column_draft.issues || [])]
   const previousDependencies = draft.column_draft.dependencies || {}
   const generated = new Set(artifacts.map(artifact => artifact.artifact_type))
+  const unresolved = [...(draft.column_draft.issues || []), ...issues]
+    .filter((issue, index, all) => all.findIndex(other => other.category === issue.category && other.index === issue.index
+      && other.artifact_type === issue.artifact_type && other.message === issue.message) === index)
   const built = buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
-    { requested, issues })
+    { requested, issues: unresolved })
   // Merge only refreshes evidence for columns actually returned in this run.
   // An unreturned relationship keeps its original missing-dependency sentinel
   // and stale status; a later biography must not make it valid by accident.
@@ -355,7 +357,8 @@ export function mergeColumnDraft(projectId: string, id: string, expected: string
   const withDependencies = { ...built, dependencies,
     stale: staleColumnArtifacts(projectId, { documents: draft.documents, workflow: draft.workflow,
       column_draft: { ...built, dependencies } }) }
-  draft.column_draft = { ...withDependencies, ...(issue_history.length ? { issue_history } : {}) }
+  draft.column_draft = { ...withDependencies,
+    ...(draft.column_draft.issue_history?.length ? { issue_history: draft.column_draft.issue_history } : {}) }
   draft.impacts = documentDraftImpacts(projectId, saved, draft.documents, [])
   return persistDraft(projectId, draft, expected)
 }
@@ -367,6 +370,19 @@ export function columnDraftCheck(projectId: string, draft: ScriptToolDraft) {
   const stale = staleColumnArtifacts(projectId, carrier)
   const relationshipIssues = relationshipColumnIssues(projectId, carrier)
   return { missing, stale, relationshipIssues, requested: columnDraftRequested(carrier) }
+}
+
+export function resolveColumnDraftIssues(projectId: string, id: string, expected: string, indexes: number[]) {
+  const draft = getToolDraft(projectId, id)
+  if (!draft || draft.status !== 'pending' || draft.version !== expected) problem('草稿已变化，请刷新', 409)
+  if (!draft.column_draft) problem('当前草稿没有逐栏问题记录')
+  const issues = draft.column_draft.issues || []
+  const selected = [...new Set(indexes)]
+  if (!selected.length || selected.some(index => !Number.isInteger(index) || index < 0 || index >= issues.length)) problem('请选择当前草稿中的问题项')
+  const resolved = selected.map(index => issues[index]!)
+  draft.column_draft.issues = issues.filter((_, index) => !selected.includes(index))
+  draft.column_draft.issue_history = [...(draft.column_draft.issue_history || []), ...resolved]
+  return persistDraft(projectId, draft, expected)
 }
 
 export const toolDraftEdit = z.object({ version: z.string().min(1), source_content: z.string().min(1).max(100000).refine(value => !!value.trim(), '文稿正文不能为空').optional(), documents: z.array(z.object({ id: z.string().min(1), content: z.string().trim().min(1).max(100000) }).strict()).max(revisionLimit), scenes: z.array(workflowScene).max(20000).optional(), scene_issues: episodeSceneIssueListSchema.optional(), resource_values: z.array(resourceValueEdit).max(300).optional() }).strict()
@@ -388,6 +404,12 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
   }
   if (!input.documents.length || input.resource_values) problem('文档草稿需要正文，不能混入视觉或分镜对象')
   if (new Set(input.documents.map(item => item.id)).size !== input.documents.length || input.documents.some(item => !draft.documents.some(doc => doc.id === item.id))) problem('只能编辑当前草稿中的文档')
+  const changedTypes = new Set(input.documents.flatMap(item => {
+    const previous = draft.documents.find(doc => doc.id === item.id)
+    // The edit schema trims submitted prose. Compare on the same trimmed form
+    // so re-serializing an unchanged generated body is not mistaken for an edit.
+    return previous && previous.content.trim() !== item.content ? [previous.artifact_type] : []
+  }))
   draft.documents = draft.documents.map(doc => ({ ...doc, content: input.documents.find(item => item.id === doc.id)?.content || doc.content }))
   if (draft.workflow) {
     // A document-only edit, legacy omission, empty list or partial list cannot
@@ -414,16 +436,14 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
     if (draft.workflow.operation === 'supplement' && draft.documents.some(doc => doc.version && doc.original_content.trim() && (doc.content !== doc.original_content || savedToolDocuments(projectId).find(item => item.id === doc.id)?.title !== doc.title))) problem('补齐栏目不能改写已保存文档，请使用局部修改或重新设计')
   }
   if (draft.column_draft) {
-    const editedTypes = new Set(input.documents.map(item => draft.documents.find(doc => doc.id === item.id)?.artifact_type).filter(Boolean))
-    const fresh = columnDraftDependencies(projectId, { documents: draft.documents, workflow: draft.workflow })
+    // Same carrier as create/merge/check: the requested contract decides which
+    // missing upstream columns keep an explicit dependency sentinel.
+    const fresh = columnDraftDependencies(projectId, { documents: draft.documents, workflow: draft.workflow, column_draft: draft.column_draft })
     const dependencies = { ...draft.column_draft.dependencies }
-    // A biography edit must expire its relationship: that edge was derived from
-    // the old person facts. Other manual document edits are current authoring
-    // evidence for the batch and refresh all tracked fingerprints so an
-    // unrelated preview correction does not lock the stage.
-    const onlyBiographyChanged = draft.workflow?.operation !== 'regenerate'
-      && editedTypes.has('characters') && !editedTypes.has('relationships')
-    for (const type of onlyBiographyChanged ? editedTypes : Object.keys(fresh)) {
+    // Only columns whose content actually changed in this request get fresh
+    // dependency evidence. Re-serializing the complete body with unchanged
+    // bytes must not make an old downstream column look current.
+    for (const type of changedTypes) {
       if (!type) continue
       dependencies[type as StageArtifactType] = fresh[type as StageArtifactType] || {}
     }
@@ -743,6 +763,12 @@ export function commitToolDraft(projectId: string, id: string, expected: string,
       })
     }
     if (draft.column_draft) {
+      const unresolved = draft.column_draft.issues || []
+      if (unresolved.length) {
+        throw Object.assign(new Error(`逐栏响应仍有未解决的越界/重复/非法项：${unresolved.map(issue => `第${issue.index + 1}项 ${issue.message}`).join('；')}。请先在候选预览中明确排除，或修正后重新核对`), {
+          statusCode: 422, code: 'column_issues_unresolved', column_issues: unresolved,
+        })
+      }
       const check = columnDraftCheck(projectId, draft)!
       if (check.missing.length) {
         throw Object.assign(new Error(`补齐全部栏目后才能确认保存；仍缺：${check.missing.map(type => scriptArtifactLabels[type]).join('、')}`), {

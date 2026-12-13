@@ -2690,6 +2690,25 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     } finally { setWorking(null) }
   }
 
+  async function resolveGeneratedIssues() {
+    if (!generated?.tool_draft?.column_draft?.issues?.length || busy || working) return
+    setWorking('save'); setError(null)
+    try {
+      const draft = await syncEditedToolDraft()
+      if (!draft) return
+      const issues = draft.column_draft?.issues || []
+      if (!issues.length) return
+      const resolved = await api<ScriptToolDraft>(`/projects/${detail.id}/script/director/tool-drafts/${draft.id}/issues/resolve`,
+        json('POST', { version: draft.version, indexes: issues.map((_, index) => index) }))
+      receiveToolDraft(resolved)
+      await onRefresh()
+      onNotice('已明确排除额外/重复项，历史证据仍保留')
+    } catch (issue) {
+      setError(`处理校验问题失败：${readableError(issue)}`)
+      await refreshToolState(true).catch(() => undefined)
+    } finally { setWorking(null) }
+  }
+
   async function saveGenerated(confirmed?: boolean) {
     const coverage = confirmed ? { scene_coverage_confirmed: true } : {}
     const brief = messages.find((message) => message.role === 'user')?.text.trim() || idea.trim()
@@ -3324,6 +3343,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     {previewOpen && generated && <DirectorDraftReview draft={generated} busy={busy} saving={working === 'save'} saved={scriptSaved} onChange={setGenerated} onClose={() => setPreviewOpen(false)} onSave={confirmed => void saveGenerated(confirmed)} onRecheck={() => void recheckGeneratedIdentity()} onDiscard={() => void discardGenerated()}
       onContinue={generated.tool_draft?.revision_task ? continueRevisionTask : undefined}
       onSupplement={generated.tool_draft?.column_draft ? () => void supplementGenerated() : undefined}
+      onResolveIssues={generated.tool_draft?.column_draft?.issues?.length ? () => void resolveGeneratedIssues() : undefined}
       supplementing={working === 'save'}
       profileNames={Object.fromEntries((detail.visual_profiles || []).map(profile => [profile.id, `${profile.name} · ${profile.variant}`]))} sceneNames={Object.fromEntries(detail.script.scenes.map(scene => [scene.id, scene.heading]))} />}
     {!artifactsOpen && !workflowOpen && <>

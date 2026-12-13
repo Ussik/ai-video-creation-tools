@@ -64,3 +64,26 @@ test('a known character heading without a second endpoint is reported as missing
   assert.equal(issues[0]!.category, 'relationship_endpoint_missing')
   assert.match(issues[0]!.message, /双方端点/)
 })
+
+test('a structural section title is not treated as an edge while a real edge beside it still validates', () => {
+  const content = '## 林舟\n返乡记者。\n\n## 阿禾\n修复师。'
+  assert.deepEqual(relationshipEndpointIssues(content, '## 人物关系与冲突\n\n## 林舟与阿禾\n第1集建立信任。'), [])
+})
+
+test('bare bold biographies, bold relationships and list aliases are parsed as the same formats', () => {
+  const boldBio = '**林舟**：返乡记者。\n\n**阿禾**：修复师。'
+  assert.deepEqual(relationshipEndpointIssues(boldBio, '**林舟与阿禾**：第1集建立信任。'), [])
+  const listAlias = '## 林舟\n- 别名：阿舟、林哥\n\n## 阿禾\n修复师。'
+  assert.deepEqual(relationshipEndpointIssues(listAlias, '## 阿舟与阿禾\n第1集建立信任。'), [])
+})
+
+test('a both-unknown heading may be structure, but an explicit entry with two unknown endpoints is still an edge', () => {
+  const content = '## 林舟\n返乡记者。\n\n## 阿禾\n修复师。'
+  assert.deepEqual(relationshipEndpointIssues(content, '## 人物关系与冲突\n\n## 林舟与阿禾\n第1集建立信任。'), [])
+  assert.equal(relationshipEndpointIssues(content, '- 张三与李四：第2集结盟。').length, 2,
+    'a bullet with two unknown endpoints is not a section title')
+  assert.equal(relationshipEndpointIssues(content, '| 张三 | 李四 |').length, 2,
+    'a table row with two unknown endpoints is not a section title')
+  assert.equal(relationshipEndpointIssues(content, '张三与李四：第2集结盟。').length, 2,
+    'a labelled paragraph with two unknown endpoints is not a section title')
+})

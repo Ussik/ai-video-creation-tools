@@ -630,7 +630,9 @@ test('all four project stages can be redesigned as complete reviewable drafts, p
     assert.deepEqual(draft.documents.map(doc => doc.id).sort(), originals.map(doc => doc.id).sort())
     assert.ok(draft.impacts!.some(impact => impact.title === '第一集'))
     const restored = getToolDraft(project.id, draft.id)!
-    const edited = editToolDraft(project.id, restored.id, { version: restored.version, documents: [{ id: restored.documents[0].id, content: '作者确认前手动调整的新设计' }] })
+    const edited = editToolDraft(project.id, restored.id, { version: restored.version,
+      documents: restored.documents.map((document, index) => ({ id: document.id,
+        content: index === 0 ? '作者确认前手动调整的新设计' : `${document.content}（逐栏复核）` })) })
     commitToolDraft(project.id, edited.id, edited.version, script, undefined, true)
     for (const original of before.artifacts!) {
       const saved = script().artifacts!.find(doc => doc.id === original.id)!

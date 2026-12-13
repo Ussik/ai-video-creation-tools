@@ -463,7 +463,9 @@ test('new stage tools reject incomplete documents before persisting and save all
   assert.equal(generated.documents.length, 9)
   assert.deepEqual(script(), before, 'generation never writes project documents')
   await assert.rejects(makeTools().execute('create_document_draft', { stage: 'outline', artifacts, scenes: [] }), /已有待确认草稿/)
-  const edited = editToolDraft(project.id, generated.id, { version: generated.version, documents: [{ id: 'foreshadowing:0', content: '第1集埋设报纸缺角，第3集回收失踪线索。' }] })
+  const edited = editToolDraft(project.id, generated.id, { version: generated.version,
+    documents: generated.documents.map(doc => ({ id: doc.id, content: doc.artifact_type === 'foreshadowing'
+      ? '第1集埋设报纸缺角，第3集回收失踪线索。' : `${doc.content}（确认前逐栏复核）` })) })
   commitToolDraft(project.id, edited.id, edited.version, script)
   assert.equal(script().artifacts!.length, before.artifacts!.length + 9)
   assert.equal(script().artifacts!.find(doc => doc.artifact_type === 'foreshadowing')!.content, '第1集埋设报纸缺角，第3集回收失踪线索。')
