@@ -30,6 +30,9 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
     : truncation.reason === 'length' ? '达到长度上限' : '未记录输出上限原因'
   const count = truncation.retained_count ? `，已保留 ${truncation.retained_count} 项` : ''
   const gaps = truncation.gaps.length ? `，待补${truncation.gaps.join('、')}` : ''
+  // Old payloads may not carry `recovery`; an empty or missing body is never
+  // eligible for the automatic continuation those payloads describe.
+  const blocked = truncation.recovery === 'blocked' || truncation.recovery === undefined && truncation.body !== 'partial'
   const estimate = truncation.expected_requests
     ? truncation.expected_requests.max === 0 ? '没有需要补读的缺口。'
       : `预计新增 ${truncation.expected_requests.min === truncation.expected_requests.max
@@ -38,7 +41,7 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
     : '预计新增请求次数暂无法确定。'
   return <>
     <p>{reason}；{truncationBodyLabels[truncation.body]}{count}{gaps}</p>
-    <p>{truncation.recovery === 'blocked'
+    <p>{blocked
       ? '不会自动补发；请核对原单或明确开始新的请求。'
       : `可继续补缺；${estimate}`}</p>
   </>

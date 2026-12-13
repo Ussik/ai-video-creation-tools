@@ -233,6 +233,62 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
     gaps: ['第一集', '第二集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } })
 })
 
+test('historical missing-body and reasoning-only limits stay blocked without estimated calls', () => {
+  const input_hash = 'a'.repeat(64)
+  const state: ScriptSourceAnalysis = { id: 'missing-limits', source_version: 'v', model_id: 'm', status: 'failed', phase: 'synthesis',
+    completed_chunks: 1, total_chunks: 1, error: null, updated_at: 'now',
+    sections: [{ offset: 0, length: 1, title: '第一集', episode_number: 1, summary: '开场', characters: [], events: [] }],
+    story_work: { input_hash: 'work', tasks: [
+      { key: 'overview', output_candidate: { context_hash: 'overview', checkpoint: { input_hash, output_limit: true, raw: '',
+        truncation: { input_hash, reason: 'max_output_tokens', body: 'missing' } } } },
+      { key: 'threads:0', output_candidate: { context_hash: 'threads', checkpoint: { input_hash, output_limit: true, raw: '',
+        truncation: { input_hash, reason: 'max_output_tokens', body: 'empty', usage: { output_tokens: 8192, reasoning_tokens: 8192 } } } },
+        list_progress: { items: [], cursor: -1, section_ids: [0] } },
+    ] } }
+  const progress = sourceStoryProgress(state)!
+  for (const key of ['overview', 'threads:0']) {
+    const item = progress.pending.find(pending => pending.key === key)!
+    assert.equal(item.status, 'truncated')
+    assert.equal(item.truncation?.recovery, 'blocked')
+    assert.deepEqual(item.truncation?.expected_requests, { min: 0, max: 0 })
+    assert.equal(item.truncation?.body, key === 'overview' ? 'missing' : 'empty')
+  }
+  assert.equal(sourceStoryResume(state)?.action, 'blocked')
+  assert.doesNotMatch(String(sourceStoryResume(state)?.message), /只请求缺失部分|1[–-]4 次/)
+
+  state.story_work!.tasks[0]!.overview_progress = { input_hash, retained: { summary: '已核对摘要' }, windows: {}, gaps: ['结局'] }
+  state.story_work!.tasks.push({ key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash,
+    output_limit: true, raw: '{"timeline":[', truncation: { input_hash, reason: 'length', body: 'partial' } } } })
+  const mixed = sourceStoryProgress(state)!
+  assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
+  assert.equal(mixed.pending.find(item => item.key === 'timeline:0')?.truncation?.recovery, 'available')
+  assert.equal(sourceStoryResume(state)?.action, 'continue', 'an independent partial gap remains usable')
+})
+
+test('a locally reconciled missing-body limit cannot be forced to dispatch', async () => {
+  const { state, source } = manuscript(4)
+  let overviewCalls = 0
+  const generate = async (prompt: string, contract?: { name: string }) => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    assert.equal(contract?.name, 'script_source_story_overview')
+    overviewCalls++
+    throw reasoningLimit()
+  }
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  assert.equal(overviewCalls, 1)
+  const task = overviewTask(state), checkpoint = task.output_candidate!.checkpoint
+  delete task.overview_progress
+  checkpoint.truncation = { ...checkpoint.truncation!, body: 'missing' }
+  checkpoint.raw = ''
+  assert.equal(sourceStoryProgress(state)?.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
+  assert.equal(sourceStoryResume(state)?.action, 'blocked')
+  overviewCalls = 0
+  await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+  assert.equal(overviewCalls, 0, 'forcing continuation after local verification sends nothing')
+  assert.deepEqual(overviewTask(state).overview_progress?.windows, {})
+})
+
 test('a retained body keeps verified overview fields while requesting the remaining gap', async () => {
   const { state, source } = manuscript(4)
   const raw = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'

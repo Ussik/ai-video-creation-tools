@@ -15,7 +15,7 @@ const { initSourceRequestRecovery, supersedePreparedSourceEpochs } = await impor
 const { sourceRequestRecoveryDetails, admitSourceRequestRecovery, preparedSourceInitialRetry, reconcileSourceRequestRecovery, sourceRequestRecoveryBinding, assertSourceRequestRecoveryBinding } = await import('../src/modules/script/source-request-recovery-admission.js')
 const { initSourceModelAdmission, recordSourceModelAdmission } = await import('../src/modules/script/source-model-admission.js')
 const { notifyTextRequest } = await import('../src/infrastructure/providers/text-request-plan.js')
-const { TextOutputLimitError } = await import('../src/infrastructure/providers/text-errors.js')
+const { TextOutputLimitError, TextProviderError } = await import('../src/infrastructure/providers/text-errors.js')
 const { backgroundTextResponse } = await import('../src/infrastructure/providers/text-background.js')
 const { withStructuredDispatchIntent } = await import('../src/modules/generation/model-request-admission.js')
 const { generateStructuredOutput } = await import('../src/modules/generation/model-output.js')
@@ -405,6 +405,78 @@ test('background response rows and response_key are reconstructed without attrib
   assert.deepEqual(conflict.responses(), before)
   assert.notEqual(conflict.details().reconciliation.status, 'truncated')
   assert.equal(fetches, 3)
+})
+
+test('derived targeted background attempts use the story-attempt response scope and stay recoverable', async t => {
+  let reply = '', responseId = 'resp_derived_1', fetches = 0, phase = 1
+  t.mock.method(globalThis, 'fetch', async () => {
+    fetches++
+    return Response.json({ id: responseId, status: 'completed', output_text: reply })
+  })
+  const make = async (kind: 'completed' | 'limit') => {
+    const f = fixture(), state = f.load().state
+    db.prepare('DELETE FROM source_model_requests WHERE project_id=?').run(f.id)
+    delete state.story
+    state.phase = 'synthesis'
+    const input_hash = 'd'.repeat(64)
+    const checkpoint = { input_hash, initial_started: { input_hash, intent_id: 'derived-first-' + f.id } }
+    state.story_work = { input_hash, tasks: [{ key: 'overview', output_candidate: { context_hash: input_hash, checkpoint } }] }
+    const save = () => db.prepare('UPDATE script_source_analyses SET snapshot=? WHERE project_id=?').run(JSON.stringify(state), f.id)
+    save()
+    const controller = new AbortController()
+    const provider = async (_project: string, _model: string, prompt: string, _contract: unknown, requestSignal: AbortSignal) => {
+      if (phase === 1) {
+        const error = new TextProviderError('fixture first attempt rejected', false, 'invalid_request')
+        error.delivery = 'rejected'
+        throw error
+      }
+      const response = await backgroundTextResponse('https://fixture.invalid/responses', { model: 'fixture', input: prompt }, {},
+        requestSignal, value => value, () => {})
+      const payload = await response.json() as { output_text: string }
+      if (kind === 'limit') throw new TextOutputLimitError(payload.output_text, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+      return payload.output_text
+    }
+    const adapter = sourceModelRecovery(f.id, state.id, sourceAnalysisRequestIdentity(state), provider)
+    const args = [f.id, state.model_id, '派生后台概览', { name: 'script_source_story_overview', schema: {} }, controller.signal] as const
+    const run = (intentId: string, work: () => Promise<unknown>) => withModelRequestContext({ policy: modelTaskPolicies.generation,
+      resultDetails: { task_key: 'overview', request_category: 'targeted' as const } },
+    () => withStructuredDispatchIntent({ intent_id: intentId, input_hash, initial_input_hash: input_hash, phase: 'initial' }, work))
+    await assert.rejects(run(checkpoint.initial_started.intent_id, () => adapter(...args)), /first attempt rejected/)
+    const base = f.oldRow() as { scope: string; request_key: string; state: string; delivery: string }
+    assert.equal(base.state, 'settled')
+    phase = 2
+    const secondIntent = 'derived-second-' + f.id
+    checkpoint.initial_started = { input_hash, intent_id: secondIntent }
+    save()
+    if (kind === 'limit') await assert.rejects(run(secondIntent, () => adapter(...args)), TextOutputLimitError)
+    else await run(secondIntent, () => adapter(...args))
+    const attempts = db.prepare('SELECT request_key,wire_key FROM source_story_request_attempts WHERE project_id=? ORDER BY sequence')
+      .all(f.id) as Array<{ request_key: string; wire_key: string }>
+    assert.equal(attempts.length, 2)
+    const derived = attempts[1]!
+    assert.notEqual(derived.request_key, derived.wire_key)
+    const row = db.prepare('SELECT * FROM source_model_requests WHERE project_id=? AND request_key=?')
+      .get(f.id, derived.request_key) as { scope: string; response_key: string | null; state: string; delivery: string }
+    assert.equal(row.scope, base.scope)
+    assert.ok(row.response_key)
+    const response = db.prepare('SELECT * FROM source_model_responses WHERE project_id=? AND scope=? AND response_key=?')
+      .get(f.id, base.scope + ':story-attempt:' + derived.request_key, row.response_key) as { payload: string } | undefined
+    assert.ok(response)
+    const read = () => run(secondIntent, () => adapter.readCompleted!(...args))
+    return { ...f, row, read, intent: secondIntent }
+  }
+
+  reply = '{"summary":"派生完成"}'; responseId = 'resp_derived_done'; phase = 1
+  const completed = await make('completed')
+  assert.equal(await completed.read(), reply)
+  assert.equal(fetches, 1)
+
+  reply = '{"summary":"派生摘要","ending":{"summary":"半句'; responseId = 'resp_derived_limit'; phase = 1
+  const limited = await make('limit')
+  assert.equal(limited.details().reconciliation.status, 'truncated')
+  await assert.rejects(limited.read(), TextOutputLimitError)
+  assert.equal(limited.details().reconciliation.status, 'truncated')
+  assert.equal(fetches, 2)
 })
 
 test('overview gap replay checks the actual child dispatch and preserves missing-body evidence', async () => {

@@ -3,7 +3,7 @@ import { isStructuredOutputError } from '../generation/model-output.js'
 import type { ScriptSourceAnalysis, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { sourceCheckpointLeaf, sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
-import { sourceStoryRetainedBody } from '@video-studio/shared/script/script-source-request-recovery'
+import { sourceStoryRetainedBody, usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
 export const sourceStoryReplayVersion = 5
 const characterCoverageMissing = 'source_character_coverage_missing'
 const labels: Record<string, string> = { overview: '全剧概览与结局', characters: '人物与身份', characters_merge: '人物归并',
@@ -127,12 +127,14 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
   const retained_count = task.list_progress?.items.length ??
     (Object.keys(task.overview_progress?.retained || {}).length +
       (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
-  const expected_requests = stopped ? { min: 0, max: 0 }
+  const body = sourceStoryRetainedBody(limit)
+  const blocked = stopped || !usableSourceStoryBody(limit)
+  const expected_requests = blocked ? { min: 0, max: 0 }
     : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
       max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
       : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
-  return { reason: limit?.truncation?.reason, body: sourceStoryRetainedBody(limit), retained_count, gaps,
-    recovery: stopped ? 'blocked' as const : 'available' as const,
+  return { reason: limit?.truncation?.reason, body, retained_count, gaps,
+    recovery: blocked ? 'blocked' as const : 'available' as const,
     ...(expected_requests ? { expected_requests } : {}) }
 }
 
@@ -182,9 +184,16 @@ export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnal
     message: prefix + '其他子任务的请求仍待核对；已保存回答可复用，但其恢复许可不能用于当前子任务。' }
   if (pending.some(task => sourceStoryTaskResponseFact(task).response === 'unknown_response')) return { available: false, blocked: true, action: 'reconcile_request',
     message: prefix + '有请求已开始但尚无完整回答，请核对对应请求；其他子任务不能使用它的恢复许可。' }
-  if (pending.some(task => sourceStoryTaskResponseFact(task).truncated && !task.list_progress?.stopped && !task.overview_progress?.stopped)) return {
+  const truncated = progress.pending.filter(item => item.status === 'truncated')
+  if (truncated.some(item => item.truncation?.recovery !== 'blocked')) return {
     available: true, action: 'continue',
     message: prefix + '已达到输出上限。继续会复用已校验内容，只请求缺失部分，可能产生用量。',
+  }
+  if (truncated.length) {
+    const noBody = truncated.some(item => item.truncation?.body !== 'partial')
+    return { available: false, action: 'blocked', message: prefix + (noBody
+      ? '输出上限没有留下可校验正文，原单、交付结论与用量已保留，不能自动补发；请核对原单或明确开始新的请求。'
+      : '缩小请求后仍未通过校验，已停止补缺并保留现有结果。') }
   }
   if (pending.some(task => task.list_progress?.stopped || task.overview_progress?.stopped)) {
     const noBody = pending.some(task => (task.list_progress?.stopped || task.overview_progress?.stopped) &&

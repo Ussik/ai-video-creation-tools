@@ -789,6 +789,8 @@ test('truncation details distinguish retained body, recovery availability and bo
       { key: 'timeline:0', label: '事件与因果', scope_label: '批次 1', status: 'truncated',
         truncation: { reason: 'max_output_tokens', body: 'empty', retained_count: 0, gaps: ['第一集'], recovery: 'blocked', expected_requests: { min: 0, max: 0 } } },
       { key: 'characters:0', label: '人物与身份', scope_label: '批次 1', status: 'truncated',
+        truncation: { body: 'partial', retained_count: 0, gaps: ['剩余章节'] } },
+      { key: 'characters:1', label: '人物与身份', scope_label: '批次 2', status: 'truncated',
         truncation: { body: 'missing', retained_count: 0, gaps: ['剩余章节'] } },
       { key: 'threads:0', label: '伏笔与回收', scope_label: '批次 1', status: 'saved_response' },
     ] } }
@@ -805,9 +807,11 @@ test('truncation details distinguish retained body, recovery availability and bo
     assert.match(timeline.textContent!, /未保留正文/)
     assert.match(timeline.textContent!, /不会自动补发；请核对原单或明确开始新的请求/)
     assert.doesNotMatch(timeline.textContent!, /预计新增/)
-    const unknown = detail('人物与身份')
-    assert.match(unknown.textContent!, /未记录输出上限原因；正文未保存，待补剩余章节/)
+    const unknown = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('已保留部分正文') && item.textContent?.includes('待补剩余章节'))!
+    assert.match(unknown.textContent!, /未记录输出上限原因；已保留部分正文，待补剩余章节/)
     assert.match(unknown.textContent!, /可继续补缺；预计新增请求次数暂无法确定/)
+    const missing = [...container.querySelectorAll('.sd-analysis-task-detail')].find(item => item.textContent?.includes('正文未保存'))!
+    assert.match(missing.textContent!, /不会自动补发/)
     const threads = detail('伏笔与回收')
     assert.match(threads.textContent!, /已保存完整回答，待校验/)
     assert.doesNotMatch(threads.textContent!, /输出已截断/)

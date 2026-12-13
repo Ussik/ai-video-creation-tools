@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { db, now } from '../../infrastructure/database/db.js'
 import type { SourceRecoveryEpoch, SourceRequestRow } from './source-request-recovery.js'
-import { parseSourceStoryLimit, sourceStoryAttemptKeys } from './source-story-request-attempts.js'
+import { parseSourceStoryLimit, sourceAttemptResponseScope, sourceStoryAttemptKeys } from './source-story-request-attempts.js'
 import type { StructuredOutputCheckpoint } from '../generation/model-output-checkpoints.js'
 import { markLocalModelAdmissionDenied, type LocalModelAdmissionReason, type StructuredDispatchIntent } from '../generation/model-request-admission.js'
 
@@ -82,7 +82,7 @@ export function verifiedStoryDelivery(projectId: string, query: StoryDispatchQue
   // be part of the dispatch binding, or may be learned only after the response.
   // Try only these exact reconstructions; any other added or changed response
   // row remains a conflict instead of being attributed to this attempt.
-  const responseScope = epoch ? scope + ':epoch:' + epoch.id : scope
+  const responseScope = epoch ? scope + ':epoch:' + epoch.id : sourceAttemptResponseScope(projectId, scope, key)
   const responseKey = epoch ? epoch.response_key : row.response_key
   if (epoch) epoch.upstream_request_id = null
   else link!.upstream_request_id = null
