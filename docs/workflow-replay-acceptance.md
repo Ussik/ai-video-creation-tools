@@ -1,6 +1,7 @@
 # 剧本冻结到画布的离线验收基线
 
 > 基线：main `7a9d735257e7fb1faa35e25406d67ff8564fd01b`（本任务分支 `Ussik/workflow-replay`）。
+> 验收 PR：<https://github.com/Ussik/ai-video-creation-tools/pull/27>。
 > 本记录只描述隔离临时数据库、合成原稿和模拟文本供应商的结果，不代表真实模型质量、时延、费用或真实媒体生成能力。
 
 ## 范围与运行方式
