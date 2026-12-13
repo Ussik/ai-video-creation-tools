@@ -79,9 +79,12 @@ export function DirectorSceneList({ scenes, issues = [], identityReview = [], re
     return <WorkspaceDisclosure className="sd-scene" key={slot} initiallyOpen={slot === 0 ? true : undefined} label={<><span className="sd-scene-number">{String(slot + 1).padStart(2, '0')}</span><span><strong>{scene.heading || scene.location || '未命名场次'}</strong><small>{[scene.location, scene.time_of_day, scene.characters].filter(Boolean).join(' · ')}</small></span><em>{redesign && !scene.source_scene_id && '新增 · '}{scene.duration} 秒</em><ChevronDown size={14} /></>}>
 
     <div className="sd-scene-content">{onChange ? <>
-      {(() => { const review = identityReview.find(item => item.scene_index === index); return review && <div className="sd-scene-fields"><label>对应旧场<Select aria-label={`第${slot + 1}场对应旧场`} value={scene.source_scene_id || null} disabled={disabled} clearable
-        data={review.candidates.map(item => ({ value: item.id, label: `${item.heading} · ${item.id}` }))}
-        placeholder="从本集旧场中认领" onChange={value => onChange(index, { ...scene, source_scene_id: value || undefined })} /></label><p className="sd-scene-identity">{review.message}</p></div> })()}
+      {(() => { const review = identityReview.find(item => item.scene_index === index); return review && <div className="sd-scene-fields"><label>对应旧场{review.candidates.length
+        ? <Select aria-label={`第${slot + 1}场对应旧场`} value={scene.source_scene_id || null} disabled={disabled} clearable
+          data={review.candidates.map(item => ({ value: item.id, label: `${item.heading} · ${item.id}` }))}
+          placeholder="从本集旧场中认领" onChange={value => onChange(index, { ...scene, source_scene_id: value || undefined })} />
+        : <TextInput aria-label={`第${slot + 1}场原场次ID`} value={scene.source_scene_id || ''} disabled={disabled}
+          placeholder="清除或填写本集原场次ID" onChange={event => onChange(index, { ...scene, source_scene_id: event.currentTarget.value.trim() || undefined })} />}</label><p className="sd-scene-identity">{review.message}</p></div> })()}
       <div className="sd-scene-fields">{(['heading', 'location', 'time_of_day', 'characters'] as const).map((key, fieldIndex) => <label key={key}>{['场次标题', '地点', '时间', '人物'][fieldIndex]}<TextInput aria-label={`第${slot + 1}场${['标题', '地点', '时间', '人物'][fieldIndex]}`} value={scene[key]} disabled={disabled} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}
       <label>时长（秒）<NumberInput  min={1} max={maxScriptSceneDuration} value={scene.duration} disabled={disabled} aria-label={`第${slot + 1}场时长`} onChange={value => onChange(index, { ...scene, duration: Math.max(1, Math.min(maxScriptSceneDuration, Number(value) || 1)) })} clampBehavior="none" /></label></div>
       {(['action', 'dialogue', 'narration'] as const).map((key, fieldIndex) => <label key={key}>{['画面与动作', '对白', '旁白'][fieldIndex]}<Textarea value={scene[key]} disabled={disabled} aria-label={`第${slot + 1}场${['动作', '对白', '旁白'][fieldIndex]}`} onChange={event => onChange(index, { ...scene, [key]: event.currentTarget.value })} /></label>)}

@@ -125,7 +125,7 @@ import { findingIdentity, rememberFindingResolutions, reconcileFindingResolution
 import { semanticContinuitySchema, semanticContinuityPrompt, parseSemanticContinuity } from './modules/storyboard/continuity-semantics.js'
 import { documentAction, runScriptTools, getToolDraft, storyDecisions, toolDraftEdit, editToolDraft, discardToolDraft, commitToolDraft, attachDraftSourceUpdate, toolConversationStage, creationState, acceptCreationStep, clearCreationProposal, type ScriptToolDraft } from './modules/script/script-document-tools.js'
 import { documentHealth, documentReviewSchema } from './modules/script/script-document-review.js'
-import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, saveWorkflowScenes, bindEpisodeSceneIdentities, episodeDraftCoverage } from './modules/script/script-document-tools.js'
+import { projectDocuments, documentTools, validateWorkflowScenes, validateEpisodeCommit, episodeVersion, episodeVersionMatches, saveWorkflowScenes, bindEpisodeSceneIdentities, episodeDraftCoverage } from './modules/script/script-document-tools.js'
 import { canRepairEpisodeSceneIdentity, repairEpisodeSceneIdentity } from './modules/script/script-episode-scene-identity.js'
 import { registerModelRoutes } from './modules/models/routes.js'
 import { checkProtocol, validateSettings } from './modules/models/validation.js'
@@ -1435,7 +1435,7 @@ async function presentStageDraft(project: Project, data: DirectorInput, draft: W
   const snapshot = projectScript(project.id)
   const instance = documentTools({ project, script: () => projectScript(project.id), stage: directorStageContext(snapshot, { explicit: workflow }),
     workflow: workflow.stage, operation: workflow.operation, taskContract: workflow, messages: data.messages, currentSettings: data.generation_options,
-    checkApproval: async () => false, onEvent, signal, sourceVersion })
+    checkApproval: async () => false, onEvent, signal, sourceVersion, trustedSceneIssues: true })
   const stageTypes = new Set<string>(scriptStageArtifacts[workflow.stage])
   for (const doc of projectDocuments(project.id, snapshot).filter(item => item.episode_number === workflow.episode_number && stageTypes.has(item.artifact_type))) {
     for (let offset = 0; offset < doc.content.length; offset += 5000) await instance.execute('read_documents', { document_ids: [doc.id], offset, length: 5000, scene_limit: 1 })
@@ -3624,12 +3624,18 @@ export function buildApp(): FastifyInstance {
     if (data.stage !== 'episode') return { identity_review: [], scenes: data.scenes, coverage: null }
     if (data.operation === 'regenerate') invalid('分集重新设计须先生成可预览的版本草稿，再从草稿确认保存，不能直接覆盖正文与场次')
     const current = projectScript(id)
-    if (data.episode_version && data.episode_version !== episodeVersion(id, current, data)) {
-      throw Object.assign(new Error('本集版本或分场数量已变化，请重新核对完整草稿'), { statusCode: 409 })
+    if (data.episode_version && !episodeVersionMatches(id, current, data, data.episode_version)) {
+      throw Object.assign(new Error('本集已保存内容已变化，请重新核对完整草稿'), { statusCode: 409 })
     }
     // Temporary identity check only: no document, scene or task write.
-    const identity_review = bindEpisodeSceneIdentities(data, current, { allowReview: true, allowPartial: true })
-    return { identity_review, scenes: data.scenes, coverage: episodeDraftCoverage(data) }
+    const identity_review = bindEpisodeSceneIdentities(data, current, { allowReview: true })
+    if (!identity_review.length) {
+      try { validateWorkflowScenes(current, data) }
+      catch (error) {
+        identity_review.push({ scene_index: null, message: error instanceof Error ? error.message : String(error), candidates: [] })
+      }
+    }
+    return { identity_review, scenes: data.scenes, coverage: episodeDraftCoverage(data), episode_version: episodeVersion(id, current, data) }
   })
   app.put('/api/projects/:id/script/director/draft', async request => {
     const { id } = parse(idParams, request.params)

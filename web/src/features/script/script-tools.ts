@@ -78,7 +78,7 @@ export function documentChangePreview(before: string, after: string) {
   return { changed: before !== after, before: oldLines.slice(start, oldLines.length - tail).join('\n'), after: newLines.slice(start, newLines.length - tail).join('\n') }
 }
 
-export function editedToolDraft(draft: ScriptToolDraft, artifacts: WorkflowArtifact[], scenes: WorkflowScene[], resources = draft.resource_changes, sourceUpdate = draft.source_update) {
+export function editedToolDraft(draft: ScriptToolDraft, artifacts: WorkflowArtifact[], scenes: WorkflowScene[], resources = draft.resource_changes, sourceUpdate = draft.source_update, sceneIssues = draft.workflow?.scene_issues) {
   if (draft.kind === 'resource') return { changed: JSON.stringify(resources) !== JSON.stringify(draft.resource_changes), input: {
     version: draft.version, documents: [], resource_values: (resources || []).map((change, index) => ({ index, value: change.value })),
   } }
@@ -88,7 +88,7 @@ export function editedToolDraft(draft: ScriptToolDraft, artifacts: WorkflowArtif
   const changed = documents.some((doc, index) => doc.content !== draft.documents[index].content)
     || hasScenes && JSON.stringify(scenes) !== JSON.stringify(toolDraftScenes(draft))
     || sourceChanged
-  return { changed, input: { version: draft.version, documents, ...(sourceChanged ? { source_content: sourceUpdate!.content } : {}), ...(hasScenes ? { scenes: scenes.map(({ episode_number: _episode, ...scene }) => scene) } : {}) } }
+  return { changed, input: { version: draft.version, documents, ...(sourceChanged ? { source_content: sourceUpdate!.content } : {}), ...(hasScenes ? { scenes: scenes.map(({ episode_number: _episode, ...scene }) => scene), scene_issues: sceneIssues || [] } : {}) } }
 }
 
 export function documentTaskPrompt(title: string, operation: DocumentAction['operation'] | 'dialogue') {

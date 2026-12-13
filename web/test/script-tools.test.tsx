@@ -175,6 +175,26 @@ test('episode identity review blocks confirmation and exposes an explicit old-sc
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
+test('an ordinary non-tool draft shows identity review and unlocks after a clean recheck', async () => {
+  const { default: Review } = await import('../src/features/script/DirectorDocuments')
+  type Candidate = React.ComponentProps<typeof Review>['draft']
+  const scene = { heading: '甲', location: '', time_of_day: '', characters: '', action: '甲动作。', dialogue: '', narration: '', duration: 10 }
+  let state: Candidate = { outline: '', characters: '', workflow: { stage: 'episode', operation: 'generate', episode_number: 1 },
+    artifacts: [{ title: '第1集', artifact_type: 'episode_script', content: '手写正文没有分场标记。' }], scenes: [scene],
+    identity_review: [{ scene_index: 0, message: '第 1 场无法唯一确认对应旧场', candidates: [{ id: 'old-1', heading: '甲' }] }] }
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  const render = (draft: Candidate) => { state = draft; root.render(<MantineProvider env="test"><Review draft={draft} busy={false} saved={false} saving={false}
+    onChange={render} onSave={() => {}} onRecheck={() => {}} onClose={() => {}} /></MantineProvider>) }
+  try {
+    await act(() => render(state))
+    assert.equal(button('先核对分场身份').disabled, true)
+    assert.match(container.textContent!, /第 1 场无法唯一确认对应旧场/)
+    await act(() => render({ ...state, identity_review: [] }))
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.includes('确认保存'))!
+    assert.equal(confirm.disabled, false)
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
 test('a missing old scene is visible and can be restored as an explicit claim', async () => {
   const { default: Review } = await import('../src/features/script/DirectorDocuments')
   type Candidate = React.ComponentProps<typeof Review>['draft']

@@ -2059,7 +2059,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
 
   async function syncEditedToolDraft() {
     if (!generated?.tool_draft || scriptSaved) return generated?.tool_draft
-    const edited = editedToolDraft(generated.tool_draft, generated.artifacts, generated.scenes, generated.resource_changes, generated.source_update)
+    const edited = editedToolDraft(generated.tool_draft, generated.artifacts, generated.scenes, generated.resource_changes, generated.source_update, generated.scene_issues)
     if (!edited.changed) return generated.tool_draft
     const draft = await api<ScriptToolDraft>(`/projects/${detail.id}/script/director/tool-drafts/${generated.tool_draft.id}`, json('PUT', edited.input))
     receiveToolDraft(draft, false)
@@ -2648,9 +2648,11 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
         artifacts: generated.artifacts.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })),
         scenes: generated.scenes.map(({ episode_number: _episode, ...scene }) => scene),
       }
-      const result = await api<{ identity_review?: SceneIdentityReview[] }>(`/projects/${detail.id}/script/director/draft/check`, json('POST', payload))
+      const result = await api<{ identity_review?: SceneIdentityReview[]; episode_version?: string; scenes?: GeneratedScene[] }>(`/projects/${detail.id}/script/director/draft/check`, json('POST', payload))
       const review = result.identity_review || []
-      setGenerated(current => current ? { ...current, identity_review: review } : current)
+      setGenerated(current => current ? { ...current, identity_review: review,
+        ...(result.episode_version ? { episode_version: result.episode_version } : {}),
+        ...(result.scenes ? { scenes: result.scenes.map((scene, index) => ({ ...current.scenes[index], ...scene, episode_number: current.workflow?.episode_number })) } : {}) } : current)
       setPreviewOpen(true)
       if (review.length) setError('仍有分场身份待核对：请从本集旧场中认领，或更正标题和正文后重新核对。')
       else onNotice('分场身份已核对，可以确认保存')
