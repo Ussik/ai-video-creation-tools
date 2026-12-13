@@ -116,7 +116,7 @@ function retainedBodies(task: StoryTask) {
 
 /** Only closed, already validated values may leave the private checkpoint. */
 function truncationRetainedItems(task: StoryTask) {
-  const preview = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim().slice(0, 200) : ''
+  const preview = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim().slice(0, 6000) : ''
   const items: Array<{ label: string; preview: string }> = []
   const overview = task.key === 'overview' ? task.overview_progress?.retained : undefined
   if (overview?.summary) items.push({ label: '全剧摘要', preview: preview(overview.summary) })
@@ -145,24 +145,31 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
   const gaps = overview ? task.overview_progress?.gaps ?? ['未完成的概览字段']
     : sectionIds ? remaining.map(id => state.sections[id]?.title?.trim() || `第 ${id + 1} 节`) : ['剩余章节']
   const retainedItems = truncationRetainedItems(task)
+  const retries = (task.retry_history || []).slice(-6).map(item => ({
+    label: '按缺口重做', message: (item.message || '').replace(/\s+/gu, ' ').slice(0, 300), ...(item.code ? { code: item.code } : {}),
+  }))
   const retained_count = task.list_progress?.items.length ??
     (Object.keys(task.overview_progress?.retained || {}).length +
       (task.overview_progress?.retained.settings ? 0 : task.overview_progress?.settings_prefix?.length ?? 0))
   const body = sourceStoryRetainedBody(limit)
-  const blocked = stopped || !usableSourceStoryBody(limit)
+  const progressResumable = !!task.overview_progress?.new_attempt || retained_count > 0 && gaps.length > 0
+  const blocked = stopped || !usableSourceStoryBody(limit) && !progressResumable
   const planned = blocked ? undefined
     : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
       max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
       : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
+  const requestBudget = state.execution_scope === 'restricted-step' || !state.execution_scope && state.analysis_mode !== 'extract'
+    ? maxModelStepAttempts : Infinity
   const expected_requests = blocked ? { min: 0, max: 0 } : planned ? {
-    min: Math.min(planned.min, maxModelStepAttempts), max: Math.min(planned.max, maxModelStepAttempts),
+    min: Math.min(planned.min, requestBudget), max: Math.min(planned.max, requestBudget),
   } : undefined
-  const remaining_requests = planned ? Math.max(0, planned.max - maxModelStepAttempts) : undefined
+  const remaining_requests = planned ? Math.max(0, planned.max - requestBudget) : undefined
   return { reason: limit?.truncation?.reason, body, retained_count, gaps,
     recovery: blocked ? 'blocked' as const : 'available' as const,
     ...(expected_requests ? { expected_requests } : {}),
     ...(remaining_requests !== undefined ? { remaining_requests } : {}),
-    ...(retainedItems.length ? { retained_items: retainedItems } : {}) }
+    ...(retainedItems.length ? { retained_items: retainedItems } : {}),
+    ...(retries.length ? { retries } : {}) }
 }
 
 export function sourceStoryResume(state: ScriptSourceAnalysis): ScriptSourceAnalysis['resume'] {

@@ -994,7 +994,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             // normally claims this step's allowance. Replays are free.
             claimModelAttempt()
           }
-          const authorizedRound = state.story_retry_by_task ? state.automatic_recovery_round ?? 1 : undefined
+          const gapAuthorization = saved.gap_authorization
+          const authorizedRound = gapAuthorization && gapAuthorization.round === state.automatic_recovery_round ? gapAuthorization.round : undefined
           const continueOverview = async () => {
             const candidate = saved.output_candidate!
             const result = overviewSchema.parse(await continueSourceOverview({
@@ -1026,7 +1027,6 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
               progress.new_attempt = { round: authorizedRound!, input_hash: held?.input_hash || '', gaps: [] }
               delete progress.stopped
               for (const [key, window] of Object.entries(progress.windows || {})) {
-                if (usableSourceStoryBody(window)) continue
                 saved.retry_history = [...(saved.retry_history || []), {
                   candidate: structuredClone(window), message: '明确授权按缺口新开请求', code: 'source_story_output_limit',
                 }].slice(-8)

@@ -147,6 +147,8 @@ export type ScriptSourceAnalysis = {
   recovery_progress?: { attempts: number; completed_responses: number; max_requests: number }
   map_page_transfers?: Array<{ page: number; from_offset: number; original_boundary: number; boundary: number; next_end: number; candidate: unknown }>
   analysis_mode?: 'extract'
+  /** Internal execution budget policy; never used to grant a new attempt. */
+  execution_scope?: 'unrestricted-script' | 'restricted-step'
   position_index?: SourcePositionIndex
   effective_manuscript_ready?: boolean
   id: string; source_version: string; model_id: string; status: 'queued' | 'running' | 'ready' | 'failed' | 'paused'
@@ -189,7 +191,9 @@ export type ScriptSourceAnalysis = {
     output_checkpoint?: { steps: Record<string, { input_hash: string; value: unknown; duration_ms?: number }> }
     recovery?: 'character-coverage-v1'
     context?: { strategy: 'whole-source-v1' | 'character-evidence-v1'; input_hash: string; fallback_from_hash?: string; reason?: string }
-    failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue; rejected_response?: true } }> }
+    failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue; rejected_response?: true }
+    /** One explicit confirmation authorizes only this task's blocked gap round. */
+    gap_authorization?: { round: number; gaps: string[] } }> }
   /** Private short-source candidate and bounded character repair; never published as story. */
   story_candidate?: { input_hash: string; result?: { covered_section_ids: number[]; story: ScriptSourceStory };
     output_checkpoint?: ScriptSourcePartOutputCheckpoint;
@@ -228,7 +232,9 @@ export type ScriptSourceAnalysis = {
       /** Upper bound still owed after this round's hard step budget. */
       remaining_requests?: number
       /** Safe, validated excerpts only; unfinished fragments never appear here. */
-      retained_items?: Array<{ label: string; preview: string }> }
+      retained_items?: Array<{ label: string; preview: string }>
+      /** Redacted retry history; never includes raw model bytes. */
+      retries?: Array<{ label: string; message: string; code?: string }> }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

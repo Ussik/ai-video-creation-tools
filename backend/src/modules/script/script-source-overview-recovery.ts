@@ -81,8 +81,11 @@ export async function continueSourceOverview(options: {
     progress.new_attempt = { round: options.authorizedRound!, input_hash: cp.input_hash, gaps: [...progress.gaps] }
     delete progress.stopped
     for (const field of keys) {
+      if (progress.retained[field] !== undefined) continue
       const window = progress.windows[field]
-      if (!window || usableSourceStoryBody(window)) continue
+      if (!window) continue
+      // A partial or schema-invalid field fragment is evidence, not reusable
+      // bytes. Preserve it, then give the confirmed retry a fresh identity.
       task.retry_history = [...(task.retry_history || []), {
         candidate: structuredClone(window), message: '明确授权按缺口新开请求', code: 'source_story_output_limit',
       }].slice(-8)

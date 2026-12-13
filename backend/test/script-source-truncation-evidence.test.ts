@@ -249,6 +249,10 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
   const fourGaps = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
   assert.deepEqual(fourGaps.truncation?.expected_requests, { min: 3, max: 3 })
   assert.equal(fourGaps.truncation?.remaining_requests, 1)
+  state.analysis_mode = 'extract'
+  const productionGaps = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.deepEqual(productionGaps.truncation?.expected_requests, { min: 4, max: 4 })
+  assert.equal(productionGaps.truncation?.remaining_requests, 0)
   const timeline = pending.find(item => item.key === 'timeline:0')!
   assert.equal(timeline.status, 'truncated')
   assert.deepEqual(timeline.truncation, { reason: 'length', body: 'partial', retained_count: 1,
@@ -287,7 +291,8 @@ test('historical missing-body and reasoning-only limits stay blocked without est
   state.story_work!.tasks.push({ key: 'timeline:0', output_candidate: { context_hash: 'timeline', checkpoint: { input_hash,
     output_limit: true, raw: '{"timeline":[', truncation: { input_hash, reason: 'length', body: 'partial' } } } })
   const mixed = sourceStoryProgress(state)!
-  assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'blocked')
+  assert.equal(mixed.pending.find(item => item.key === 'overview')?.truncation?.recovery, 'available')
+  assert.deepEqual(mixed.pending.find(item => item.key === 'overview')?.truncation?.expected_requests, { min: 1, max: 1 })
   assert.equal(mixed.pending.find(item => item.key === 'timeline:0')?.truncation?.recovery, 'available')
   assert.equal(sourceStoryResume(state)?.action, 'continue', 'an independent partial gap remains usable')
   delete state.story_work!.tasks[2]!.output_candidate
@@ -317,6 +322,45 @@ test('a locally reconciled missing-body limit cannot be forced to dispatch', asy
   await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
   assert.equal(overviewCalls, 0, 'forcing continuation after local verification sends nothing')
   assert.deepEqual(overviewTask(state).overview_progress?.windows, {})
+})
+
+test('an explicit round redoes a failed ending field with a new identity', async () => {
+  const held = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
+  for (const kind of ['truncated', 'invalid'] as const) {
+    const { state, source } = manuscript(4)
+    let endingCalls = 0, field = ''
+    const generate = async (prompt: string) => {
+      const { part } = inputFrom(prompt)
+      if (part.kind !== 'overview') return JSON.stringify(reply(part))
+      const targeted = /仅返回 (\w+)/.exec(prompt)?.[1]
+      if (!targeted) throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+      field = targeted
+      if (targeted === 'ending') {
+        endingCalls++
+        if (endingCalls === 1) {
+          if (kind === 'truncated') throw new TextOutputLimitError('{"ending":', 'length')
+          return JSON.stringify({ ending: { summary: '', section_ids: [3] } })
+        }
+        return JSON.stringify({ ending: { summary: '众人回家。', section_ids: [3] } })
+      }
+      if (targeted === 'summary') return JSON.stringify({ summary: '钟声引发调查。' })
+      if (targeted === 'covered_section_ids') return JSON.stringify({ covered_section_ids: [0, 1, 2, 3] })
+      return JSON.stringify({ settings: [] })
+    }
+    await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
+    assert.equal(endingCalls, 1, kind)
+    const task = overviewTask(state)
+    assert.deepEqual(task.overview_progress?.gaps, ['结局'], kind)
+    assert.equal(task.overview_progress?.stopped, true, kind)
+    state.story_retry_by_task = true
+    state.automatic_recovery_round = 1
+    task.gap_authorization = { round: 1, gaps: ['结局'] }
+    const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
+    assert.equal(endingCalls, 2, `${kind}: a new identity actually reaches the provider`)
+    assert.equal(field, 'ending')
+    assert.deepEqual(story.ending, { summary: '众人回家。', section_ids: [3] }, kind)
+    assert.ok(task.retry_history?.some(item => item.message?.includes('新开请求')), kind)
+  }
 })
 
 test('four overview gaps stop at the existing three-attempt round budget', async () => {
@@ -363,6 +407,7 @@ test('an explicit recovery round can start a blocked list lane without repeating
   assert.equal(listCalls, 1)
   state.story_retry_by_task = true
   state.automatic_recovery_round = 1
+  state.story_work!.tasks.find(task => task.key === 'timeline:0')!.gap_authorization = { round: 1, gaps: [] }
   listCalls = overviewCalls = 0
   const story = await synthesizeSourceStory(state, async prompt => {
     const { part } = inputFrom(prompt)
@@ -386,6 +431,15 @@ test('an explicit recovery round starts bounded overview gap requests without re
   assert.equal(originalCalls, 1)
   state.story_retry_by_task = true
   state.automatic_recovery_round = 1
+  let unauthorized = 0
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    unauthorized++
+    throw reasoningLimit()
+  }, () => {}, signal(), undefined, 1000, source))
+  assert.equal(unauthorized, 0, 'a generic retry flag alone cannot authorize a blocked gap')
+  overviewTask(state).gap_authorization = { round: 1, gaps: overviewTask(state).overview_progress?.gaps || [] }
   const answers: Record<string, unknown> = {
     summary: { summary: '钟声引发调查。' },
     ending: { ending: { summary: '众人回家。', section_ids: [3] } },
@@ -404,6 +458,12 @@ test('an explicit recovery round starts bounded overview gap requests without re
   const task = overviewTask(state)
   assert.equal(task.overview_progress?.new_attempt?.round, 1)
   assert.deepEqual(task.overview_progress?.gaps, ['背景规则设定'])
+  const partial = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
+  assert.equal(partial.truncation?.body, 'empty', 'the original response is still reported as empty')
+  assert.equal(partial.truncation?.retained_count, 3, 'three verified fields are reported separately')
+  assert.equal(partial.truncation?.recovery, 'available')
+  assert.deepEqual(partial.truncation?.expected_requests, { min: 1, max: 1 })
+  assert.deepEqual(partial.truncation?.retained_items?.map(item => item.label), ['全剧摘要', '结局', '覆盖章节'])
   // The next explicit click gets a fresh round budget and only the remaining gap.
   answers.settings = { settings: [{ description: '钟声', section_ids: [0] }] }
   targeted = 0

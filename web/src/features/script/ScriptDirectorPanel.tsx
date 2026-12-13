@@ -2139,7 +2139,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     finally { sourceUploadLock.current = false; if (mountedRef.current) { setSourceUploading(false); setSourceLoading(false) } }
   }
 
-  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'retry') {
+  async function actOnSourceAnalysis(action: 'start' | 'pause' | 'retry', confirmation?: { reset_extraction_recovery?: true; retry_analysis_id?: string }) {
     if (!scriptSource || sourceAnalysisLock.current || sourceUploading ||
       (action === 'start' ? !selectedModel : !scriptSource.analysis)) return
     sourceAnalysisLock.current = true; setSourceAnalysisActing(true); setError(null)
@@ -2147,7 +2147,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
     const suffix = action === 'start' ? '' : '/' + action
     try {
       const { retry_requires_confirmation, ...analysis } = await api<NonNullable<ScriptSourceDocument['analysis']> & { retry_requires_confirmation?: boolean }>(`/projects/${detail.id}/script/source/analysis${suffix}`,
-        json('POST', action === 'start' ? { model_id: selectedModel!.id, source_updated_at: currentSource.updated_at, ...reasoning.request }
+        json('POST', action === 'start' ? { model_id: selectedModel!.id, source_updated_at: currentSource.updated_at, ...reasoning.request, ...confirmation }
           : action === 'pause' ? { analysis_id: currentSource.analysis!.id }
             : { analysis_id: currentSource.analysis!.id, source_updated_at: currentSource.updated_at }))
       if (!mountedRef.current || version !== sourceReadVersion.current) return
@@ -2778,7 +2778,7 @@ function ScriptDirectorPanel({ detail, models, providers, focusArtifact = 'all',
 
   const sourceTaskMessage = (activeFocus === 'all' && scriptSource && <div className={workspace === 'source' ? 'source-workspace-analysis' : 'script-director-message assistant'} data-source-analysis={scriptSource.analysis?.id}>
         <ScriptSourceAnalysisStatus source={scriptSource} extractionOnly showPhasePrefix={workspace !== 'source'} starting={sourceAnalysisActing} unavailable={!selectedModel || sourceUploading || busy} pollError={Boolean(sourcePollError)}
-        onStart={() => void actOnSourceAnalysis('start')} onPause={() => void actOnSourceAnalysis('pause')}
+        onStart={confirmation => void actOnSourceAnalysis('start', confirmation)} onPause={() => void actOnSourceAnalysis('pause')}
         onRetry={() => void actOnSourceAnalysis('retry')} />
         {sourceRecoveryAnalysisId && sourceRecoveryAnalysisId === scriptSource.analysis?.id &&
           <ScriptSourceRequestRecovery source={scriptSource} selectedModelId={scriptSource.analysis.model_id} opened

@@ -24,11 +24,11 @@ function SourceAnalysisElapsed({ startedAt }: { startedAt?: string }) {
   </small>
 }
 
-const truncationBodyLabels = { partial: '已保留部分正文', empty: '未保留正文', missing: '正文未保存' } as const
+const truncationBodyLabels = { partial: '原始返回保留部分正文', empty: '原始返回为空', missing: '原始返回正文未保存' } as const
 function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNullable<NonNullable<ScriptSourceAnalysis['story_progress']>['pending'][number]>['truncation']> }) {
   const reason = truncation.reason === 'max_output_tokens' ? '达到输出上限'
     : truncation.reason === 'length' ? '达到长度上限' : '未记录输出上限原因'
-  const count = truncation.retained_count ? `，已保留 ${truncation.retained_count} 项` : ''
+  const count = truncation.retained_count ? `，已保留 ${truncation.retained_count} 项已验证成果` : ''
   const gaps = truncation.gaps.length ? `，待补${truncation.gaps.join('、')}` : ''
   // Old payloads may not carry `recovery`; an empty or missing body is never
   // eligible for the automatic continuation those payloads describe.
@@ -49,6 +49,9 @@ function SourceTruncationHint({ truncation }: { truncation: NonNullable<NonNulla
         <strong>{item.label}：</strong>{item.preview}
       </List.Item>)}
     </List>}
+    {!!truncation.retries?.length && <p className="sd-analysis-detail-hint">
+      重试记录：{truncation.retries.map(item => `${item.label}${item.code ? `（${item.code}）` : ''}：${item.message}`).join('；')}
+    </p>}
   </>
 }
 
@@ -194,6 +197,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
   const needsModelConfirmation = !extractionOnly && (newQualityRound || !!(next?.model_required ?? analysis?.local_validation?.model_required)) && interrupted && !reconcile && !resumeBlocked && !semanticStop && resume.action !== 'revalidate'
   const controlledRecovery = !!onRecover && interrupted && !semanticStop && (reconcile || resumeBlocked || resume.action === 'revalidate')
   const canContinueBlocked = extractionOnly && !!onStart && interrupted && resumeBlocked && !reconcile && !semanticStop && analysis?.failure?.stage !== 'recovery'
+  const retryNeedsConfirmedStart = !!onRetry && canContinueBlocked
   const canRetry = extractionOnly && interrupted && !reconcile && !!analysis?.story_progress?.can_retry
   const actionLabel = canRetry ? '继续未完成项' : extractionOnly && recovery?.state === 'risk_required' ? '继续未完成项' : extractionOnly && recovery?.state === 'stopped' && reconcile ? '重新检查未完成项' : controlledRecovery ? '恢复分析' : reconcile ? extractionOnly ? '处理未完成请求' : '检查并恢复' : semanticStop ? '查看待复核事项' : resumeBlocked ? '查看校验问题'
     : resume.action === 'revalidate' ? '重新校验保存回答' : newQualityRound ? '确认新一轮质量处理' : needsModelConfirmation ? '继续生成未完成项'
@@ -283,7 +287,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       {needsManuscript && <Button variant="light" size="compact-xs" loading={starting} disabled={unavailable}
         onClick={() => onStart()}>生成统一稿</Button>}
       {onRetry && !pending && analysis?.status !== 'ready' && <Button variant="light" size="compact-xs" loading={starting}
-        disabled={unavailable && !interrupted} onClick={interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : continuePage ? '继续这一页' : interrupted ? '重试' : '开始分析'}</Button>}
+        disabled={unavailable && !interrupted} onClick={retryNeedsConfirmedStart ? () => setConfirmingBlockedContinuation(true) : interrupted ? onRetry : () => onStart()}>{responseUnknown ? '核对请求' : retryNeedsConfirmedStart ? '继续未完成项' : continuePage ? '继续这一页' : interrupted ? '重试' : '开始分析'}</Button>}
       {!onRetry && !pending && analysis?.status !== 'ready' && recovery?.state !== 'risk_required' && <Button variant="light" size="compact-xs" loading={starting}
         disabled={canRetry ? unavailable : actionUnavailable} leftSection={analysis?.status === 'failed' && !resumeBlocked ? <RotateCcw size={12} /> : undefined}
         onClick={act}>{actionLabel}</Button>}
@@ -346,7 +350,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         }}>{newQualityRound ? '确认并开始新一轮' : '继续生成'}</Button>
       </div>
     </Modal>
-    <Modal opened={confirmingBlockedContinuation && (canContinueBlocked || canRetry)} onClose={() => setConfirmingBlockedContinuation(false)} title="继续未完成项" centered size="sm" zIndex={310}>
+    <Modal opened={confirmingBlockedContinuation && (canContinueBlocked || canRetry || retryNeedsConfirmedStart)} onClose={() => setConfirmingBlockedContinuation(false)} title="继续未完成项" centered size="sm" zIndex={310}>
       <p className="sd-analysis-confirm-note">已保存的分析结果会保留并优先复用。本次只处理尚未完成的内容，可能需要调用模型并产生新的模型用量。</p>
       {canRetry && !!saved?.retryable_keys?.length && <ul>
         {saved.pending.filter(item => saved.retryable_keys!.includes(item.key)).map(item => <li key={item.key}>
@@ -361,7 +365,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       </WorkspaceDisclosure>}
       <div className="sd-source-dialog-actions">
         <Button variant="default" onClick={() => setConfirmingBlockedContinuation(false)}>暂不继续</Button>
-        <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry)} onClick={() => {
+        <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry || retryNeedsConfirmedStart)} onClick={() => {
           setConfirmingBlockedContinuation(false)
           onStart({ reset_extraction_recovery: true, ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
         }}>确认并继续</Button>

@@ -63,7 +63,7 @@ import { sourceStoryWireKey } from './source-story-request-attempts.js'
 import { sourceRequestBlockers } from './source-request-recovery.js'
 import { controlledSourceDispatchStep, withControlledSourceWorkflow } from './source-controlled-runtime.js'
 import { prepareSourceWork, sourceAnalysisRecoveryCheckpoints, sourceAnalysisResume, sourceAnalysisStepLabel } from './script-source-checkpoints.js'
-import { sourceCheckpointResponseFact } from '@video-studio/shared/script/script-source-request-recovery'
+import { sourceCheckpointResponseFact, usableSourceStoryBody } from '@video-studio/shared/script/script-source-request-recovery'
 import { scriptSourcePassages, sourceAnalysisPipelineVersion, sourceMapSchema, settleSourceMapPage, adaptSourceMapWire,
   sourcePromptUnits, sourceWorkPlan, validateSourceCoverage, workPassages, type SourcePassage,
   type PendingSourceMapEvidence, type SourceMapQuoteAdoption } from './script-source-map.js'
@@ -948,6 +948,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
   }
   async function analyze(projectId: string, state: BudgetedSourceAnalysis, controller: AbortController): Promise<boolean | undefined> {
     const document = source(projectId)!
+    state.execution_scope = 'unrestricted-script'
     state.status = 'running'; state.started_at = now(); persist(projectId, state)
     const scope = createStreamScope(controller.signal, { totalMs: null })
     try {
@@ -1234,6 +1235,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
           continue
         }
         state.controlled_recovery.runtime_owner = runtimeOwner; state.controlled_recovery.runtime_pid = process.pid
+        state.execution_scope = 'unrestricted-script'
         state.status = 'running'; state.started_at = now()
         if (!replaceSnapshot(row.project_id, row, state)) continue
       }
@@ -1438,10 +1440,20 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         state.automatic_recovery = createAutomaticOutputRecovery()
         state.automatic_recovery_round = (previous.automatic_recovery_round || 1) + 1
         const selectedKeys = request.retryAnalysisId ? retryKeys : request.checkpointRetryId ? checkpointKeys : undefined
-        if (selectedKeys || state.story_work?.tasks.some(task => {
-          const fact = sourceStoryTaskResponseFact(task)
-          return fact.truncated || fact.response === 'unknown_response'
-        })) state.story_retry_by_task = true
+        // Only an explicit recovery reset authorizes a blocked, no-body gap
+        // retry. An automatic format retry from another lane never widens into
+        // a global authorization for every truncated task.
+        const gapKeys = request.resetExtractionRecovery ? (state.story_work?.tasks || []).filter(task => {
+          if (task.result !== undefined || !sourceStoryTaskResponseFact(task).truncated) return false
+          return !usableSourceStoryBody(task.output_candidate?.checkpoint) ||
+            !!task.overview_progress?.stopped || task.list_progress?.stopped === 'empty'
+        }).map(task => task.key) : []
+        if (selectedKeys || gapKeys.length) state.story_retry_by_task = true
+        for (const task of state.story_work?.tasks || []) {
+          if (task.result !== undefined || !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
+          const gaps = task.key === 'overview' ? task.overview_progress?.gaps || [] : []
+          task.gap_authorization = { round: state.automatic_recovery_round, gaps }
+        }
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
         // receives a new bounded correction request before dependent tasks run.
@@ -1603,6 +1615,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
       local.readCompleted = readCompleted
       const task = { controller, promise: Promise.resolve() }
       active.set(projectId, task); ownedProjects.add(projectId)
+      state.execution_scope = 'restricted-step'
       state.status = 'running'; state.error = null; delete state.failure; delete state.local_validation
       try {
         if (state.controlled_recovery) {
