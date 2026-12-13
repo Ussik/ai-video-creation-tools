@@ -51,13 +51,15 @@ async function fixture() {
       artifacts: all<ScriptArtifact>('SELECT * FROM script_artifacts WHERE project_id=? ORDER BY position', project.id),
       scenes: all<ScriptScene>('SELECT * FROM script_scenes WHERE project_id=? ORDER BY position', project.id) }
   }
-  const chat = (workflow: unknown, useTools = true) => app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload: {
-    model_id: model.id, mode: 'script', use_tools: useTools, workflow,
-    messages: [{ role: 'user', text: '生成当前阶段草稿，先提供逐栏预览。' }] } })
-  const supplement = (draft: { id: string; version: string }) => app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload: {
-    model_id: model.id, mode: 'script', use_tools: false, generation_options: {},
-    supplement_draft: { draft_id: draft.id, version: draft.version },
-    messages: [{ role: 'user', text: '只补齐当前候选缺少或依赖过期的栏目。' }] } })
+  const chat = (workflow: unknown, useTools = true,
+    messages: Array<{ role: 'user' | 'assistant'; text: string }> = [{ role: 'user', text: '生成当前阶段草稿，先提供逐栏预览。' }]) =>
+    app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload: {
+      model_id: model.id, mode: 'script', use_tools: useTools, workflow, messages } })
+  const supplement = (draft: { id: string; version: string },
+    messages: Array<{ role: 'user' | 'assistant'; text: string }> = [{ role: 'user', text: '只补齐当前候选缺少或依赖过期的栏目。' }]) =>
+    app.inject({ method: 'POST', url: `/api/projects/${project.id}/script/director/chat`, payload: {
+      model_id: model.id, mode: 'script', use_tools: false, generation_options: {},
+      supplement_draft: { draft_id: draft.id, version: draft.version }, messages } })
   const seedCharactersPrerequisite = () => api('PUT', `/api/projects/${project.id}/script/artifacts`, { artifacts: [
     { artifact_type: 'outline', title: '已确认主线', content: '林舟返乡，调查旧约，归还钥匙。', episode_number: 0, status: 'ready' },
   ] })
@@ -196,7 +198,12 @@ test('duplicate and out-of-scope columns are recorded instead of silently swallo
   const f = await fixture()
   await f.seedCharactersPrerequisite()
   const bio = artifact('characters', 'BIO_DUPLICATE：林舟是返乡记者。')
-  t.mock.method(globalThis, 'fetch', async () => response(['characters'], [bio, bio, artifact('outline')]))
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    calls++
+    if (calls === 1) return response(['characters'], [bio, bio, artifact('outline')])
+    return response(wireTypes(JSON.parse(String(init?.body))), [artifact('relationships')])
+  })
   const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
   assert.equal(generated.statusCode, 200, generated.body)
   const draft = generated.json().tool_draft
@@ -209,6 +216,18 @@ test('duplicate and out-of-scope columns are recorded instead of silently swallo
   assert.equal(blocked.statusCode, 422, blocked.body)
   assert.match(blocked.body, /人物关系/)
   assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
+
+  const supplemented = await f.supplement(draft)
+  assert.equal(supplemented.statusCode, 200, supplemented.body)
+  const completed = supplemented.json().tool_draft
+  assert.deepEqual(completed.column_draft.missing, [])
+  assert.deepEqual(completed.column_draft.issues, [], 'a clean supplement clears the resolved response-shape issues')
+  assert.deepEqual(completed.column_draft.issue_history.map((issue: any) => issue.category).sort(), ['duplicate', 'out_of_scope'],
+    'resolved issues remain available as history evidence')
+  const after = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
+  assert.equal(after.column_issues, undefined)
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${completed.id}/commit`, { version: completed.version, approved: true })
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 2)
 })
 
 test('a late supplement cannot overwrite a biography edited after dispatch, and the next request re-binds the new text', async t => {
@@ -233,6 +252,8 @@ test('a late supplement cannot overwrite a biography edited after dispatch, and 
   release.resolve()
   const late = await pending
   assert.equal(late.statusCode, 409, late.body)
+  assert.equal(JSON.parse(late.body).code, 'column_draft_changed')
+  assert.equal(JSON.parse(late.body).current_version, edited.version, 'the conflict identifies the newer hand-edited version')
   const reopened = await api('GET', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`)
   assert.equal(reopened.documents.find((doc: any) => doc.artifact_type === 'characters').content, editedBio, 'manual edit survives the late result')
   assert.ok(!reopened.documents.some((doc: any) => doc.artifact_type === 'relationships'), 'the late relationship is not merged')
@@ -345,4 +366,147 @@ test('replacing the manuscript after a partial response blocks its old confirmat
   assert.equal(blocked.statusCode, 409, blocked.body)
   assert.equal(stageDocuments(f, [...scriptStageArtifacts.outline]).length, 0)
   assert.ok(one('SELECT payload FROM script_tool_drafts WHERE id=?', done.id), 'the candidate is retained for inspection')
+})
+
+test('an unknown relationship endpoint blocks adoption until the user supplies the missing biography, without discarding valid edges', async t => {
+  const f = await fixture()
+  await f.seedCharactersPrerequisite()
+  const bio = artifact('characters', '## 林舟\n返乡记者，承诺归还钥匙。\n\n## 阿禾\n修复师，保管钥匙。')
+  const relationship = artifact('relationships', '## 林舟与阿禾\n第1集由钥匙建立信任。\n\n## 林舟与王五\n第2集王五强行加入。')
+  t.mock.method(globalThis, 'fetch', async () => response(['characters', 'relationships'], [bio, relationship]))
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  const blocked = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, payload: { version: draft.version, approved: true } })
+  assert.equal(blocked.statusCode, 422, blocked.body)
+  assert.equal(JSON.parse(blocked.body).code, 'relationship_endpoint_conflict')
+  assert.match(blocked.body, /王五/)
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0, 'invalid edge cannot be partially adopted')
+
+  const revisedBio = `${bio.content}\n\n## 王五\n第2集出现的旧宅看守。`
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: 'characters:0', content: revisedBio }] })
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: edited.version, approved: true })
+  const accepted = stageDocuments(f, ['characters', 'relationships'])
+  assert.equal(accepted.find(doc => doc.artifact_type === 'characters')!.content, revisedBio)
+  assert.match(accepted.find(doc => doc.artifact_type === 'relationships')!.content, /林舟与王五/)
+  assert.match(accepted.find(doc => doc.artifact_type === 'relationships')!.content, /林舟与阿禾/, 'valid edges remain unchanged')
+})
+
+test('a declared alias is accepted as a relationship endpoint and a same-name pair remains ambiguous', async t => {
+  const f = await fixture()
+  await f.seedCharactersPrerequisite()
+  const bio = artifact('characters', '## 林舟\n别名：阿舟、林哥\n返乡记者。\n\n## 阿禾\n修复师。')
+  t.mock.method(globalThis, 'fetch', async () => response(['characters', 'relationships'], [bio,
+    artifact('relationships', '## 阿舟与阿禾\n第1集建立有限信任。')]))
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: draft.version, approved: true })
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 2)
+
+  const g = await fixture()
+  await g.seedCharactersPrerequisite()
+  const ambiguous = artifact('characters', '## 林舟\n旧宅继承人。\n\n## 林舟\n返乡记者，另一个身份。\n\n## 阿禾\n修复师。')
+  t.mock.method(globalThis, 'fetch', async () => response(['characters', 'relationships'], [ambiguous,
+    artifact('relationships', '## 林舟与阿禾\n两人互相试探。')]))
+  const second = await g.chat({ stage: 'characters', intent: 'stage_design' })
+  const ambiguousDraft = second.json().tool_draft
+  const denied = await app.inject({ method: 'POST', url: `/api/projects/${g.project.id}/script/director/tool-drafts/${ambiguousDraft.id}/commit`, payload: { version: ambiguousDraft.version, approved: true } })
+  assert.equal(denied.statusCode, 422, denied.body)
+  assert.match(denied.body, /多个同名人物/)
+  assert.equal(stageDocuments(g, ['characters', 'relationships']).length, 0)
+})
+
+test('a supplement replays the author requirement bound to the candidate, not a later unrelated message, across a restart', async t => {
+  const f = await fixture(), prompts: string[] = []
+  await f.seedCharactersPrerequisite()
+  const requirement = 'AUTHOR_REQ_9C1：只写人物小传，必须保留旧宅继承线索和林舟的记者身份；不要新增恋爱线。'
+  const bio = artifact('characters', 'BIO_REQ：林舟是返乡记者，也是旧宅继承人。')
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(String(init?.body)), types = wireTypes(body)
+    prompts.push(JSON.stringify(body))
+    if (types.length === 2) return response(types, [bio])
+    return response(types, [artifact('relationships', 'REL_REQ：林舟与阿禾因旧宅继承产生冲突，后达成合作。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' }, true, [{ role: 'user', text: requirement }])
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.ok(prompts[0]!.includes('AUTHOR_REQ_9C1'))
+  const editedBio = 'BIO_EDITED_REQ：林舟是调查记者，旧宅继承人；与阿禾共同守护钥匙。'
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: 'characters:0', content: editedBio }] })
+
+  // A fresh Fastify instance over the same isolated database proves the binding
+  // is durable, not process memory.
+  const restarted = buildApp()
+  try {
+    const result = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/chat`, payload: {
+      model_id: f.model.id, mode: 'script', use_tools: false, generation_options: {},
+      supplement_draft: { draft_id: edited.id, version: edited.version },
+      messages: [{ role: 'user', text: 'UNRELATED_EARLIER_SESSION：另一段无关闲聊。' }, { role: 'user', text: '只补关系。' }],
+    } })
+    assert.equal(result.statusCode, 200, result.body)
+  } finally { await restarted.close() }
+  const supplementPrompt = prompts.at(-1)!
+  assert.ok(supplementPrompt.includes('AUTHOR_REQ_9C1'), 'the original author requirement survives the restart and supplement')
+  assert.ok(supplementPrompt.includes('BIO_EDITED_REQ'), 'the edited biography is the current relationship basis')
+  assert.ok(!supplementPrompt.includes('UNRELATED_EARLIER_SESSION'), 'a later unrelated message is not borrowed as context')
+  assert.deepEqual(wireTypes(JSON.parse(supplementPrompt)), ['relationships'])
+})
+
+test('adding or replacing the manuscript rejects a supplement before dispatch and keeps the old candidate and edits', async t => {
+  const f = await fixture(), calls: StageArtifactType[][] = []
+  await f.seedCharactersPrerequisite()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    calls.push(types)
+    return response(types, [artifact('characters', 'BIO_BEFORE_SOURCE：林舟是返乡记者。')])
+  })
+  const generated = await f.chat({ stage: 'characters', intent: 'stage_design' })
+  const draft = generated.json().tool_draft
+  const edited = await api('PUT', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`,
+    { version: draft.version, documents: [{ id: 'characters:0', content: 'BIO_KEPT_AFTER_SOURCE：林舟仍是记者。' }] })
+  run("INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)", f.project.id, '新原稿.txt', '后来上传的原稿。', new Date().toISOString())
+  const beforeCalls = calls.length
+  const refused = await f.supplement(edited)
+  assert.equal(refused.statusCode, 409, refused.body)
+  const conflict = JSON.parse(refused.body)
+  assert.equal(conflict.code, 'column_source_changed')
+  assert.equal(typeof conflict.current_source_version, 'string')
+  assert.equal(calls.length, beforeCalls, 'no model request may be dispatched after the source changed')
+  assert.equal(stageDocuments(f, ['characters', 'relationships']).length, 0)
+  const reopened = await api('GET', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`)
+  assert.equal(reopened.documents.find((doc: any) => doc.artifact_type === 'characters').content, 'BIO_KEPT_AFTER_SOURCE：林舟仍是记者。')
+  const visible = (await api('GET', `/api/projects/${f.project.id}`)).script_generation_progress
+  assert.equal(visible.source_conflict, true, 'the old candidate remains visible with an explicit source conflict')
+  assert.equal(visible.documents[0].content, 'BIO_KEPT_AFTER_SOURCE：林舟仍是记者。')
+})
+
+test('a changed saved dependency or draft version is re-verified before a supplement request', async t => {
+  const f = await fixture(), calls: StageArtifactType[][] = []
+  await api('PUT', `/api/projects/${f.project.id}/script/artifacts`, { artifacts: [
+    { artifact_type: 'outline', title: '作者大纲', content: '林舟返乡，调查旧约。', episode_number: 0, status: 'ready' },
+  ] })
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const types = wireTypes(JSON.parse(String(init?.body)))
+    calls.push(types)
+    return response(types, [artifact('synopsis'), artifact('world')])
+  })
+  const generated = await f.chat({ stage: 'outline', operation: 'supplement', intent: 'stage_design' })
+  assert.equal(generated.statusCode, 200, generated.body)
+  const draft = generated.json().tool_draft
+  assert.ok(draft.documents.some((doc: any) => doc.artifact_type === 'outline' && doc.version), 'the accepted outline is preserved with its version')
+  // Change the accepted outline after the candidate was retained.
+  const current = await api('GET', `/api/projects/${f.project.id}`)
+  const outline = current.script.artifacts.find((doc: any) => doc.artifact_type === 'outline')
+  await api('PUT', `/api/projects/${f.project.id}/script/artifacts`, { artifacts: [
+    { ...outline, content: '作者刚刚改写了大纲：林舟先查旧约，再归还钥匙。', status: 'ready', episode_number: 0 },
+  ] })
+  const beforeCalls = calls.length
+  const refused = await f.supplement(draft)
+  assert.equal(refused.statusCode, 409, refused.body)
+  assert.equal(JSON.parse(refused.body).code, 'column_document_changed')
+  assert.equal(calls.length, beforeCalls, 'a changed saved column prevents the next paid request')
+  const reopened = await api('GET', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}`)
+  assert.ok(reopened.documents.some((doc: any) => doc.artifact_type === 'synopsis'))
 })

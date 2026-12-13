@@ -6,7 +6,7 @@ import { all, db, now, one, run } from '../../infrastructure/database/db.js'
 import type { GenerationSteps } from './script-generation-steps.js'
 import { effectiveScriptSource, scriptDocumentVersion } from './script-source-versions.js'
 import { workflowDraftSchema } from './script-workflow.js'
-import { columnDraftMissing, columnDraftTargets } from './script-column-drafts.js'
+import { columnDraftMissing, columnDraftTargets, relationshipColumnIssues } from './script-column-drafts.js'
 import type { ColumnContractIssue } from '@video-studio/shared/script/script-column-draft'
 
 const sourceStep = 'progress:source'
@@ -44,7 +44,7 @@ function completeDocuments(value: unknown): Document[] {
 type ColumnPlan = { stage: string; requested: string[]; missing: string[]; issues?: ColumnContractIssue[] }
 const columnPlanSchema = z.object({
   stage: z.string().optional(), requested: z.array(z.string()).optional(), missing: z.array(z.string()).optional(),
-  issues: z.array(z.object({ category: z.enum(['invalid', 'duplicate', 'out_of_scope']), index: z.number().int(),
+  issues: z.array(z.object({ category: z.enum(['invalid', 'duplicate', 'out_of_scope', 'relationship_endpoint_missing', 'relationship_endpoint_ambiguous', 'relationship_endpoint_unverified']), index: z.number().int(),
     artifact_type: z.string().optional(), message: z.string() }).strict()).optional(),
 }).passthrough()
 
@@ -79,7 +79,8 @@ export function scriptGenerationProgress(projectId: string, resolutionVersion?: 
     const value = parseJson(pending.payload)
     if (!value || typeof value !== 'object') return null
     const draft = value as { kind?: unknown; source_version?: unknown; workflow?: unknown; documents?: unknown; column_draft?: unknown }
-    if (draft.kind !== 'create' || draft.source_version !== sourceVersion || !draft.workflow || typeof draft.workflow !== 'object' || !Array.isArray(draft.documents)) return null
+    if (draft.kind !== 'create' || !draft.workflow || typeof draft.workflow !== 'object' || !Array.isArray(draft.documents)) return null
+    const sourceConflict = draft.source_version !== sourceVersion
     const documents = draft.documents.map(document => document && typeof document === 'object'
       ? { artifact_type: document.artifact_type, title: document.title, content: document.content } : document)
     const parsed = completeDocuments({ ...draft.workflow, artifacts: documents })
@@ -89,14 +90,17 @@ export function scriptGenerationProgress(projectId: string, resolutionVersion?: 
       documents: parsed.map(document => ({ artifact_type: document.artifact_type, title: document.title, content: document.content })),
       workflow: draft.workflow,
     } as unknown as import('./script-column-drafts.js').ColumnDraftCarrier
+    const columnState = draft.column_draft as { issues?: ColumnContractIssue[] } | undefined
     const missing = columnDraftMissing(projectId, carrier)
     const stale = columnDraftTargets(projectId, carrier).stale
+    const relationshipIssues = relationshipColumnIssues(projectId, carrier)
+    const issues = [...(columnState?.issues || []), ...relationshipIssues]
     return retained(pending.updated_at, parsed, undefined, {
-      draft_id: pending.id, draft_version: pending.version,
+      ...(columnState ? { draft_id: pending.id, draft_version: pending.version } : {}),
+      ...(sourceConflict ? { source_conflict: true } : {}),
       ...(missing.length ? { missing_artifacts: missing } : {}),
       ...(stale.length ? { stale_artifacts: stale } : {}),
-      ...(draft.column_draft && typeof draft.column_draft === 'object' && Array.isArray((draft.column_draft as { issues?: unknown }).issues) && (draft.column_draft as { issues: ColumnContractIssue[] }).issues.length
-        ? { column_issues: (draft.column_draft as { issues: ColumnContractIssue[] }).issues } : {}),
+      ...(issues.length ? { column_issues: issues } : {}),
     })
   }
 

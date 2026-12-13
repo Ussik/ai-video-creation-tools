@@ -77,7 +77,7 @@ test('persisted generation drafts appear read-only beside accepted documents wit
     const outline = view.container.querySelector('[data-script-section="outline"]')!
     assert.match(outline.textContent!, /铜锣草稿中的新主线。/)
     assert.match(outline.textContent!, /保留已确认的大纲/)
-    assert.match(outline.textContent!, /逐栏候选 · 待确认/)
+    assert.match(outline.textContent!, /已保存草稿 · 待确认/)
     assert.equal(outline.querySelector('[contenteditable="false"]')?.textContent, '铜锣草稿中的新主线。')
     assert.equal(outline.querySelector('[contenteditable="true"]')?.textContent, project.script.outline)
     const synopsis = view.container.querySelector('[data-script-section="synopsis"]')!
@@ -231,13 +231,15 @@ test('an accepted document supersedes an identical retained draft without duplic
 test('pending episode drafts have document navigation and participate in global body search', async t => {
   const view = await mount(t, withProgress([
     { artifact_type: 'episode_script', title: '第2集：铜锣夜响', content: '独属于待确认分集的巡夜暗号。', episode_number: 2 },
-  ]))
+  ], project, { draft_id: 'episode-draft', draft_version: 'v1' }))
   try {
     await act(() => button('第2集：铜锣夜响').click()); await settle()
     const episode = view.container.querySelector('[data-script-section="episode-2"]')!
     assert.ok(episode, 'a pending episode can be opened before accepted scenes exist')
     assert.match(episode.textContent!, /独属于待确认分集的巡夜暗号。/)
-    assert.match(episode.textContent!, /逐栏候选 · 待确认/)
+    assert.match(episode.textContent!, /已保存草稿 · 待确认/)
+    assert.equal(view.container.querySelector('[aria-label="逐栏候选状态"]'), null, 'episode drafts never use the column confirmation bar')
+    assert.match(view.container.querySelector('[aria-label="分集候选确认提示"]')!.textContent!, /导演预览.*核对/)
     assert.equal(episode.querySelector('[contenteditable="true"]'), null)
     await act(() => button('故事大纲').click())
     await act(() => button('全文搜索').click())
@@ -451,5 +453,21 @@ test('script editor routes saved scene scope to the shared shot manager without 
     assert.deepEqual(view.requests, [])
     assert.equal(view.openedCanvas(), 0)
     assert.equal(document.querySelector('.storyboard-planner'), null)
+  } finally { await view.destroy() }
+})
+
+test('a source-changed column candidate stays visible and editable without dispatching or confirming', async t => {
+  const detail = withProgress([{ artifact_type: 'characters', title: '人物小传', content: '旧原稿下的小传。', episode_number: 0 }],
+    project, { draft_id: 'draft-source', draft_version: 'v1', missing_artifacts: ['relationships'], source_conflict: true })
+  const view = await mount(t, detail)
+  try {
+    const bar = view.container.querySelector('[aria-label="逐栏候选状态"]')!
+    assert.match(bar.textContent!, /原稿已变化/)
+    assert.equal(button('只补齐缺项').disabled, true)
+    assert.equal(button('确认保存').disabled, true)
+    await act(() => button('人物设定').click()); await settle()
+    const candidate = view.container.querySelector('[data-script-section="characters"] [contenteditable="true"]')!
+    assert.ok(candidate, 'the old candidate and manual edits remain inspectable')
+    assert.deepEqual(view.requests, [], 'a source conflict never dispatches a paid request')
   } finally { await view.destroy() }
 })

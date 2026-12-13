@@ -6,8 +6,8 @@ import { createHash } from 'node:crypto'
 import { setImmediate as yieldToCancellation } from 'node:timers/promises'
 import { z } from 'zod'
 import { scriptArtifactLabels, scriptStageArtifacts } from '@video-studio/shared/script/script-stage-content'
-import type { ColumnContractIssue, ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
-import { buildColumnDraftState, columnDraftMissing, columnDraftRequested, staleColumnArtifacts } from './script-column-drafts.js'
+import { blockingColumnIssues, type ColumnContractIssue, type ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
+import { buildColumnDraftState, columnDraftMissing, columnDraftRequested, relationshipColumnIssues, staleColumnArtifacts } from './script-column-drafts.js'
 import { episodeSceneCoverage, episodeSceneIdentityMatch, episodeSceneInsertionIndexes, normalizeEpisodeSceneText, type SceneIdentityCandidate, type SceneIdentityReview } from '@video-studio/shared/script/episode-scene-coverage'
 import { episodeSceneIssueListSchema } from './script-scene-issues.js'
 import { maxScriptSceneDuration } from '@video-studio/shared/script/script-duration'
@@ -73,6 +73,9 @@ export type ScriptToolDraft = {
   source_update?: ScriptSourceUpdate
   /** null records that no source existed; undefined is an unverifiable legacy draft. */
   source_version?: string | null
+  /** Reliable author context captured with this candidate. Supplement requests
+   * replay this instead of borrowing later messages from another conversation. */
+  bound_context?: { conversation_id?: string; messages: Array<{ role: 'user' | 'assistant'; text: string }> }
   /** Per-column candidate state. Missing/stale columns block formal commit;
    * dependency fingerprints make a late result visibly stale instead of
    * overwriting a newer manual edit. */
@@ -293,6 +296,7 @@ export function createColumnDraft(projectId: string, input: {
   request: { stage: WorkflowDraft['stage']; episode_number?: number; intent?: WorkflowDraft['intent']; operation?: WorkflowDraft['operation']; artifact_types?: WorkflowDraft['artifact_types'] };
   artifacts: WorkflowDraft['artifacts']; missing?: WorkflowDraft['artifacts'][number]['artifact_type'][];
   issues?: ColumnContractIssue[]; sourceVersion: string | null; summary?: string;
+  boundContext?: ScriptToolDraft['bound_context'];
 }): ScriptToolDraft {
   if (!input.artifacts.length) problem('没有可保留的完整栏目，原始响应已留存，不能建立空白候选草稿')
   const requested = [...(input.request.artifact_types || input.artifacts.map(item => item.artifact_type))]
@@ -303,7 +307,7 @@ export function createColumnDraft(projectId: string, input: {
   const column_draft = buildColumnDraftState(projectId, carrier, { requested, issues: input.issues })
   const draft: ScriptToolDraft = { id: newId(), version: newId(), kind: 'create', source_version: input.sourceVersion,
     summary: input.summary || `${input.request.stage === 'characters' ? '人物设定' : input.request.stage === 'outline' ? '故事大纲' : '阶段资料'}逐栏草稿`,
-    status: 'pending', workflow, documents, column_draft }
+    status: 'pending', workflow, documents, column_draft, ...(input.boundContext?.messages.length ? { bound_context: input.boundContext } : {}) }
   return persistDraft(projectId, draft)
 }
 
@@ -311,11 +315,12 @@ export function createColumnDraft(projectId: string, input: {
  * is version-bound: a concurrent manual edit makes the late result a conflict,
  * not an overwrite. */
 export function mergeColumnDraft(projectId: string, id: string, expected: string,
-  artifacts: WorkflowDraft['artifacts'], issues: ColumnContractIssue[] = []): ScriptToolDraft {
+  artifacts: WorkflowDraft['artifacts'], issues: ColumnContractIssue[] = [], boundContext?: ScriptToolDraft['bound_context']): ScriptToolDraft {
   const draft = getToolDraft(projectId, id)
   if (!draft || draft.status !== 'pending') problem('找不到待确认草稿', 404)
   if (draft.version !== expected) problem('草稿已在补齐期间被修改，本次结果未写入；请查看当前手改后重新补齐', 409)
   if (!draft.column_draft) problem('当前草稿不是逐栏候选，不能定向补齐')
+  if (!draft.bound_context?.messages.length && boundContext?.messages.length) draft.bound_context = boundContext
   const saved = savedToolDocuments(projectId)
   for (const artifact of artifacts) {
     const existing = draft.documents.find(doc => doc.artifact_type === artifact.artifact_type && !doc.episode_number)
@@ -335,8 +340,9 @@ export function mergeColumnDraft(projectId: string, id: string, expected: string
   const requested = columnDraftRequested(draft)
   draft.workflow = workflowDraftSchema.parse({ ...(draft.workflow || { stage: 'outline', episode_number: 0 }), artifact_types: requested,
     artifacts: draft.documents.map(({ artifact_type, title, content }) => ({ artifact_type, title, content })), scenes: [] })
-  draft.column_draft = buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
-    { requested, issues: issues.length ? issues : draft.column_draft.issues })
+  const issue_history = [...(draft.column_draft.issue_history || []), ...(draft.column_draft.issues || [])]
+  draft.column_draft = { ...buildColumnDraftState(projectId, { documents: draft.documents, workflow: draft.workflow },
+    { requested, issues }), ...(issue_history.length ? { issue_history } : {}) }
   draft.impacts = documentDraftImpacts(projectId, saved, draft.documents, [])
   return persistDraft(projectId, draft, expected)
 }
@@ -346,7 +352,8 @@ export function columnDraftCheck(projectId: string, draft: ScriptToolDraft) {
   const carrier = { column_draft: draft.column_draft, documents: draft.documents, workflow: draft.workflow }
   const missing = columnDraftMissing(projectId, carrier)
   const stale = staleColumnArtifacts(projectId, carrier)
-  return { missing, stale, requested: columnDraftRequested(carrier) }
+  const relationshipIssues = relationshipColumnIssues(projectId, carrier)
+  return { missing, stale, relationshipIssues, requested: columnDraftRequested(carrier) }
 }
 
 export const toolDraftEdit = z.object({ version: z.string().min(1), source_content: z.string().min(1).max(100000).refine(value => !!value.trim(), '文稿正文不能为空').optional(), documents: z.array(z.object({ id: z.string().min(1), content: z.string().trim().min(1).max(100000) }).strict()).max(revisionLimit), scenes: z.array(workflowScene).max(20000).optional(), scene_issues: episodeSceneIssueListSchema.optional(), resource_values: z.array(resourceValueEdit).max(300).optional() }).strict()
@@ -397,6 +404,7 @@ export function editToolDraft(projectId: string, id: string, input: z.infer<type
     const check = columnDraftCheck(projectId, draft)!
     draft.column_draft.missing = check.missing
     draft.column_draft.stale = check.stale
+    draft.column_draft.relationship_issues = check.relationshipIssues
   }
   draft.impacts = documentDraftImpacts(projectId, savedToolDocuments(projectId), draft.documents, draftSceneIds(draft))
   return persistDraft(projectId, draft, input.version)
@@ -699,6 +707,13 @@ export function commitToolDraft(projectId: string, id: string, expected: string,
     const source = effectiveScriptSource(projectId)
     if (draft.source_version !== (source ? scriptDocumentVersion(source) : null)) problem('原剧本来源已变化，草稿仍保留，正式文档未修改；请结合当前原稿重新生成并核对后保存', 409)
     if (draft.source_update && draft.source_update.base_version !== draft.source_version) problem('文稿修订与草稿依据的原稿版本不一致，草稿仍保留；请重新生成并核对后保存', 409)
+    const relationshipIssues = relationshipColumnIssues(projectId, { documents: draft.documents, workflow: draft.workflow })
+    const blocked = blockingColumnIssues(relationshipIssues)
+    if (blocked.length) {
+      throw Object.assign(new Error(`人物关系端点未通过依据校验：${blocked.map(issue => issue.message).join('；')}`), {
+        statusCode: 422, code: 'relationship_endpoint_conflict', column_issues: relationshipIssues,
+      })
+    }
     if (draft.column_draft) {
       const check = columnDraftCheck(projectId, draft)!
       if (check.missing.length) {

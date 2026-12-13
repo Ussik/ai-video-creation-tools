@@ -157,8 +157,9 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
   const documents = [...(draft.source_update ? [{ key: 'source-revision', title: '文稿修订 · 当前有效稿', content: draft.source_update.content }] : []), ...stageDocuments]
   const columnMissing = draft.tool_draft?.column_draft?.missing || []
   const columnStale = draft.tool_draft?.column_draft?.stale || []
-  const columnIssues = draft.tool_draft?.column_draft?.issues || []
-  const columnGap = columnMissing.length > 0 || columnStale.length > 0
+  const columnIssues = [...(draft.tool_draft?.column_draft?.issues || []), ...(draft.tool_draft?.column_draft?.relationship_issues || [])]
+  const relationshipBlocked = columnIssues.some(issue => issue.category.startsWith('relationship_endpoint_'))
+  const columnGap = columnMissing.length > 0 || columnStale.length > 0 || relationshipBlocked
   const resources = draft.resource_changes || draft.tool_draft?.resource_changes || []
   const issues = draft.scene_issues ?? draft.tool_draft?.workflow?.scene_issues
   const total = draft.scenes.length + (issues?.length || 0)
@@ -199,7 +200,7 @@ export default function DirectorDraftReview({ draft, busy, saving, saved, onChan
     <div className="sd-document-toolbar"><Select className="sd-document-select" aria-label="选择草稿文档" value={activeKey || null} data={entries} allowDeselect={false} rightSection={<ChevronDown size={14} />} comboboxProps={{ withinPortal: true, zIndex: 400 }} onChange={value => value && setSelection(value)} />
       <div className="sd-view-switch" role="group" aria-label="草稿展示方式"><UnstyledButton type="button" aria-pressed={!editing} onClick={() => setEditing(false)}>阅读</UnstyledButton><UnstyledButton type="button" aria-pressed={editing} disabled={busy || saved} onClick={() => setEditing(true)}><PenLine size={12} />编辑</UnstyledButton></div>
     </div>
-    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}{columnMissing.length ? ` · 缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : ''}{columnStale.length ? ` · 依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : ''}</span><span>{columnGap ? '先补齐缺项，再一次确认' : editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
+    <div className="sd-document-meta"><span>{resources.length ? `${resources.length} 项视觉设定或分镜修改` : `${documents.length} 份文档`}{total ? ` · ${total} 场` : ''}{added > 0 && ` · 新增 ${added} 场`}{!!draft.scenes.length && !issues?.length && ` · ${draft.scenes.reduce((sum, scene) => sum + scene.duration, 0)} 秒`}{columnMissing.length ? ` · 缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : ''}{columnStale.length ? ` · 依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : ''}{relationshipBlocked ? ' · 关系端点待核对' : ''}</span><span>{columnGap ? '先补齐缺项，再一次确认' : editing ? '修改将随确认一起保存' : '确认后写入项目'}</span></div>
     {columnIssues.length > 0 && <div className="sd-document-meta" role="status"><span>校验提示：{columnIssues.map(issue => issue.message).join('；')}</span></div>}
     <div className="script-director-preview-scroll" key={`${activeKey}:${editing}`}>
     {!saved && identityReview.length > 0 && <div className="sd-revision-attention" role="alert"><strong>分场身份待核对</strong><ul>{identityReview.map((review, reviewIndex) => <li key={`${review.scene_index}:${reviewIndex}`}>

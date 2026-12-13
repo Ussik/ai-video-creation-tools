@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { all, one } from '../../infrastructure/database/db.js'
 import { scriptStageArtifacts, type StageArtifactType } from '@video-studio/shared/script/script-stage-content'
 import { scriptColumnDependencyTypes, stageForColumn, type ColumnContractIssue, type ColumnDraftState } from '@video-studio/shared/script/script-column-draft'
+import { relationshipEndpointIssues } from './script-character-relationship-issues.js'
 
 export type ColumnDraftDocument = { artifact_type: StageArtifactType; title: string; content: string; version?: string; original_content?: string }
 export type ColumnDraftCarrier = {
@@ -90,10 +91,18 @@ export function staleColumnArtifacts(projectId: string, carrier: ColumnDraftCarr
   return stale
 }
 
+export function relationshipColumnIssues(projectId: string, carrier: ColumnDraftCarrier): ColumnContractIssue[] {
+  const content = effectiveColumnContent(projectId, carrier)
+  return relationshipEndpointIssues(content.get('characters'), content.get('relationships'))
+}
+
 export function columnDraftTargets(projectId: string, carrier: ColumnDraftCarrier): ColumnDraftTargets {
   const missing = columnDraftMissing(projectId, carrier)
   const stale = staleColumnArtifacts(projectId, carrier).filter(type => !missing.includes(type))
-  return { missing, stale, issues: carrier.column_draft?.issues || [] }
+  // A relationship edge with an unsupported/ambiguous endpoint is also a
+  // targeted repair unit, not a reason to discard the usable biography.
+  if (relationshipColumnIssues(projectId, carrier).length && !missing.includes('relationships')) stale.push('relationships')
+  return { missing, stale: [...new Set(stale)], issues: carrier.column_draft?.issues || [] }
 }
 
 export function buildColumnDraftState(projectId: string, carrier: ColumnDraftCarrier, options: {
@@ -109,6 +118,7 @@ export function buildColumnDraftState(projectId: string, carrier: ColumnDraftCar
     missing: requested.filter(type => !present.has(type)),
     stale: staleColumnArtifacts(projectId, withDependencies),
     dependencies,
-    ...(options.issues?.length ? { issues: options.issues } : carrier.column_draft?.issues?.length ? { issues: carrier.column_draft.issues } : {}),
+    relationship_issues: relationshipColumnIssues(projectId, withDependencies),
+    ...(options.issues !== undefined ? { issues: options.issues } : carrier.column_draft?.issues?.length ? { issues: carrier.column_draft.issues } : {}),
   }
 }

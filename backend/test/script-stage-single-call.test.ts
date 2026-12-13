@@ -119,3 +119,30 @@ test('an old per-document checkpoint is reused instead of being sent with the ne
   assert.deepEqual(called, ['synopsis'])
   assert.equal(draft.artifacts.find(item => item.artifact_type === 'outline')!.content, artifact('outline').content)
 })
+
+test('a single-column task isolates a valid same-stage surplus sibling instead of buying or adopting it', async () => {
+  const request = workflowRequest.parse({ stage: 'characters', intent: 'stage_design', artifact_types: ['characters'] })
+  const steps = createGenerationSteps(), requested: string[][] = []
+  const draft = await executeScriptWorkPlan({ request, steps, prompt, generate: task => async () => {
+    requested.push([...task.artifact_types])
+    return JSON.stringify({ artifacts: [artifact('characters'), artifact('relationships')], scenes: [] })
+  } })
+  assert.deepEqual(requested, [['characters']])
+  assert.deepEqual(draft.artifacts.map(item => item.artifact_type), ['characters'])
+  assert.ok(JSON.stringify(steps.checkpoint.steps['work:surplus:characters']?.value).includes('relationships'))
+})
+
+test('episode keeps a valid requested script and scenes when an unrelated outline rides along', async () => {
+  const request = workflowRequest.parse({ stage: 'episode', episode_number: 2 })
+  const steps = createGenerationSteps(), scene = { heading: '雨夜归途', location: '旧宅', time_of_day: '夜', characters: '林舟、阿禾',
+    action: '林舟交出钥匙。', dialogue: '林舟：物归原主。', narration: '', duration: 8 }
+  const draft = await executeScriptWorkPlan({ request, steps, prompt, generate: () => async () => JSON.stringify({
+    artifacts: [artifact('episode_script'), { artifact_type: 'outline', title: '误附大纲', content: 'SURPLUS_OUTLINE：不属于本集。' }],
+    scenes: [scene],
+  }) })
+  assert.deepEqual(draft.artifacts.map(item => item.artifact_type), ['episode_script'])
+  assert.equal(draft.scenes.length, 1)
+  assert.equal(draft.scenes[0]!.heading, '雨夜归途')
+  const surplus = JSON.stringify(steps.checkpoint.steps['work:surplus:episode']?.value)
+  assert.match(surplus, /SURPLUS_OUTLINE/, 'the extra outline is isolated with its original prose')
+})

@@ -232,20 +232,31 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
   preservedTypes: readonly StageArtifactType[] = []) {
   const artifacts: WorkflowDraft['artifacts'] = []
   const seen = new Set<string>()
-  const issues: ColumnContractIssue[] = []
+  const issues: ColumnContractIssue[] = [], blockingIssues: ColumnContractIssue[] = [], surplus: unknown[] = []
+  const stageTypes = scriptStageArtifacts[request.stage] as readonly string[]
   value.artifacts.forEach((item, index) => {
     const parsed = artifactSchema.safeParse(item)
     if (!parsed.success) {
-      issues.push({ category: 'invalid', index, message: parsed.error.issues[0]?.message || '文档结构不符合当前阶段合同' })
+      // Episode keeps its valid requested document and scenes while unrelated
+      // malformed extras stay isolated; other stages keep the strict boundary.
+      if (request.stage === 'episode') { surplus.push(item); return }
+      const issue = { category: 'invalid' as const, index, message: parsed.error.issues[0]?.message || '文档结构不符合当前阶段合同' }
+      issues.push(issue); blockingIssues.push(issue)
       return
     }
     const type = parsed.data.artifact_type
     if (!allowed.includes(type)) {
-      issues.push({ category: 'out_of_scope', index, artifact_type: type, message: `文档「${type}」不属于本次交付范围` })
+      // A valid same-stage sibling is isolated rather than rewriting the
+      // requested deliverable. Episode follows its historical envelope and
+      // isolates any extra artifact, including the unrelated outline.
+      if (request.stage === 'episode' || stageTypes.includes(type)) { surplus.push(item); return }
+      const issue = { category: 'out_of_scope' as const, index, artifact_type: type, message: `文档「${type}」不属于本次交付范围` }
+      issues.push(issue); blockingIssues.push(issue)
       return
     }
     if (seen.has(type)) {
-      issues.push({ category: 'duplicate', index, artifact_type: type, message: `文档「${scriptArtifactLabels[type]}」重复返回，仅保留第一份` })
+      const issue = { category: 'duplicate' as const, index, artifact_type: type, message: `文档「${scriptArtifactLabels[type]}」重复返回，仅保留第一份` }
+      issues.push(issue); blockingIssues.push(issue)
       return
     }
     seen.add(type)
@@ -261,7 +272,7 @@ function splitStageResponse(request: Request, allowed: readonly StageArtifactTyp
   const missingLabels: string[] = missing.map(type => scriptArtifactLabels[type])
   const blockedLabels: string[] = parsedTypes.filter(type => !usable.has(type)).map(type => scriptArtifactLabels[type])
   if (request.stage === 'episode' && !value.scenes.length) missingLabels.push('分场')
-  return { artifacts: usableArtifacts, parsedArtifacts: artifacts, ...parsedScenes, missing, missingLabels, blockedLabels, issues, usable }
+  return { artifacts: usableArtifacts, parsedArtifacts: artifacts, ...parsedScenes, missing, missingLabels, blockedLabels, issues, blockingIssues, surplus, usable }
 }
 
 function partialStageError(missingLabels: string[], details: {
@@ -342,6 +353,12 @@ function publishDocumentCheckpoints(options: ScriptWorkOptions, plan: ScriptWork
   }
 }
 
+function archiveSurplusColumns(options: ScriptWorkOptions, surplus: readonly unknown[]) {
+  if (!surplus.length) return
+  options.steps.retain(`work:surplus:${options.request.stage}`, '隔离未请求的合法栏目', { count: surplus.length }, surplus,
+    value => value as unknown[])
+}
+
 /** Fresh authoring sends one body envelope for the whole stage. Scenes and props
  * with a manuscript add one inventory pass first. Recoverable per-document
  * checkpoints stay on the previous scheduler instead of being bought again. */
@@ -413,12 +430,13 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
     }, value => stageResponseSchema.parse(value))
     const duration = scoped.checkpoint.steps['stage-draft']?.duration_ms
     const split = splitStageResponse(options.request, requested, envelope, preserved.map(item => item.artifact_type))
+    archiveSurplusColumns(options, split.surplus)
     const artifacts = types.flatMap(type => {
       const produced = split.artifacts.find(item => item.artifact_type === type)
       const kept = produced || preserved.find(item => item.artifact_type === type)
       return kept ? [kept] : []
     })
-    if (split.missingLabels.length || split.issues.length) {
+    if (split.missingLabels.length || split.blockingIssues.length) {
       // When no column can be used because its upstream is absent, still retain
       // the validated prose as an explicitly stale candidate so either character
       // column (for example relationships without the biography) is recoverable.
@@ -455,7 +473,7 @@ async function executeSingleStageCall(options: ScriptWorkOptions): Promise<Workf
       return draft
     }
     publishDocumentCheckpoints(options, plan, draft.artifacts, draft.scenes, duration)
-    publishColumnPlan(options, types, [], [])
+    publishColumnPlan(options, types, [], split.issues)
     options.steps.forget(`work:stage:${options.request.stage}/stage-draft`)
     settled = true
     for (const task of plan) {

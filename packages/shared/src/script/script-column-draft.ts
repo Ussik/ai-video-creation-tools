@@ -32,9 +32,16 @@ export function scriptColumnDependencyTypes(stage: ScriptStage, type: StageArtif
  * caller can distinguish a gap from a malformed or duplicated column. */
 export type ColumnContractIssue = {
   category: 'invalid' | 'duplicate' | 'out_of_scope'
+    | 'relationship_endpoint_missing' | 'relationship_endpoint_ambiguous' | 'relationship_endpoint_unverified'
   index: number
   artifact_type?: string
   message: string
+}
+
+/** Blocks formal adoption only for deterministic relationship evidence
+ * conflicts. Shape warnings stay visible without hiding otherwise usable work. */
+export function blockingColumnIssues(issues: readonly ColumnContractIssue[] | undefined): ColumnContractIssue[] {
+  return (issues || []).filter(issue => issue.category.startsWith('relationship_endpoint_'))
 }
 
 /** Durable per-column candidate state. `dependencies` stores only content
@@ -47,7 +54,12 @@ export type ColumnDraftState = {
    * current candidate or accepted prose. */
   stale?: StageArtifactType[]
   dependencies: Partial<Record<StageArtifactType, Record<string, string>>>
+  /** Response-shape issues for the latest supplement attempt. Older issues move
+   * to history instead of resurfacing after the affected columns are resolved. */
   issues?: ColumnContractIssue[]
+  issue_history?: ColumnContractIssue[]
+  /** Deterministic character/relationship endpoint validation. */
+  relationship_issues?: ColumnContractIssue[]
 }
 
 /** A column is usable when every dependency that is part of this explicit

@@ -281,7 +281,10 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
     .map((item, position) => ({ ...item, id: `generation-draft:${item.artifact_type}:${item.episode_number}`, position, status: 'draft' })),
   [detail.script_generation_progress, detail.script.artifacts])
   const generationProgress = detail.script_generation_progress
-  const columnDraft = generationProgress?.draft_id && generationProgress.draft_version ? generationProgress : null
+  // Episode drafts must return to the director's scene/coverage review; a
+  // legacy draft_id alone is not enough to open per-column confirmation.
+  const columnDraft = generationProgress?.draft_id && generationProgress.draft_version
+    && !generationProgress.documents.some(item => item.artifact_type === 'episode_script') ? generationProgress : null
   const [columnEdits, setColumnEdits] = useState<Record<string, string>>({})
   const [columnWorking, setColumnWorking] = useState<'save' | 'supplement' | 'commit' | null>(null)
   const [columnError, setColumnError] = useState<string | null>(null)
@@ -292,6 +295,8 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
   const columnMissing = columnDraft?.missing_artifacts || []
   const columnStale = columnDraft?.stale_artifacts || []
   const columnIssues = columnDraft?.column_issues || []
+  const columnIssueBlocked = columnIssues.some(issue => issue.category.startsWith('relationship_endpoint_'))
+  const columnSourceConflict = Boolean(columnDraft?.source_conflict)
   const columnEditsDirty = Object.entries(columnEdits).some(([key, content]) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)?.content !== content)
   const columnById = (key: string) => pendingArtifacts.find(item => `${item.artifact_type}:${item.episode_number}` === key)
   async function saveColumnEdits(): Promise<string | null> {
@@ -607,8 +612,8 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
     const missing = columnMissing.map(type => scriptArtifactLabels[type])
     const stale = columnStale.map(type => scriptArtifactLabels[type])
     return <div className="script-generation-draft" aria-label={`${artifact.title}待确认草稿`}>
-      <div className="script-generation-draft-status"><strong>逐栏候选 · 待确认</strong>
-        <span>{editable ? '可直接修改，保存后保留修订' : '确认后可编辑'}</span>
+      <div className="script-generation-draft-status"><strong>{editable ? '逐栏候选 · 待确认' : '已保存草稿 · 待确认'}</strong>
+        <span>{editable ? '可直接修改，保存后保留修订' : '需在导演预览中核对后确认'}</span>
         {missing.length > 0 && <span>缺：{missing.join('、')}</span>}
         {stale.length > 0 && <span>依赖已变化：{stale.join('、')}，需重新补齐</span>}
         {columnIssues.length > 0 && <span>校验提示：{columnIssues.map(issue => issue.message).join('；')}</span>}
@@ -929,16 +934,20 @@ function ScriptEditor({ detail, models, providers, busy = false, initialSection,
     </header>
 
     {error && <div className="script-error" role="alert">{error}<Button onClick={() => setError(null)} aria-label="关闭提示" data-workspace-control="" variant="subtle">关闭</Button></div>}
+    {!columnDraft && pendingArtifacts.some(item => item.artifact_type === 'episode_script') && <div className="script-column-draft-bar" role="status" aria-label="分集候选确认提示">
+      <div><strong>分集候选 · 待核对</strong><span>分场覆盖、场次身份和正文版本需在导演预览中核对并明确确认，不能在此直接采用。</span></div>
+      {onOpenDirector && <Button size="xs" variant="light" leftSection={<FileText size={13} />} onClick={onOpenDirector}>去导演预览核对分场</Button>}
+    </div>}
     {columnDraft && <div className="script-column-draft-bar" role="status" aria-label="逐栏候选状态">
       <div><strong>逐栏候选草稿</strong>
-        <span>{columnMissing.length ? `缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : columnStale.length ? `依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : '栏目已齐备，可确认保存'}</span>
+        <span>{columnSourceConflict ? '原稿已变化：候选仅可查看并保留手改，需按当前原稿重新生成后再补齐' : columnMissing.length ? `缺 ${columnMissing.map(type => scriptArtifactLabels[type]).join('、')}` : columnStale.length ? `依赖已变化：${columnStale.map(type => scriptArtifactLabels[type]).join('、')}` : '栏目已齐备，可确认保存'}</span>
         {columnEditsDirty && <span>有未保存的候选修改</span>}
         {columnError && <span className="script-column-draft-error" role="alert">{columnError}</span>}
       </div>
       <div>
         <Button size="xs" variant="subtle" leftSection={<Save size={13} />} disabled={Boolean(columnWorking) || !columnEditsDirty || disabled} onClick={() => void saveColumnEdits()}>保存候选修改</Button>
-        <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>
-        <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnMissing.length > 0 || columnStale.length > 0 || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
+        <Button size="xs" variant="light" leftSection={<Sparkles size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict} onClick={() => void supplementColumnDraft()}>{columnStale.length && !columnMissing.length ? '重新补齐过期栏目' : '只补齐缺项'}</Button>
+        <Button size="xs" leftSection={<FileText size={13} />} disabled={Boolean(columnWorking) || disabled || columnSourceConflict || columnMissing.length > 0 || columnStale.length > 0 || columnIssueBlocked || columnEditsDirty} onClick={() => void commitColumnDraft()}>确认保存</Button>
       </div>
     </div>}
 

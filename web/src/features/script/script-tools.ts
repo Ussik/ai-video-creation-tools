@@ -32,6 +32,7 @@ export type ScriptToolDraft = {
   source_version?: string | null;
   id: string; version: string; kind: 'create' | 'patch' | 'resource'; summary: string; status: 'pending' | 'saved' | 'discarded';
   workflow?: WorkflowDraft;
+  bound_context?: { conversation_id?: string; messages: Array<{ role: 'user' | 'assistant'; text: string }> };
   column_draft?: ColumnDraftState;
   identity_review?: SceneIdentityReview[];
   impacts?: DraftImpact[];

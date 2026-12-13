@@ -1,5 +1,6 @@
 import type { VisualReferenceAsset, VisualReferencePurpose, VisualReferenceSnapshot, VisualReferenceStatus, VisualReferenceView } from '../visuals/visual-reference-types.js'
 import type { StageArtifactType } from '../script/script-stage-content.js'
+import type { ColumnContractIssue } from '../script/script-column-draft.js'
 import type { GenerationRecoveryAction, GenerationRecoveryModality } from '../jobs/generation-recovery.js'
 import type { VideoAudioPlan } from '../media/video-prompt-audio.js'
 import type { StoryboardContinuityPlan } from '../storyboard/storyboard-continuity.js'
@@ -303,7 +304,10 @@ export interface ScriptGenerationProgress {
   missing_artifacts?: StageArtifactType[]
   /** Retained columns whose recorded dependency changed after generation. */
   stale_artifacts?: StageArtifactType[]
-  column_issues?: Array<{ category: 'invalid' | 'duplicate' | 'out_of_scope'; index: number; artifact_type?: string; message: string }>
+  /** The manuscript changed after this candidate was retained. It remains
+   * visible/editable for recovery, but supplement and confirmation must stop. */
+  source_conflict?: boolean
+  column_issues?: ColumnContractIssue[]
   documents: Array<{ artifact_type: StageArtifactType; title: string; content: string; episode_number: number }>
 }
 

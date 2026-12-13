@@ -165,3 +165,15 @@ test('JSON discard hides only an exact current token and preserves reusable comp
   bindScriptGenerationProgressSource(resumed, null)
   assert.equal(scriptGenerationProgress(f.id)?.documents.length, 1, 'an explicit new generation can display reusable work again')
 })
+
+test('an episode draft never exposes the per-column draft id to the editor', () => {
+  const f = fixture(), id = newId(), timestamp = now()
+  const value = { stage: 'episode', intent: 'stage_design', scope: 'episode', episode_number: 1, artifact_types: ['episode_script'],
+    artifacts: [{ artifact_type: 'episode_script', title: '第1集', content: '第一集正文。' }],
+    scenes: [{ heading: '开场', location: '旧宅', time_of_day: '夜', characters: '林舟', action: '归还钥匙。', dialogue: '', narration: '', duration: 6 }] }
+  run('INSERT INTO script_tool_drafts (id,project_id,version,payload,created_at,updated_at) VALUES (?,?,?,?,?,?)', id, f.id, newId(),
+    JSON.stringify({ kind: 'create', source_version: null, workflow: value, documents: value.artifacts.map(item => ({ ...item, episode_number: 1 })) }), timestamp, timestamp)
+  const progress = scriptGenerationProgress(f.id)
+  assert.equal(progress?.documents[0]?.artifact_type, 'episode_script')
+  assert.equal(progress?.draft_id, undefined, 'the editor must use the director scene-coverage confirmation path')
+})
