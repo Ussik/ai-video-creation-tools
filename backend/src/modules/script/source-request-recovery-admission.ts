@@ -2,7 +2,7 @@ import { sourceRecoverySummary } from './source-request-recovery-summary.js'
 import { sourceFeedbackIdentity } from './script-source-feedback-review.js'
 import { sourceQualityRepairUpgradeBinding } from './script-source-quality-repair.js'
 import { db, newId, now } from '../../infrastructure/database/db.js'
-import type { ScriptSourceAnalysis, ScriptSourceDocument } from '@video-studio/shared/script/script-source-document'
+import type { ScriptSourceAnalysis, ScriptSourceDocument, ScriptSourcePartOutputCheckpoint } from '@video-studio/shared/script/script-source-document'
 import { explicitModelWorkflowBudgetResume, modelWorkflowBudgetKey } from '../generation/model-workflow-budget.js'
 import { pendingSourceRecoveryEpochs, sourceRequestBlockers, sourceRecoveryConflict, sourceRecoveryDigest } from './source-request-recovery.js'
 import { sourceCheckpointResponseFact, type SourceRequestReconciliation, type SourceRequestRecoveryProgress,
@@ -16,6 +16,7 @@ import { hasUsableSourceQuality } from './script-source-quality.js'
 import { verifiedStoryTruncation } from './source-model-admission.js'
 import { sourceAnalysisRequestIdentity } from './script-source-identity.js'
 import { keepTruncatedBody } from '../generation/model-output.js'
+import { recoverClosedSourceFields } from './script-streamed-units.js'
 
 export type SourceRecoveryAnalysis = ScriptSourceAnalysis & { budget_steps?: Record<string, unknown> }
 export type SourceRecoveryContext = { document: Omit<ScriptSourceDocument, 'analysis'>; state: SourceRecoveryAnalysis; configuration_hash: string; local_active: boolean }
@@ -34,7 +35,7 @@ function binding(context: Context) {
     source_digest: sourceRecoveryDigest(context.document.content), feedback_digest: sourceRecoveryDigest(sourceFeedbackIdentity(context.state) ?? null) }
 }
 /** Only applied to a read projection or the transaction's private snapshot. */
-function reconcileStoryLimits(projectId: string, state: Analysis) {
+export function reconcileStoryLimits(projectId: string, state: Analysis) {
   const checkpoints = sourceAnalysisRecoveryCheckpoints(state)
   const identity = sourceAnalysisRequestIdentity(state)
   const scope = sourceRecoveryDigest(state.controlled_recovery
@@ -49,12 +50,48 @@ function reconcileStoryLimits(projectId: string, state: Analysis) {
       checkpoints.filter(item => item.checkpoint?.initial_started?.intent_id === marker.intent_id).length !== 1) return []
     const proof = verifiedStoryTruncation(projectId, { scope, runs, taskKey,
       intent: { intent_id: marker.intent_id, input_hash: marker.input_hash, initial_input_hash: cp.input_hash, phase } })
-    return proof ? [{ cp, proof }] : []
+    return proof ? [{ cp, proof, taskKey }] : []
   })
-  return proofs.map(({ cp, proof }) => {
+  return proofs.map(({ cp, proof, taskKey }) => {
     keepTruncatedBody(cp, proof.error, proof.dispatch, proof.missing)
+    attachRetainedOverview(state, taskKey, cp)
     return { version: proof.version, dispatch: proof.dispatch }
   })
+}
+
+/** Closed, type-checked overview fields recoverable from retained bytes. */
+function retainedOverview(raw: string, sectionCount: number) {
+  const { fields, settings } = recoverClosedSourceFields(raw)
+  const validIds = (ids: unknown, exact = false) => Array.isArray(ids) && ids.length > 0 && new Set(ids).size === ids.length &&
+    ids.every(id => Number.isSafeInteger(id) && (id as number) >= 0 && (id as number) < sectionCount) && (!exact || ids.length === sectionCount)
+  const retained: Record<string, unknown> = {}, prefix: Array<{ description: string; section_ids: number[] }> = []
+  const summary = fields.get('summary')
+  if (typeof summary === 'string' && summary.trim()) retained.summary = summary
+  const covered = fields.get('covered_section_ids')
+  if (validIds(covered, true)) retained.covered_section_ids = covered
+  const ending = fields.get('ending') as { summary?: unknown; section_ids?: unknown } | undefined
+  if (ending && typeof ending === 'object' && typeof ending.summary === 'string' && ending.summary.trim() && validIds(ending.section_ids))
+    retained.ending = { summary: ending.summary, section_ids: ending.section_ids }
+  const savedSettings = settings.filter((item): item is { description: string; section_ids: number[] } => {
+    const value = item as { description?: unknown; section_ids?: unknown }
+    return typeof value?.description === 'string' && !!value.description.trim() && validIds(value.section_ids)
+  })
+  if (savedSettings.length === settings.length && savedSettings.length) {
+    const unique = new Set(savedSettings.map(item => item.description.trim()))
+    if (unique.size === savedSettings.length) retained.settings = savedSettings
+  } else for (const item of savedSettings) if (!prefix.some(other => other.description.trim() === item.description.trim())) prefix.push(item)
+  return { retained, settings_prefix: prefix }
+}
+
+function attachRetainedOverview(state: Analysis, taskKey: string | undefined, cp: ScriptSourcePartOutputCheckpoint) {
+  if (taskKey !== 'overview' || !cp.input_hash || typeof cp.raw !== 'string' || !cp.raw.trim()) return
+  const task = state.story_work?.tasks.find(item => item.key === taskKey)
+  if (!task || task.overview_progress) return
+  const { retained, settings_prefix } = retainedOverview(cp.raw, state.sections.length)
+  task.overview_progress = { input_hash: cp.input_hash, retained: retained as NonNullable<typeof task.overview_progress>['retained'],
+    windows: {}, ...(settings_prefix.length ? { settings_prefix } : {}),
+    gaps: ['summary', 'ending', 'covered_section_ids', 'settings'].filter(field => !(field in retained))
+      .map(field => ({ summary: '全剧摘要', ending: '结局', covered_section_ids: '覆盖章节', settings: '背景规则设定' })[field]!) }
 }
 function reconciliation(projectId: string, context: Context, blockers: ReturnType<typeof sourceRequestBlockers>) {
   const selected = sourceAnalysisRecoveryCheckpoint(context.state), checkpoints = sourceAnalysisRecoveryCheckpoints(context.state)

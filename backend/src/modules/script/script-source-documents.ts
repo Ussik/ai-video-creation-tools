@@ -19,6 +19,7 @@ import { completeSourceEvidence } from './script-source-material.js'
 import { sourceModelRecoveryBlocked } from './source-model-recovery.js'
 import { legacyTerminatedSourceRequest } from './source-model-legacy-recovery.js'
 import { prepareSourceWork, sourceAnalysisResume } from './script-source-checkpoints.js'
+import { reconcileStoryLimits } from './source-request-recovery-admission.js'
 import { createSourceCharacterEvidence } from './script-source-character-evidence.js'
 import { retryableSourceStoryKeys, sourceStoryProgress } from './script-source-story-progress.js'
 import { hasUsableSourceQuality, sourceQualitySummary } from './script-source-quality.js'
@@ -37,6 +38,7 @@ const publicAnalysis = (analysis: ReturnType<typeof scriptSourceAnalysis>, conte
   // Describe what an explicit retry can reuse, without mutating a task in GET.
   const checked = structuredClone(analysis)
   prepareSourceWork(content, checked)
+  reconcileStoryLimits(projectId, checked)
   const source = effectiveScriptSource(projectId)!
   const complete = hasCompleteSourceAnalysis({ ...source, content }, analysis)
   const extraction = { ...checked, analysis_mode: 'extract' as const, ...(complete ? { status: 'ready' as const, phase: 'ready' as const } : {}) }

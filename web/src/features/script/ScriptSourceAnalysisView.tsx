@@ -402,7 +402,7 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       </WorkspaceDisclosure>}
       {confirmationScope && <div className="sd-analysis-detail-group" aria-label="本次确认范围">
         <h4>本次确认范围</h4>
-        {!!localRecoverable.length && <p>本地可恢复：{localRecoverable.map(item => item.label).join('、')}</p>}
+        {!!localRecoverable.length && <p>本地可恢复（需刷新后单独校验，不在本次授权）：{localRecoverable.map(item => item.label).join('、')}</p>}
         {!!confirmationScope.retry_items.length && <p>普通重试：{confirmationScope.retry_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}</p>}
         {!!confirmationScope.deferred_items.length && <p>本次暂不执行：{confirmationScope.deferred_items.map(item => `${item.label}${item.scope_label ? ` · ${item.scope_label}` : ''}`).join('、')}（刷新后可继续，不会随本次确认派发）。</p>}
         {!!confirmationScope.gap_items.length && <p>需要模型新请求：{confirmationScope.gap_items.map(item => `${item.label}${item.gaps.length ? `（补${item.gaps.join('、')}）` : ''}`).join('；')}</p>}

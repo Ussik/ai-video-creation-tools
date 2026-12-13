@@ -1544,7 +1544,6 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     for (const task of tasks.slice(start, end)) {
       const result = settledByKey.get(task.key)
       if (result?.status === 'fulfilled') results.push(result.value)
-      else if (result?.status === 'rejected' && extractGap) results.push(undefined as unknown as Result)
       else results.push(undefined as unknown as Result)
     }
   }
@@ -1585,6 +1584,13 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       const key = `characters_merge:${createHash('sha256').update(JSON.stringify(unique)).digest('hex')}`
       const task: Task = { key, kind: 'characters_merge', target_names: [...new Map(unique.flatMap(item => [item.name, ...item.aliases]).map(name => [nameKey(name), name])).values()], merge_candidates: unique }
       mergeTasks.push(task)
+    }
+    if (state.story_run_scope && mergeTasks.some(task => !state.story_run_scope!.keys.includes(task.key))) {
+      // Dynamic merge is a new paid work unit; it must be shown and confirmed,
+      // never attached to an unrelated gap round.
+      throw Object.assign(new Error('人物归并未包含在本次确认范围，已保留人物结果供后续处理。'), {
+        code: 'source_scope_deferred', retryable: false,
+      })
     }
     const mergedResults = await settleBounded(mergeTasks, concurrency, signal,
       (task, index) => completeTask(task, tasks.length + index))
