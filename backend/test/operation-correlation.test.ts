@@ -12,9 +12,9 @@ const { db, initDb, now } = await import('../src/infrastructure/database/db.js')
 const {
   beginBusinessOperation, beginOperationRound, listOperationCorrelations, linkOperationAlias, operationCorrelationRuntimeId,
   reconcileOperationCorrelation, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace,
-  registerOperationCorrelation, resolveOperationCorrelation,
+  operationCorrelationsByKey, registerOperationCorrelation, resolveOperationCorrelation,
 } = await import('../src/modules/observability/operation-correlation.js')
-const { registerAiOperations } = await import('../src/modules/generation/ai-operations.js')
+const { registerAiOperations, initAiOperations } = await import('../src/modules/generation/ai-operations.js')
 const { initSourceAnalysisTaskLedger } = await import('../src/modules/script/source-analysis-task-ledger.js')
 const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
@@ -22,6 +22,7 @@ const { createLangfuseTracer, readLangfuseConfig } = await import('../src/infras
 initDb()
 initModelRequestObservation()
 initSourceAnalysisTaskLedger()
+initAiOperations()
 after(async () => { db.close(); await rm(dataDir, { recursive: true, force: true }) })
 
 function project(name = '关联项目') {
@@ -495,7 +496,7 @@ test('source counts use the task ledger as one authority and expose missing disp
     VALUES (?,?,?,'source',?,'hash','[]','{}',0,'failed','{}',?,?)`).run('source-count-task', runId, 'story:1', '{}', stamp, stamp)
   for (let index = 0; index < 7; index++) db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,trace_context,created_at,updated_at)
     VALUES (?,?,?,? ,?,'model','contract-v1',?,?,?,?,?)`).run(`source-count-attempt-${index}`, 'source-count-task', index + 1, '{}', `hash-${index}`,
-      index === 0 ? 'provider-request-1' : null, index === 0 ? 'completed' : 'prepared', '{}', stamp, stamp)
+      index === 0 ? 'provider-request-1' : null, index === 0 ? 'completed' : 'failed', '{}', stamp, stamp)
   const root = beginBusinessOperation({ id: 'source-count-root', projectId: p, domain: 'source' })!
   linkOperationAlias(root.id, `source:${runId}`)
   recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
@@ -548,4 +549,87 @@ test('a current 200 running receipt is accepted after an older failure, while a 
   view = reconcileOperationCorrelation(root.id)!
   assert.equal(view.terminal.state, 'succeeded')
   assert.ok(view.unknown_facts.includes('late_terminal_ignored'))
+})
+
+test('real plan, review, repair and async task responses distinguish candidate completion from adoption', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const planSignature = 'c'.repeat(64), reviewSignature = 'd'.repeat(64), repairSignature = 'e'.repeat(64), taskSignature = 'f'.repeat(64)
+  app.post('/api/projects/:id/script/storyboard/plan', async () => ({ signature: planSignature, scenes: [{ scene_id: 'scene' }], directing_review: { status: 'passed' } }))
+  app.post('/api/projects/:id/script/storyboard/review', async () => ({ signature: reviewSignature, directing_review: { status: 'warnings' } }))
+  app.post('/api/projects/:id/script/storyboard/repair', async () => ({ signature: repairSignature, directing_review: { status: 'needs_work' } }))
+  app.post('/api/projects/:id/script/storyboard/tasks', async () => ({ id: 'async-plan', status: 'succeeded', result: { signature: taskSignature, scenes: [], directing_review: { status: 'passed' } } }))
+  const p = project()
+  try {
+    for (const [path, payload] of [['plan', { signature: planSignature }], ['review', { signature: reviewSignature }], ['repair', { signature: repairSignature }], ['tasks', { request_id: 'async-plan' }]] as const) {
+      const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/${path}`, payload })
+      assert.equal(response.statusCode, 200)
+    }
+    const plan = reconcileOperationCorrelation(operationCorrelationsByKey(p, 'storyboard_plan', planSignature)[0]!)!
+    assert.equal(plan.terminal.state, 'succeeded'); assert.equal(plan.confirmation, 'not_requested'); assert.equal(plan.persistence, 'not_requested')
+    const review = reconcileOperationCorrelation(operationCorrelationsByKey(p, 'storyboard_review_plan', reviewSignature)[0]!)!
+    assert.equal(review.terminal.state, 'succeeded'); assert.equal(review.confirmation, 'not_requested')
+    const repair = reconcileOperationCorrelation(operationCorrelationsByKey(p, 'storyboard_repair_plan', repairSignature)[0]!)!
+    assert.equal(repair.terminal.state, 'partial'); assert.equal(repair.confirmation, 'not_requested')
+    const task = reconcileOperationCorrelation('storyboard:async-plan')!
+    assert.equal(task.terminal.state, 'succeeded'); assert.equal(task.confirmation, 'not_requested'); assert.equal(task.persistence, 'not_requested')
+  } finally { await app.close() }
+})
+
+test('canvas and storyboard control routes attach evidence without rewriting a completed parent', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/canvas/cancel', async () => ({ preparation: { state: 'cancelled' } }))
+  app.post('/api/projects/:id/script/canvas/recovery', async () => ({ preparation: { state: 'running' } }))
+  app.post('/api/projects/:id/script/canvas/discard', async () => ({ preparation: { state: 'complete' } }))
+  app.post('/api/projects/:id/script/storyboard/tasks/cancel-request', async () => ({ cancelled: true, task: null }))
+  app.post('/api/ai-operations/:operationId/stop', async () => ({ stopped: true, remote_cancelled: false }))
+  const p = project(), stamp = now()
+  const canvas = beginBusinessOperation({ id: 'canvas:control-run', projectId: p, domain: 'canvas' })!
+  recordOperationOutcome(canvas.id, { terminalState: 'succeeded' })
+  const storyboard = beginBusinessOperation({ id: 'storyboard:control-request', projectId: p, domain: 'storyboard' })!
+  recordOperationOutcome(storyboard.id, { terminalState: 'succeeded' })
+  db.prepare(`INSERT INTO ai_operations (id,project_id,route,fingerprint,state,owner,lease_until,created_at,updated_at)
+    VALUES ('stop-operation',?,'/api/projects/${p}/generate','hash','running','owner',0,?,?)`).run(p, stamp, stamp)
+  const stop = beginBusinessOperation({ id: 'stop-operation', projectId: p, domain: 'other' })!
+  recordOperationOutcome(stop.id, { terminalState: 'succeeded' })
+  try {
+    const cancel = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/cancel`, payload: { run_id: 'control-run', scene_ids: [], owner_request_id: 'owner' } })
+    assert.equal(cancel.statusCode, 200)
+    const cancelRound = listOperationCorrelations(p).find(item => item.parent_id === canvas.id && item.terminal.state === 'cancelled')!
+    assert.ok(cancelRound)
+    assert.equal(reconcileOperationCorrelation(canvas.id)!.terminal.state, 'succeeded')
+    const recovery = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/recovery`, payload: { run_id: 'control-run', scene_ids: [] } })
+    assert.equal(recovery.statusCode, 200)
+    assert.ok(listOperationCorrelations(p).some(item => item.parent_id === canvas.id && item.unknown_facts.includes('recovery_queried')))
+    const discard = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/discard`, payload: { run_id: 'control-run', scene_ids: [], signature: 'a'.repeat(64) } })
+    assert.equal(discard.statusCode, 200)
+    const cancelRequest = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks/cancel-request`, payload: { request_id: 'control-request' } })
+    assert.equal(cancelRequest.statusCode, 200)
+    assert.ok(listOperationCorrelations(p).some(item => item.parent_id === storyboard.id && item.terminal.state === 'cancelled'))
+    const stopped = await app.inject({ method: 'POST', url: '/api/ai-operations/stop-operation/stop', payload: {} })
+    assert.equal(stopped.statusCode, 200)
+    const stopRound = listOperationCorrelations(p).find(item => item.parent_id === stop.id)!
+    assert.ok(stopRound.unknown_facts.includes('local_stop_requested'))
+    assert.equal(reconcileOperationCorrelation(stop.id)!.terminal.state, 'succeeded')
+  } finally { await app.close() }
+})
+
+test('trace absence keeps its explicit reason instead of collapsing to disabled', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'trace-reason-root', projectId: p, domain: 'canvas' })!
+  recordOperationTrace(root.id, { trace_state: 'unknown', trace_reason: 'missing_credentials' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.trace.state, 'unknown'); assert.equal(view.trace.reason, 'missing_credentials')
+})
+
+test('a canvas run with unknown state stays unknown instead of being reported as interrupted', () => {
+  const p = project(), stamp = now(), run = 'canvas-unknown-run'
+  db.exec(`CREATE TABLE IF NOT EXISTS model_unit_checkpoints (
+    project_id TEXT NOT NULL, namespace TEXT NOT NULL, identity_hash TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id,namespace,identity_hash))`)
+  db.prepare('INSERT OR REPLACE INTO model_unit_checkpoints(project_id,namespace,identity_hash,payload,updated_at) VALUES(?,?,?,?,?)')
+    .run(p, 'canvas-preparation-runs:test', 'hash', JSON.stringify({ steps: { manifest: { value: { runs: [{ id: run, state: 'unknown' }] } } } }), stamp)
+  const root = beginBusinessOperation({ id: `canvas:${run}`, projectId: p, domain: 'canvas' })!
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'unknown')
+  assert.notEqual(view.terminal.state, 'interrupted')
 })

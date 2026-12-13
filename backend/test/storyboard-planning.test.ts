@@ -14,6 +14,7 @@ process.env.VIDEO_STUDIO_DATA_DIR = testData
 const { buildApp } = await import('../src/app.js')
 const { all, db, now, one, run } = await import('../src/infrastructure/database/db.js')
 const { registerStoryboardPlanningRoutes, storyboardCandidateScenes } = await import('../src/modules/storyboard/storyboard-planning.js')
+const { registerOperationCorrelation, operationCorrelationsByKey, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
 const { registerScriptCanvasRoutes } = await import('../src/modules/canvas/script-canvas-preparation.js')
 const { retainCandidateReview } = await import('../src/modules/generation/candidate-review-evidence.js')
 const { recordCreatorRequirement } = await import('../src/modules/script/script-creator-requirements.js')
@@ -433,7 +434,7 @@ async function setup(t: { after: (fn: () => Promise<unknown>) => void },
   const scene = await call('POST', `/api/projects/${project.id}/script/scenes`, { heading: '车站场次', duration: 30, dialogue: '快走', episode_number: 1 })
   const other = await call('POST', `/api/projects/${project.id}/script/scenes`, { heading: '码头场次', duration: 30, action: '隐藏场次动作', episode_number: 2 })
   run('INSERT INTO scripts (project_id, outline, characters, updated_at) VALUES (?, ?, ?, ?)', project.id, '大纲选中内容', '人物未选择内容', now())
-  const routes = Fastify(); t.after(() => routes.close()); let calls = 0, outlineCalls = 0, expansionCalls = 0, visualCalls = 0
+  const routes = Fastify(); registerOperationCorrelation(routes); t.after(() => routes.close()); let calls = 0, outlineCalls = 0, expansionCalls = 0, visualCalls = 0
   const reviewPrompts: string[] = []
   let batchPlan: any
   const context = {
@@ -2036,4 +2037,63 @@ test('storyboard expansion model headings stay literal without requesting a form
     assert.doesNotMatch(shot.image_prompt, /【项目画风约束】/)
   }
   assert.equal(f.expansionCalls(), 1)
+})
+
+test('real plan response maps passed review to a completed candidate and records a stable signature link', async t => {
+  const f = await upstreamPlanning('responses', { structured_output_mode: 'json_schema' })
+  mockPlanningFetch(t, async () => planningStream(storyboardOutlineFixture(withStoryboardDirecting(f.draft)), 'responses', true, false), f.draft)
+  const response = await f.plan()
+  assert.equal(response.statusCode, 200, response.body)
+  const result = response.json()
+  assert.equal(result.directing_review.status, 'passed')
+  const { operationCorrelationsByKey, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
+  const ids = operationCorrelationsByKey(f.project.id, 'storyboard_plan', result.signature)
+  assert.equal(ids.length, 1)
+  const view = reconcileOperationCorrelation(ids[0]!)!
+  assert.equal(view.terminal.state, 'succeeded')
+  assert.equal(view.confirmation, 'not_requested')
+  assert.equal(view.persistence, 'not_requested')
+  const commitRequest = crypto.randomUUID()
+  const saved = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/commit`, payload: {
+    request_id: commitRequest, signature: result.signature, review_id: result.directing_review.review_id,
+    mode: result.mode || 'update', instructions: result.instructions || '',
+    scenes: result.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene),
+  } })
+  assert.equal(saved.statusCode, 200, saved.body)
+  const commitView = reconcileOperationCorrelation(`storyboard:${commitRequest}`)!
+  assert.equal(commitView.terminal.state, 'succeeded')
+  assert.equal(commitView.confirmation, 'confirmed')
+  assert.equal(commitView.persistence, 'saved')
+  assert.ok(commitView.model.result_count > 0)
+  assert.ok(commitView.links.some(link => link.kind === 'storyboard_commit_plan' && link.to_id === ids[0]))
+})
+
+
+test('real plan, commit and canvas handoff keep different request ids linked and one shot counted', async t => {
+  let sceneId = ''
+  const f = await setup(t, async () => JSON.stringify({ scenes: [{ scene_id: sceneId, scene_duration: 30, shots: [shot(null, 30)] }] }))
+  sceneId = f.scene.id
+  const context = await f.context()
+  const planned = await f.invoke('plan', { signature: context.signature, scene_ids: [sceneId], model_id: 'mock-text', skill_ids: [] })
+  const planIds = operationCorrelationsByKey(f.project.id, 'storyboard_plan', planned.signature)
+  assert.equal(planIds.length, 1)
+  const planView = reconcileOperationCorrelation(planIds[0]!)!
+  assert.equal(planView.terminal.state, 'succeeded')
+  assert.equal(planView.confirmation, 'not_requested')
+  const commitRequest = crypto.randomUUID()
+  const saved = await f.invoke('commit', { signature: planned.signature, request_id: commitRequest,
+    scenes: planned.scenes.map(({ scene_heading: _heading, ...scene }: any) => scene) })
+  assert.equal(saved.shots.length, 1)
+  const commitView = reconcileOperationCorrelation(`storyboard:${commitRequest}`)!
+  assert.equal(commitView.terminal.state, 'succeeded')
+  assert.equal(commitView.confirmation, 'confirmed')
+  assert.equal(commitView.persistence, 'saved')
+  assert.equal(commitView.model.result_count, 1)
+  assert.ok(commitView.links.some(link => link.kind === 'storyboard_commit_plan' && link.to_id === planIds[0]))
+  await f.prepareReferences()
+  await f.invoke('canvas', { scene_ids: [sceneId], mode: 'existing' })
+  const { listOperationCorrelations } = await import('../src/modules/observability/operation-correlation.js')
+  const canvasView = listOperationCorrelations(f.project.id).find(view => view.links.some(link => link.kind === 'canvas_handoff_commit'))!
+  assert.ok(canvasView)
+  assert.ok(canvasView.links.some(link => link.kind === 'canvas_handoff_commit' && link.to_id === `storyboard:${commitRequest}`))
 })

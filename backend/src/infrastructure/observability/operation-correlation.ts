@@ -48,6 +48,7 @@ export type OperationCorrelationMetadata = Readonly<{
   quota_source?: OperationQuotaSource
   trace_name?: string
   trace_state?: OperationTraceState
+  trace_reason?: string
   trace_id?: string
   root_span_id?: string
   terminal_state?: OperationTerminalState

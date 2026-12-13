@@ -16,7 +16,7 @@ export type OperationCorrelationRow = {
   round_index: number; round_key: string | null; operation_id: string | null; business_task_id: string | null;
   model_task_id: string | null; stage: string | null; environment: OperationEnvironment; build_version: string;
   contract_version: string | null; validation_version: string | null; quota_source: OperationQuotaSource;
-  trace_name: string; trace_state: OperationTraceState; trace_id: string | null; root_span_id: string | null;
+  trace_name: string; trace_state: OperationTraceState; trace_reason: string | null; trace_id: string | null; root_span_id: string | null;
   confirmation_state: OperationConfirmationState; persistence_state: OperationPersistenceState;
   terminal_state: OperationTerminalState; termination: OperationTermination; terminal_at: number; result_count: number; reuse_count: number;
   http_accepted: number; unknown_facts: string; runtime_id: string; created_at: string; updated_at: string;
@@ -91,7 +91,7 @@ export function initOperationCorrelation() {
     domain TEXT NOT NULL, parent_id TEXT, round_kind TEXT NOT NULL, round_index INTEGER NOT NULL DEFAULT 0,
     round_key TEXT, operation_id TEXT, business_task_id TEXT, model_task_id TEXT, stage TEXT,
     environment TEXT NOT NULL, build_version TEXT NOT NULL, contract_version TEXT, validation_version TEXT,
-    quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown',
+    quota_source TEXT NOT NULL, trace_name TEXT NOT NULL DEFAULT 'ai_operation', trace_state TEXT NOT NULL DEFAULT 'unknown', trace_reason TEXT,
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
     termination TEXT NOT NULL DEFAULT 'unknown', terminal_at INTEGER NOT NULL DEFAULT 0, result_count INTEGER NOT NULL DEFAULT 0, reuse_count INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +122,7 @@ export function initOperationCorrelation() {
     const columns = db.prepare('PRAGMA table_info(operation_correlations)').all() as Array<{ name: string }>
     if (!columns.some(column => column.name === 'terminal_at')) db.exec('ALTER TABLE operation_correlations ADD COLUMN terminal_at INTEGER NOT NULL DEFAULT 0')
     if (!columns.some(column => column.name === 'http_accepted')) db.exec('ALTER TABLE operation_correlations ADD COLUMN http_accepted INTEGER NOT NULL DEFAULT 0')
+    if (!columns.some(column => column.name === 'trace_reason')) db.exec('ALTER TABLE operation_correlations ADD COLUMN trace_reason TEXT')
   } catch { tablesAvailable = false }
   tablesReady = true
 }
@@ -295,8 +296,9 @@ export function recordOperationTrace(correlationId: string | undefined, value: P
   const rootSpanId = safeOperationId(value?.root_span_id)
   const state = ['present', 'absent', 'unsampled', 'disabled', 'unknown'].includes(String(value?.trace_state))
     ? value!.trace_state as OperationTraceState : traceId ? 'present' : resolved.trace_state
-  db.prepare('UPDATE operation_correlations SET trace_state=?,trace_id=coalesce(?,trace_id),root_span_id=coalesce(?,root_span_id),updated_at=? WHERE id=?')
-    .run(state, traceId || null, rootSpanId || null, now(), resolved.id)
+  const traceReason = safeOperationCode(value?.trace_reason)
+  db.prepare('UPDATE operation_correlations SET trace_state=?,trace_reason=coalesce(?,trace_reason),trace_id=coalesce(?,trace_id),root_span_id=coalesce(?,root_span_id),updated_at=? WHERE id=?')
+    .run(state, traceReason || null, traceId || null, rootSpanId || null, now(), resolved.id)
 }
 
 export function recordOperationOutcome(correlationId: string | undefined, input: OutcomeInput): void {
@@ -403,7 +405,7 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
   })()
 }
 
-const linkKinds = new Set(['storyboard_plan', 'storyboard_commit_plan', 'canvas_handoff_commit'])
+const linkKinds = new Set(['storyboard_plan', 'storyboard_review_plan', 'storyboard_repair_plan', 'storyboard_commit_plan', 'canvas_handoff_commit'])
 export function recordOperationKey(correlationId: string | undefined, kind: string, key: string): void {
   initOperationCorrelation()
   if (!tablesAvailable) return

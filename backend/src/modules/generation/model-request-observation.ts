@@ -138,7 +138,8 @@ export function createModelRequestObservation(options: ObservationOptions, trace
     const traceContext = trace?.correlation?.()
     if (traceContext && isCurrent()) db.prepare('UPDATE model_request_tasks SET trace_context=? WHERE id=?').run(JSON.stringify(traceContext), id)
     if (correlationId) safelyCorrelation(() => recordOperationTrace(correlationId, { ...traceContext,
-      trace_state: traceContext?.trace_id ? 'present' : traceContext?.reason === 'not_sampled' ? 'unsampled' : traceContext?.enabled === false ? 'disabled' : 'unknown' }))
+      trace_state: traceContext?.trace_id ? 'present' : traceContext?.reason === 'not_sampled' ? 'unsampled'
+        : traceContext?.reason === 'disabled' ? 'disabled' : 'unknown', trace_reason: traceContext?.reason }))
   }
   const persist = () => {
     if (!isCurrent()) return
