@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import type { Asset, Model, ProjectDetail, ScriptCanvasResult } from '../src/shared/api/api'
 import type { CanvasGraph, CanvasNode } from '../src/features/canvas/ProjectCanvas'
-import { addScriptCanvasNodes, bindScriptCanvasRequest, clearScriptCanvasRequest, readScriptCanvasRequest, requestScriptCanvas, scriptCanvasInitialFocus, scriptCanvasRequestKey } from '../src/features/script/script-canvas-handoff'
+import { addScriptCanvasNodes, bindScriptCanvasRequest, clearScriptCanvasRequest, readScriptCanvasRequest, requestScriptCanvas, resetScriptCanvasIntent, scriptCanvasInitialFocus, scriptCanvasRequestKey } from '../src/features/script/script-canvas-handoff'
+import { stableCanvasId } from '../src/features/canvas/canvas-handoff-write'
 import { rememberCanvas } from '../src/features/canvas/project-canvases'
 import { automaticVisualReferenceEdges } from '../src/features/canvas/canvas-visual-profiles'
 import { canvasNodeGap } from '../src/features/canvas/canvas-node-placement'
@@ -427,4 +428,26 @@ test('the permanent script card keeps its reserved slot when importing the 500th
   const tooFull = graph([...previous.nodes, node('overflow')]), before = structuredClone(tooFull)
   assert.throws(() => addScriptCanvasNodes(tooFull, result, '9:16', imageModel, models), /500/)
   assert.deepEqual(tooFull, before)
+})
+
+test('the import intent id survives reads and only rotates on an explicit reset', t => {
+  browserStorage(t)
+  requestScriptCanvas('project', '9:16', result)
+  const request = readScriptCanvasRequest('project')!
+  assert.match(request.intent_id || '', /^[0-9a-f-]{36}$/)
+  assert.equal(readScriptCanvasRequest('project')!.intent_id, request.intent_id)
+  const rotated = resetScriptCanvasIntent('project', request.id)!
+  assert.equal(rotated.id, request.id)
+  assert.notEqual(rotated.intent_id, request.intent_id)
+  assert.equal(readScriptCanvasRequest('project')!.intent_id, rotated.intent_id)
+  assert.equal(resetScriptCanvasIntent('project', 'another-request'), null)
+})
+
+test('deterministic import ids keep a retried intent identical', () => {
+  const options = { idFor: (key: string) => stableCanvasId('intent-a', key) }
+  const first = addScriptCanvasNodes(graph(), result, '9:16', imageModel, models, [], options)
+  const second = addScriptCanvasNodes(graph(), result, '9:16', imageModel, models, [], options)
+  assert.deepEqual(first.graph.nodes.map(node => node.id), second.graph.nodes.map(node => node.id))
+  const other = addScriptCanvasNodes(graph(), result, '9:16', imageModel, models, [], { idFor: (key: string) => stableCanvasId('intent-b', key) })
+  assert.notDeepEqual(other.graph.nodes.map(node => node.id), first.graph.nodes.map(node => node.id))
 })

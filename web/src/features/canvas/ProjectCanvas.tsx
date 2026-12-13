@@ -130,7 +130,8 @@ import { fitImageNode, imageNodeMinimum } from './canvas-image-layout'
 import { organizeCanvasNodes } from './canvas-organize-layout'
 import { placeNewCanvasNodes } from './canvas-node-placement'
 import { canvasPromptIndex, canvasReferenceKey, compactCanvasZoom, indexedCanvasPrompt, reuseFlowEdge, reuseFlowNode, sameCanvasContent, shallowEqual, shouldVirtualizeCanvas, updateCanvasGeometry } from './canvas-performance'
-import { bindScriptCanvasRequest, clearScriptCanvasRequest, readScriptCanvasRequest, requestScriptCanvas, scriptCanvasInitialFocus } from '../script/script-canvas-handoff'
+import { bindScriptCanvasRequest, clearScriptCanvasRequest, ensureScriptCanvasIntent, readScriptCanvasRequest, requestScriptCanvas, resetScriptCanvasIntent, scriptCanvasInitialFocus } from '../script/script-canvas-handoff'
+import { CanvasHandoffError, canvasHandoffSource, readCanvasHandoff, stableCanvasId, writeCanvasHandoff, type CanvasHandoffReceipt } from './canvas-handoff-write'
 import ProjectCanvasSwitcher, { type CanvasActions } from './ProjectCanvasSwitcher'
 import { canvasGraphPath, type ProjectCanvasInfo } from './project-canvases'
 import { allProjectShots, canvasDesignShots } from './canvas-design-scope'
@@ -225,7 +226,7 @@ export type CanvasNode = {
     prompt_template?: string
   }
 }
-type CanvasEdge = { id: string; source: string; target: string; reference_asset_id?: string }
+export type CanvasEdge = { id: string; source: string; target: string; reference_asset_id?: string }
 export type CanvasGraph = { nodes: CanvasNode[]; edges: CanvasEdge[]; revision: string }
 type CanvasViewport = { x: number; y: number; zoom: number }
 type MiniMapPosition = { x: number; y: number }
@@ -997,6 +998,8 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
   const [scriptCanvasError, setScriptCanvasError] = useState('')
   const [scriptCanvasRetry, setScriptCanvasRetry] = useState(0)
   const scriptCanvasAttempt = useRef<string | null>(null)
+  const scriptCanvasUnknown = useRef<string | null>(null)
+  const scriptCanvasConflict = useRef<string | null>(null)
   const previewingRef = useRef(false)
   const handoffAnalysisRef = useRef(false)
   const [videoPreparation, setVideoPreparation] = useState<VideoPreparationRun | null>(null)
@@ -1370,23 +1373,29 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
     queue.timer = window.setTimeout(() => { void flush(queue).catch(showError) }, 650)
   }, [flush, showError])
 
-  const changeGraph = useCallback((updater: (current: CanvasGraph) => CanvasGraph, options?: { freezeLegacyReferences?: boolean; sourceDetail?: ProjectDetail }) => {
-    const queue = queueRef.current
-    if (!queue || queue.id !== detail.id) return
+  // Compute the graph exactly as the canvas would save it, without touching
+  // local state. The receipted handoff uses this to send only its own changes.
+  const nextCanvasGraph = useCallback((current: CanvasGraph, updater: (current: CanvasGraph) => CanvasGraph,
+    options?: { freezeLegacyReferences?: boolean; sourceDetail?: ProjectDetail }): CanvasGraph => {
     const sourceDetail = options?.sourceDetail || placementDetailRef.current
-    const stable = options?.freezeLegacyReferences === false ? queue.graph : freezeLegacyPromptReferenceDrafts(queue.graph, sourceDetail, models)
-    const candidate = ensureCanvasScript(syncCanvasStoryboardRevision(disconnectRemovedPromptReplacements(queue.graph, updater(stable)),
+    const stable = options?.freezeLegacyReferences === false ? current : freezeLegacyPromptReferenceDrafts(current, sourceDetail, models)
+    const candidate = ensureCanvasScript(syncCanvasStoryboardRevision(disconnectRemovedPromptReplacements(current, updater(stable)),
       allProjectShots(sourceDetail), models, sourceDetail.assets), canvas.id, sourceDetail.name,
-      queue.graph.nodes.find(node => node.type === 'project_script_ref'))
-    const nodes = placeNewCanvasNodes(queue.graph.nodes, candidate.nodes,
+      current.nodes.find(node => node.type === 'project_script_ref'))
+    const nodes = placeNewCanvasNodes(current.nodes, candidate.nodes,
       node => nodeSize(node, visualNodeAsset(node, sourceDetail)))
     const updated = nodes === candidate.nodes ? candidate : { ...candidate, nodes }
     // Keep the project script card independent even when an older action or a
     // restored draft tries to reintroduce a script edge.
     const scriptNodeIds = new Set(updated.nodes.filter((node) => node.type === 'project_script_ref').map((node) => node.id))
-    const next = scriptNodeIds.size
+    return scriptNodeIds.size
       ? { ...updated, edges: updated.edges.filter((edge) => !scriptNodeIds.has(edge.source) && !scriptNodeIds.has(edge.target)) }
       : updated
+  }, [canvas.id, models, syncStoryboardGraph])
+  const changeGraph = useCallback((updater: (current: CanvasGraph) => CanvasGraph, options?: { freezeLegacyReferences?: boolean; sourceDetail?: ProjectDetail }) => {
+    const queue = queueRef.current
+    if (!queue || queue.id !== detail.id) return
+    const next = nextCanvasGraph(queue.graph, updater, options)
     if (next === queue.graph || sameCanvasContent(next, queue.graph)) return
     const history = historyRef.current
     history.past.push(cloneGraph(queue.graph))
@@ -1398,7 +1407,20 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
     keepDraft(queue)
     setGraph(next)
     scheduleSave(queue)
-  }, [detail.id, canvas.id, scheduleSave, syncStoryboardGraph, models])
+  }, [detail.id, nextCanvasGraph, scheduleSave])
+  // A server receipt is the base for the next save: no local dirty state may
+  // survive it, or a later autosave would silently bypass the receipt.
+  const adoptCanvasGraph = useCallback((queue: SaveQueue, saved: CanvasGraph) => {
+    if (queueRef.current !== queue) return
+    queue.base = saved
+    queue.graph = saved
+    queue.serial = 0
+    queue.savedSerial = 0
+    queue.conflict = false
+    clearDraft(queue.storageId)
+    setGraph(saved)
+    setSaveState('saved')
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -3282,45 +3304,105 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       if (request.result.design_id && request.result.design_id !== canvas.design_id) { setScriptCanvasError('分镜方案与当前画布不一致，请打开对应方案画布'); return }
       try { request = bindScriptCanvasRequest(detail.id, request.id, canvas.id) } catch (issue) { setScriptCanvasError(issue instanceof Error ? issue.message : String(issue)); return }
       if (!request) return
-      const currentRequest = request
+      request = ensureScriptCanvasIntent(detail.id, request.id) || request
+      if (!request.intent_id) return
+      const currentRequest = request; let intentId = request.intent_id
       scriptCanvasAttempt.current = request.id
       setScriptCanvasError('')
-      let applied = false
       try {
+        // A prior attempt may have committed before its response was lost. Read
+        // the receipt first; never write those nodes a second time.
+        if (scriptCanvasUnknown.current === intentId) {
+          const existing = await readCanvasHandoff({ projectId: detail.id, canvasId: canvas.id, intentId: intentId })
+          scriptCanvasUnknown.current = null
+          if (existing.status === 'completed') {
+            const remote = normalizeGraph(await api<CanvasGraph>(canvasGraphPath(detail.id, canvas.id)))
+            adoptCanvasGraph(queue, remote)
+            clearScriptCanvasRequest(detail.id, currentRequest.id, canvas.id)
+            setNotice(`画布写入已核实，回执 ${existing.receipt.business_id.slice(0, 8)}：${existing.receipt.added.profiles} 个设定节点、${existing.receipt.added.shots} 个分镜节点已保存`)
+            return
+          }
+        }
+        // Persist unrelated local edits first; the handoff merges onto the
+        // revision that is actually stored, not onto an unsaved draft.
+        await flush(queue)
+        if (queueRef.current !== queue) return
+        // A definitive conflict has no receipt. Rotate the intent and adopt the
+        // server graph before recomputing; an unknown result never comes here.
+        if (scriptCanvasConflict.current === intentId) {
+          scriptCanvasConflict.current = null
+          const rotated = resetScriptCanvasIntent(detail.id, currentRequest.id)
+          if (rotated?.intent_id) { intentId = rotated.intent_id; currentRequest.intent_id = rotated.intent_id }
+          const remote = normalizeGraph(await api<CanvasGraph>(canvasGraphPath(detail.id, canvas.id)))
+          if (queueRef.current !== queue) return
+          queue.base = remote; queue.graph = remote; queue.serial = 0; queue.savedSerial = 0; queue.conflict = false
+          clearDraft(queue.storageId); setGraph(remote); setSaveState('saved')
+        }
+        const idFor = (key: string) => stableCanvasId(intentId, key)
+        const writeSerial = queue.serial, writeBase = queue.graph
         let imported: ReturnType<typeof importStoryboardGraph> | undefined
-        changeGraph(current => {
-          imported = importStoryboardGraph(current, currentRequest.result, { ...detail, ratio: currentRequest.ratio as ProjectDetail['ratio'] }, availableModels, models, blankNode, nodeSize)
+        const next = nextCanvasGraph(queue.graph, current => {
+          imported = importStoryboardGraph(current, currentRequest.result, { ...detail, ratio: currentRequest.ratio as ProjectDetail['ratio'] },
+            availableModels, models, (type, x, y, key) => ({ ...blankNode(type, x, y), id: idFor(key || type) }), nodeSize, idFor)
           return imported.graph
         })
         if (!imported) throw new Error('画布尚未加载，请稍后重试')
-        // The local graph and recoverable draft now own these nodes. A failed
-        // save must retry that graph, rather than replay the import on remount.
-        applied = true
+        let completed: CanvasHandoffReceipt | undefined, serverGraph: CanvasGraph | undefined
+        if (sameCanvasContent(next, queue.graph)) {
+          const existing = await readCanvasHandoff({ projectId: detail.id, canvasId: canvas.id, intentId: intentId })
+          if (existing.status !== 'completed') {
+            // Every import is one atomic write, so an exact existing graph
+            // means there is nothing left to write. Never claim a fresh receipt.
+            clearScriptCanvasRequest(detail.id, currentRequest.id, canvas.id)
+            setNotice('画布已包含本次分镜与设定，未重复写入')
+            return
+          }
+          completed = existing.receipt
+        } else {
+          const outcome = await writeCanvasHandoff({ projectId: detail.id, canvasId: canvas.id, intentId: intentId,
+            base: queue.graph, next, source: canvasHandoffSource(currentRequest.result),
+            summary: { profile_node_ids: imported.profileNodeIds, shot_node_ids: imported.shotNodeIds } })
+          completed = outcome.receipt; serverGraph = outcome.graph
+        }
+        if (!completed) throw new CanvasHandoffError('没有找到已完成的画布写入回执，请重新确认后加入。', { code: 'canvas_handoff_receipt_missing' })
+        if (serverGraph) {
+          if (queue.serial === writeSerial) adoptCanvasGraph(queue, serverGraph)
+          else if (queueRef.current === queue) {
+            // A local edit arrived while the receipt was in flight. Keep it and
+            // let the existing merge dialog decide; never discard the user's work.
+            queue.base = serverGraph
+            queue.conflict = true
+            setSaveState('conflict')
+            setConflictReview(mergeGraphs(writeBase, queue.graph, serverGraph))
+          }
+        }
         clearScriptCanvasRequest(detail.id, currentRequest.id, canvas.id)
         setViewMode('canvas'); setSidebarOpen(true); setSidebarTab('profiles'); setReferenceTargetNodeId(null)
         const focus = scriptCanvasInitialFocus(imported, currentRequest.result, detail, models)
         const targetId = focus.targetNodeId
         setSelectedNodeId(targetId || null); setSelectedNodeIds(targetId ? [targetId] : [])
         setComposerNodeId(null)
-        await flush(queue)
         if (queueRef.current === queue) {
           const guidance = focus.bindingUpdateCount === focus.missingReferenceCount ? '请调整镜头设定引用'
             : `请先生成并确认设定信息图${focus.bindingUpdateCount ? '，已有图的设定需调整镜头引用' : ''}`
-          setNotice(`已加入 ${imported.addedProfiles} 个设定节点、${imported.addedShots} 个分镜节点${imported.addedReferences ? `、${imported.addedReferences} 个引用图节点` : ''}，已有节点已复用${focus.missingReferenceCount ? `；${focus.missingReferenceCount} 份参考待补齐，${guidance}` : ''}`)
+          setNotice(`已加入 ${completed.added.profiles} 个设定节点、${completed.added.shots} 个分镜节点${completed.added.references ? `、${completed.added.references} 个引用图节点` : ''}，回执 ${completed.business_id.slice(0, 8)} 已保存${focus.missingReferenceCount ? `；${focus.missingReferenceCount} 份参考待补齐，${guidance}` : ''}`)
           const nodeIds = focus.missingReferenceCount && targetId ? [targetId] : [...imported.profileNodeIds, ...imported.shotNodeIds]
           window.requestAnimationFrame(() => { if (queueRef.current === queue) void fitView({ nodes: nodeIds.map(id => ({ id })), padding: 0.2, duration: 320 }) })
         }
       } catch (issue) {
+        if (issue instanceof CanvasHandoffError && issue.unknown) scriptCanvasUnknown.current = intentId
+        else if (issue instanceof CanvasHandoffError && issue.status === 409) scriptCanvasConflict.current = intentId
         if (queueRef.current === queue) {
-          if (applied) showError(issue)
-          else setScriptCanvasError(issue instanceof Error ? issue.message : String(issue))
+          setScriptCanvasError(issue instanceof CanvasHandoffError && issue.unknown
+            ? `画布写入结果待核实：${issue.message}`
+            : `分镜已保存，画布未写入：${issue instanceof Error ? issue.message : String(issue)}`)
         }
       }
     }
     void open()
     window.addEventListener('script-canvas-open', open)
     return () => { window.removeEventListener('script-canvas-open', open) }
-  }, [graph, detail.id, canvas.id, models, scriptCanvasRetry, changeGraph, flush, fitView, showError])
+  }, [graph, detail.id, canvas.id, models, scriptCanvasRetry, nextCanvasGraph, adoptCanvasGraph, flush, fitView])
 
   async function openShotManager(sceneIds?: string[]) {
     if (!await canvasLeaveRef.current?.leave()) return
@@ -3433,17 +3515,38 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
     const targetGraph = targetCanvasId === canvas.id ? queue.graph
       : await api<CanvasGraph>(canvasGraphPath(detail.id, targetCanvasId))
     ensureCurrent()
-    const synchronizedTarget = syncCanvasStoryboardRevision(targetGraph, allProjectShots(freshDetail), models, freshDetail.assets)
+    if (targetCanvasId === canvas.id) await flush(queue)
+    const writeSerial = queue.serial
+    const intentBase = targetCanvasId === canvas.id ? queue.graph
+      : syncCanvasStoryboardRevision(targetGraph, allProjectShots(freshDetail), models, freshDetail.assets)
     const imported = productionResult
-      ? importStoryboardGraph(synchronizedTarget, productionResult, freshDetail, availableModels, models, blankNode, nodeSize)
-      : importShotGraph(synchronizedTarget, selected, freshDetail, availableModels, models, blankNode, nodeSize)
+      ? importStoryboardGraph(intentBase, productionResult, freshDetail, availableModels, models, blankNode, nodeSize)
+      : importShotGraph(intentBase, selected, freshDetail, availableModels, models, blankNode, nodeSize)
     if ('hitLimit' in imported && imported.hitLimit) throw new Error('所选内容将超过画布容量，请减少分镜或先清理目标画布')
+    // The write goes through the receipted merge route: no whole-graph
+    // overwrite, no local "joined" notice before the nodes are on disk.
+    const next = targetCanvasId === canvas.id
+      ? nextCanvasGraph(queue.graph, () => imported.graph, { sourceDetail: freshDetail })
+      : imported.graph
+    const shotNodeIds = next.nodes.filter(node => node.type === 'generation' && node.shot_id
+      && selected.some(shot => shot.id === node.shot_id) && !node.settings.visual_profile_id).map(node => node.id)
+    const outcome = await writeCanvasHandoff({ projectId: detail.id, canvasId: targetCanvasId, intentId: crypto.randomUUID(),
+      base: targetCanvasId === canvas.id ? queue.graph : targetGraph, next,
+      source: productionResult ? canvasHandoffSource(productionResult)
+        : { scene_ids: [...new Set(selected.flatMap(shot => shot.source_scene_id ? [shot.source_scene_id] : []))],
+            shot_ids: selected.map(shot => shot.id),
+            design_id: new Set(selected.map(shot => shot.design_id || null)).size === 1 ? selected[0]?.design_id || null : null },
+      summary: { profile_node_ids: 'profileNodeIds' in imported ? imported.profileNodeIds : [], shot_node_ids: shotNodeIds } })
     if (targetCanvasId === canvas.id) {
-      changeGraph(() => imported.graph, { sourceDetail: freshDetail })
-      await flush(queue)
+      if (queue.serial === writeSerial) adoptCanvasGraph(queue, outcome.graph)
+      else if (queueRef.current === queue) {
+        queue.base = outcome.graph
+        queue.conflict = true
+        setSaveState('conflict')
+        setConflictReview(mergeGraphs(intentBase, queue.graph, outcome.graph))
+      }
       setViewMode('canvas')
-    } else if (imported.graph !== targetGraph) {
-      await api(canvasGraphPath(detail.id, targetCanvasId), json('PUT', imported.graph))
+    } else {
       window.dispatchEvent(new CustomEvent('project-canvas-resources-changed', { detail: { projectId: detail.id, canvasId: targetCanvasId } }))
     }
     await onRefresh()
@@ -3451,7 +3554,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       scene: sceneId => freshDetail.script.scenes.find(item => item.id === sceneId)?.heading,
       shot: shotId => freshDetail.shots.find(item => item.id === shotId)?.title,
     })
-    const message = [`已将 ${selected.length} 个分镜加入${targetCanvasId === canvas.id ? '当前' : '目标'}画布，已有内容已复用`
+    const message = [`已将 ${selected.length} 个分镜加入${targetCanvasId === canvas.id ? '当前' : '目标'}画布；写入回执 ${outcome.receipt.business_id.slice(0, 8)} 已保存（新增 ${outcome.receipt.added.shots} 个分镜节点、${outcome.receipt.added.profiles} 个设定节点，复用 ${outcome.receipt.reused_node_ids.length} 个节点）`
       , acceptanceNotice].filter(Boolean).join('；')
     setNotice(message)
     if (workspace === 'shots' && targetCanvasId === canvas.id && queueRef.current === queue) {
@@ -5680,7 +5783,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
             scene: sceneId => detail.script.scenes.find(item => item.id === sceneId)?.heading,
             shot: shotId => detail.shots.find(item => item.id === shotId)?.title,
           })
-          message = ['分镜方案已加入画布', acceptanceNotice].filter(Boolean).join('；')
+          message = ['分镜已保存，正在写入画布；以画布写入回执为准', acceptanceNotice].filter(Boolean).join('；')
           setNotice(message)
         } else {
           const added = await addManagedShotsToCanvas(request.shotIds, request.targetCanvasId, result)

@@ -79,6 +79,7 @@ import { canvasRecord, defaultCanvas, registerProjectCanvasRoutes } from './modu
 import { registerShotManagementRoutes } from './modules/storyboard/shot-management.js'
 import { registerCanvasNodeProposalRoutes } from './modules/canvas/canvas-node-proposals.js'
 import { registerScriptCanvasRoutes } from './modules/canvas/script-canvas-preparation.js'
+import { canvasHandoffSummary, completeCanvasHandoff, readCanvasHandoff } from './modules/canvas/canvas-handoff-receipts.js'
 import { workflowRequest, workflowDraftInput, workflowGenerationDraftSchema, workflowEnvelope, normalizeWorkflowRequest, workflowContentInstructions, workflowInstructions, parseWorkflowDraft, workflowReply, workflowProgress, workflowGuidance, workflowLabels, directorStageContext, directorStageInstructions, type DirectorStageContext, type WorkflowDraft } from './modules/script/script-workflow.js'
 import { activeCreatorRequirements, allCreatorRequirements, creatorRequirementsContext, earlierCreatorMessages, earlierCreatorMessageBudget, archivedMessage, archivedMessages, maxRequirementQuote, recordCreatorRequirement, storedCreatorMessage, withdrawCreatorRequirement } from './modules/script/script-creator-requirements.js'
 import { scriptToolGuidance } from './modules/script/script-tool-guidance.js'
@@ -3162,6 +3163,38 @@ export function buildApp(): FastifyInstance {
     return persistCanvas(id, defaultCanvas(id).id, request.body)
   })
   registerProjectCanvasRoutes(app, { graph: projectCanvas, save: persistCanvas })
+  const canvasHandoffInput = z.object({
+    intent_id: z.uuid(),
+    base_revision: z.string().length(64),
+    source: z.object({
+      scene_ids: z.array(canvasId).max(100).default([]),
+      shot_ids: z.array(canvasId).min(1).max(100),
+      design_id: canvasId.nullable().optional(),
+      handoff_signature: z.string().length(64).optional(),
+    }).strict(),
+    add: z.object({ nodes: z.array(canvasNodeInput).max(500), edges: z.array(canvasEdgeInput).max(1000) }).strict(),
+    update: z.object({ nodes: z.array(canvasNodeInput).max(500), edges: z.array(canvasEdgeInput).max(1000) }).strict().optional(),
+    summary: z.object({ profile_node_ids: z.array(canvasId).max(100).optional(),
+      shot_node_ids: z.array(canvasId).max(100).optional() }).strict().optional(),
+  }).strict()
+  app.post('/api/projects/:id/canvases/:canvasId/handoff', async request => {
+    const { id } = parse(idParams, request.params)
+    const { canvasId: target } = parse(z.object({ canvasId }), request.params)
+    const data = parse(canvasHandoffInput, request.body)
+    return completeCanvasHandoff({ projectId: id, canvasId: target, intentId: data.intent_id, baseRevision: data.base_revision,
+      source: data.source, add: data.add, ...(data.update ? { update: data.update } : {}),
+      ...(data.summary ? { summary: data.summary } : {}), graph: projectCanvas, save: persistCanvas })
+  })
+  app.get('/api/projects/:id/canvases/:canvasId/handoff/:intentId', async request => {
+    const { id } = parse(idParams, request.params)
+    const { canvasId: target, intentId } = parse(z.object({ canvasId, intentId: z.string().min(1).max(100) }), request.params)
+    return readCanvasHandoff(id, target, intentId)
+  })
+  app.get('/api/projects/:id/canvases/:canvasId/handoffs', async request => {
+    const { id } = parse(idParams, request.params)
+    const { canvasId: target } = parse(z.object({ canvasId }), request.params)
+    return canvasHandoffSummary(id, target)
+  })
   registerCanvasNodeProposalRoutes(app, { graph: projectCanvas, generateText: creativeText })
   app.get('/api/projects/:id/continuity', async request => {
     const { id } = parse(idParams, request.params)

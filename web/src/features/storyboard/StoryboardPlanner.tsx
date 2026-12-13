@@ -646,7 +646,7 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
         shot: shotId => detail.shots.find(shot => shot.id === shotId)?.title,
       })
       requestScriptCanvas(detail.id, detail.ratio, canvas); onOpenCanvas()
-      onNotice([missing ? '分镜与参考设定已加入画布，请先生成并确认必需信息图' : '分镜与参考设定已加入画布', acceptanceNotice].filter(Boolean).join('；'))
+      onNotice([missing ? '分镜与参考设定已保存，正在写入画布；写入后请先生成并确认必需信息图' : '分镜与参考设定已保存，正在写入画布；以画布写入回执为准', acceptanceNotice].filter(Boolean).join('；'))
       onClose()
     } catch (issue) {
       if (active()) {

@@ -9,8 +9,8 @@ import { tokenizePromptReferenceNumbers } from '@video-studio/shared/visuals/pro
 
 /** Restore selected shots, current generation requests and reference assets into one graph. */
 export function importShotGraph(current: CanvasGraph, shots: Shot[], detail: ProjectDetail,
-  availableModels: Model[], models: Model[], blankNode: (type: CanvasNode['type'], x: number, y: number) => CanvasNode,
-  nodeSize: (node: CanvasNode, asset?: Asset) => { height: number }) {
+  availableModels: Model[], models: Model[], blankNode: (type: CanvasNode['type'], x: number, y: number, key?: string) => CanvasNode,
+  nodeSize: (node: CanvasNode, asset?: Asset) => { height: number }, idFor: () => string = () => crypto.randomUUID()) {
   const modelMap = new Map(models.map(model => [model.id, model]))
   const assetMap = new Map(detail.assets.map(asset => [asset.id, asset]))
   const activeShotIds = new Set([...(detail.shots || []), ...(detail.historical_shots || []), ...shots]
@@ -69,7 +69,7 @@ export function importShotGraph(current: CanvasGraph, shots: Shot[], detail: Pro
       if (nodes.length >= 500) { hitLimit = true; break }
       const rowY = shotGenerations.length
         ? Math.max(...nodes.filter((node) => node.shot_id === shot.id).map((node) => node.y + node.height)) + 80 : y
-      generation = { ...blankNode('generation', 80, rowY), title: shot.title, shot_id: shot.id,
+      generation = { ...blankNode('generation', 80, rowY, `shot:${shot.id}`), title: shot.title, shot_id: shot.id,
         model_id: job ? job.model_id : imageModel?.id || null, job_id: job?.id || null, prompt, text: restoredDraft,
         asset_id: job?.result_asset_id || null, settings }
       nodes.push(generation)
@@ -84,7 +84,7 @@ export function importShotGraph(current: CanvasGraph, shots: Shot[], detail: Pro
       let source = nodes.find((node) => node.asset_id === asset.id && node.type === 'image')
       if (!source) {
         if (nodes.length >= 500) { hitLimit = true; break }
-        source = { ...blankNode('image', generation.x - 350, leftY), title: asset.filename,
+        source = { ...blankNode('image', generation.x - 350, leftY, `reference:${asset.id}`), title: asset.filename,
           asset_id: asset.id, shot_id: asset.shot_id && activeShotIds.has(asset.shot_id) ? asset.shot_id : null }
         nodes.push(source)
         addedAssets += 1
@@ -92,7 +92,7 @@ export function importShotGraph(current: CanvasGraph, shots: Shot[], detail: Pro
       }
       if (!edges.some((edge) => edge.source === source.id && edge.target === generation.id)) {
         if (edges.length >= 1000) { hitLimit = true; break }
-        edges.push({ id: crypto.randomUUID(), source: source.id, target: generation.id, reference_asset_id: asset.id })
+        edges.push({ id: idFor(), source: source.id, target: generation.id, reference_asset_id: asset.id })
       }
     }
     const currentResults = new Set(shotJobs.map(item => item.result_asset_id))
@@ -107,21 +107,21 @@ export function importShotGraph(current: CanvasGraph, shots: Shot[], detail: Pro
       let media = nodes.find((node) => node.asset_id === asset.id && node.type === kind)
       if (!media) {
         if (nodes.length >= 500) { hitLimit = true; break }
-        media = { ...blankNode(kind, generation.x + generation.width + 170, rightY), title: asset.filename, asset_id: asset.id,
+        media = { ...blankNode(kind, generation.x + generation.width + 170, rightY, `media:${asset.id}`), title: asset.filename, asset_id: asset.id,
           shot_id: shot.id, text: kind === 'text' ? asset.text || '' : '' }
         nodes.push(media)
         addedAssets += 1
         rightY += media.height + 25
         if (asset.id === job?.result_asset_id) {
           if (edges.length >= 1000) { hitLimit = true; break }
-          edges.push({ id: crypto.randomUUID(), source: generation.id, target: media.id })
+          edges.push({ id: idFor(), source: generation.id, target: media.id })
         }
       } else {
         const mediaId = media.id
         if (newGeneration && asset.id === job?.result_asset_id &&
           !edges.some((edge) => edge.source === generation.id && edge.target === mediaId)) {
           if (edges.length >= 1000) { hitLimit = true; break }
-          edges.push({ id: crypto.randomUUID(), source: generation.id, target: mediaId })
+          edges.push({ id: idFor(), source: generation.id, target: mediaId })
         }
       }
     }

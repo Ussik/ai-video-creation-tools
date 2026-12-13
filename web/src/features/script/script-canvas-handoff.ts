@@ -8,15 +8,19 @@ import { rememberedCanvas } from '../canvas/project-canvases'
 import { storyboardRevision, syncCanvasStoryboardRevision } from '../canvas/canvas-storyboard-revision'
 import { orderedVisualProfiles, visualProfileBaseChain } from '../visuals/visual-profile-inheritance'
 
-type Request = { id: string; project_id: string; canvas_id?: string; ratio: string; result: ScriptCanvasResult }
+type Request = { id: string; intent_id?: string; project_id: string; canvas_id?: string; ratio: string; result: ScriptCanvasResult }
 export const scriptCanvasRequestKey = (projectId: string) => `script-canvas-open:${projectId}`
+export const dispatchScriptCanvasRequest = () => window.dispatchEvent(new Event('script-canvas-open'))
 
-export function requestScriptCanvas(projectId: string, ratio: string, result: ScriptCanvasResult) {
+/** The intent id is persisted with the request, so a retry after a lost canvas
+ * write response can ask for the same receipt instead of importing twice. */
+export function requestScriptCanvas(projectId: string, ratio: string, result: ScriptCanvasResult, options?: { dispatch?: boolean }): Request {
   if (result.design_id && !result.target_canvas_id) throw new Error('新方案缺少目标画布，请重新读取方案后加入')
   const canvasId = result.target_canvas_id || rememberedCanvas(projectId)
-  const request: Request = { id: crypto.randomUUID(), project_id: projectId, ...(canvasId ? { canvas_id: canvasId } : {}), ratio, result }
+  const request: Request = { id: crypto.randomUUID(), intent_id: crypto.randomUUID(), project_id: projectId, ...(canvasId ? { canvas_id: canvasId } : {}), ratio, result }
   window.sessionStorage.setItem(scriptCanvasRequestKey(projectId), JSON.stringify(request))
-  window.dispatchEvent(new Event('script-canvas-open'))
+  if (options?.dispatch !== false) dispatchScriptCanvasRequest()
+  return request
 }
 
 export function readScriptCanvasRequest(projectId: string): Request | null {
@@ -49,8 +53,31 @@ export function clearScriptCanvasRequest(projectId: string, requestId: string, c
   }
 }
 
+/** Upgrade a legacy request once, so every retry of this import keeps the same
+ * business intent instead of claiming a fresh receipt. */
+export function ensureScriptCanvasIntent(projectId: string, requestId: string): Request | null {
+  const request = readScriptCanvasRequest(projectId)
+  if (!request || request.id !== requestId) return null
+  if (request.intent_id) return request
+  const next = { ...request, intent_id: crypto.randomUUID() }
+  window.sessionStorage.setItem(scriptCanvasRequestKey(projectId), JSON.stringify(next))
+  return next
+}
+
+/** Start a fresh intent only after a definitive conflict proved the previous
+ * intent has no receipt. A lost response must never take this path. */
+export function resetScriptCanvasIntent(projectId: string, requestId: string): Request | null {
+  const request = readScriptCanvasRequest(projectId)
+  if (!request || request.id !== requestId) return null
+  const next = { ...request, intent_id: crypto.randomUUID() }
+  window.sessionStorage.setItem(scriptCanvasRequestKey(projectId), JSON.stringify(next))
+  return next
+}
+
 export function addScriptCanvasNodes(graph: CanvasGraph, result: ScriptCanvasResult, ratio: string, imageModel?: Model,
-  models: Pick<Model, 'id' | 'modality'>[] = [], assets: Pick<Asset, 'id' | 'kind'>[] = []) {
+  models: Pick<Model, 'id' | 'modality'>[] = [], assets: Pick<Asset, 'id' | 'kind'>[] = [],
+  options: { idFor?: (key: string) => string } = {}) {
+  const idFor = options.idFor || (() => crypto.randomUUID())
   const synchronized = syncCanvasStoryboardRevision(graph, result.shots, models, assets)
   const nodes = [...synchronized.nodes]
   const imageAssetIds = new Set(assets.filter(asset => asset.kind === 'image').map(asset => asset.id))
@@ -58,8 +85,8 @@ export function addScriptCanvasNodes(graph: CanvasGraph, result: ScriptCanvasRes
   let addedProfiles = 0, addedShots = 0, addedReferences = 0
   const modality = (node: CanvasNode) => models.find(model => model.id === node.model_id)?.modality || node.settings.modality
   const baseY = nodes.length ? Math.max(...nodes.map(node => node.y + node.height)) + 100 : 80
-  function blank(x: number, y: number): CanvasNode {
-    return { id: crypto.randomUUID(), type: 'generation', x, y, width: 440, height: 420, title: '', text: '',
+  function blank(x: number, y: number, key: string): CanvasNode {
+    return { id: idFor(key), type: 'generation', x, y, width: 440, height: 420, title: '', text: '',
       asset_id: null, shot_id: null, model_id: imageModel?.id || null, job_id: null, prompt: '',
       settings: blankSettings(imageModel, ratio) }
   }
@@ -70,7 +97,7 @@ export function addScriptCanvasNodes(graph: CanvasGraph, result: ScriptCanvasRes
       && !result.shot_visual_bindings.some(binding => binding.profile_id === profile.id && binding.usage !== 'none') && !inheritedIds.has(profile.id)) continue
     let node = nodes.find(item => item.settings.visual_profile_id === profile.id)
     if (!node) {
-      node = { ...blank(80, baseY + index * 490), title: `${profile.name} · ${profile.variant}`, asset_id: profile.board_asset_id,
+      node = { ...blank(80, baseY + index * 490, `profile:${profile.id}`), title: `${profile.name} · ${profile.variant}`, asset_id: profile.board_asset_id,
         settings: { modality: 'image', ...imageGenerationDefaults(imageModel), visual_profile_id: profile.id, visual_profile_revision: profile.revision } }
       nodes.push(node); addedProfiles++
     } else if (node.settings.visual_profile_revision !== profile.revision) {
@@ -91,7 +118,7 @@ export function addScriptCanvasNodes(graph: CanvasGraph, result: ScriptCanvasRes
     let node = nodes.find(item => item.asset_id === assetId && !item.settings.visual_profile_id
       && (item.type === 'image' || item.type === 'generation' && modality(item) === 'image'))
     if (!node) {
-      node = { ...blank(80, baseY + (result.visual_profiles.length + addedReferences) * 490), type: 'image',
+      node = { ...blank(80, baseY + (result.visual_profiles.length + addedReferences) * 490, `reference:${assetId}`), type: 'image',
         title: `${binding.name} · ${binding.variant}（分镜引用）`, asset_id: assetId, model_id: null, settings: {} }
       nodes.push(node); addedReferences++
     }
@@ -101,7 +128,7 @@ export function addScriptCanvasNodes(graph: CanvasGraph, result: ScriptCanvasRes
     let node = nodes.find(item => item.type === 'generation' && item.shot_id === shot.id && !item.settings.visual_profile_id
       && (modality(item) === 'image' || !modality(item) && (!item.model_id || item.model_id === imageModel?.id)))
     if (!node) {
-      node = { ...blank(740, baseY + index * 490), title: shot.title, shot_id: shot.id, prompt: shotImagePrompt(shot),
+      node = { ...blank(740, baseY + index * 490, `shot:${shot.id}`), title: shot.title, shot_id: shot.id, prompt: shotImagePrompt(shot),
         asset_id: shot.selected_asset_id && imageAssetIds.has(shot.selected_asset_id) ? shot.selected_asset_id : null,
         settings: { ...blankSettings(imageModel, ratio), duration: shot.duration, visual_dependencies: true,
           storyboard_revision: storyboardRevision(shot.storyboard_revision),

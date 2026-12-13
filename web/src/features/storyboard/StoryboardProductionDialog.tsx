@@ -215,7 +215,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
     }
   }
   const committing = phase === 'committing' || phase === 'handoff'
-  const actionLabel = paused ? '仍然加入画布' : completed ? '已加入画布' : imported.current ? '重试打开画布'
+  const actionLabel = paused ? '仍然加入画布' : completed ? '已提交画布' : imported.current ? '重试打开画布'
     : phase === 'checking' ? '检查中…' : phase === 'preparing' ? '整理中…'
       : phase === 'committing' ? '保存中…' : phase === 'handoff' ? '打开中…' : referencesCommitted.current ? '重试加入画布' : recoveryView.primaryLabel || (recoveryView.adopt ? '加入画布'
         : recoveryView.retries.length ? '重试' : failedUnits.length && recoveryView.coverageOnly && !recoveryView.primaryEnabled ? '' : '加入画布')

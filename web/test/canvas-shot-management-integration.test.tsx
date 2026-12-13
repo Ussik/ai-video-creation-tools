@@ -115,6 +115,8 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
   if (references?.batch) detail.shots = [oldShot, ...[1, 2].map(position => ({ ...oldShot, position, id: `shot-${position}`, title: `镜头 ${position + 1}` }))]
   if (historicalExisting) detail = { ...detail, shots: [newShot], historical_shots: [{ ...oldShot, superseded_by: 'new-design' }] }
   const requests: Array<{ path: string; method: string; body: any }> = []
+  const receipts = new Map<string, any>()
+  let targetGraph: CanvasGraph = { revision: 'target-revision', nodes: [], edges: [] }
   const graph: CanvasGraph = { revision: 'empty', nodes: [{ id: `project-script:${projectId}`, type: 'project_script_ref', x: 60, y: 80, width: 440, height: 320, title: '月台故事', text: '', prompt: '', asset_id: null, shot_id: null, model_id: null, job_id: null, settings: {} }], edges: [] }
   const profile = { id: 'reference-profile', project_id: projectId, design_id: 'old-design', kind: 'character', name: '林晚', variant: '默认',
     definition: '黑色短发', view_requirements: '正面', revision: 1, board_asset_id: null }
@@ -143,7 +145,45 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
       assert.equal(method, 'GET', 'independent plans cannot change the original graph'); return Response.json(graph)
     }
     if (references?.target && path === `/api/projects/${projectId}/canvases/${references.target}`) {
-      return Response.json(method === 'PUT' ? { ...body, revision: 'target-saved' } : { revision: 'target-revision', nodes: [], edges: [] })
+      if (method === 'PUT') targetGraph = { ...body, revision: 'target-saved' }
+      return Response.json(targetGraph)
+    }
+    // The canvas join is receipted: merge only the submitted nodes and return
+    // the committed revision. A retry with the same intent returns the receipt.
+    const handoffGraph = (current: CanvasGraph, body: any): CanvasGraph => {
+      const nodes = [...current.nodes], edges = [...current.edges]
+      for (const node of [...body.add.nodes, ...(body.update?.nodes || [])]) {
+        const index = nodes.findIndex(item => item.id === node.id)
+        if (index >= 0) nodes[index] = node; else nodes.push(node)
+      }
+      for (const edge of [...body.add.edges, ...(body.update?.edges || [])]) {
+        const index = edges.findIndex(item => item.id === edge.id)
+        if (index >= 0) edges[index] = edge; else edges.push(edge)
+      }
+      return { nodes, edges, revision: `handoff-${requests.length}` }
+    }
+    const handoff = path.match(new RegExp(`^/api/projects/${projectId}/canvases/([^/]+)/handoff(?:/([^/]+))?$`))
+    if (handoff) {
+      const canvasId = handoff[1]!, intentId = handoff[2]
+      if (method === 'GET' && intentId) {
+        const saved = receipts.get(intentId)
+        return saved ? Response.json({ status: 'completed', receipt: saved.receipt }) : Response.json({ status: 'pending' })
+      }
+      assert.equal(method, 'POST')
+      const saved = receipts.get(body.intent_id)
+      if (saved) return Response.json({ ...saved, replayed: true, graph: canvasId === references?.target ? targetGraph : graph })
+      const isTarget = canvasId === references?.target
+      const current = isTarget ? targetGraph : graph
+      if (!isTarget) assert.equal(body.base_revision, graph.revision, 'handoff writes merge onto the stored revision')
+      const next = handoffGraph(current, body)
+      if (isTarget) targetGraph = next; else Object.assign(graph, next)
+      const receipt = { version: 1, intent_id: body.intent_id, business_id: `receipt-${requests.length}`, project_id: projectId,
+        canvas_id: canvasId, intent_hash: 'intent', content_hash: 'content', status: 'completed', canvas_revision: next.revision,
+        node_ids: body.add.nodes.map((node: any) => node.id), reused_node_ids: (body.update?.nodes || []).map((node: any) => node.id),
+        profile_node_ids: body.summary?.profile_node_ids || [], shot_node_ids: body.summary?.shot_node_ids || [],
+        added: { profiles: 0, shots: 0, references: 0 } }
+      receipts.set(body.intent_id, { status: 'completed', replayed: false, receipt, graph: next })
+      return Response.json(receipts.get(body.intent_id))
     }
     if (path === `/api/projects/${projectId}`) return Response.json(detail)
     if (path.endsWith('/shot-management')) return Response.json(snapshot())
@@ -284,10 +324,11 @@ test('a valid reference preparation cache imports profile nodes into the existin
   try {
     await check('选择镜头：旧方案回望'); await click('加入画布')
     assert.equal(document.querySelector('.storyboard-production-modal'), null)
-    const save = server.requests.find(request => request.method === 'PUT')!
-    assert.ok(save, 'an actual graph is persisted')
-    assert.equal(save.body.nodes.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
-    assert.equal(save.body.nodes.filter((node: any) => node.shot_id === 'old-shot').length, 1)
+    const save = server.requests.find(request => request.path.endsWith('/handoff'))!
+    assert.ok(save, 'an actual graph is persisted through the receipted handoff')
+    const written = [...save.body.add.nodes, ...(save.body.update?.nodes || [])]
+    assert.equal(written.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
+    assert.equal(written.filter((node: any) => node.shot_id === 'old-shot').length, 1)
     assert.ok(server.requests.some(request => request.path.endsWith('/script/storyboard/canvas')))
     assert.equal(server.requests.some(request => request.path.endsWith('/canvas/prepare')), false)
   } finally { await view.destroy() }
@@ -321,7 +362,7 @@ test('a pending design preflight waits for confirmation and keeps the per-scene 
     const handoffs = server.requests.filter(request => request.path.endsWith('/script/storyboard/canvas'))
     assert.deepEqual(handoffs.map(request => request.body.preflight), [true, false])
     const notice = document.querySelector('.pc-notice')!
-    assert.match(notice.textContent!, /分镜方案已加入画布/)
+    assert.match(notice.textContent!, /分镜已保存，正在写入画布/)
     assert.match(notice.textContent!, /月台告别/)
     assert.match(notice.textContent!, /manual-s/)
     assert.match(notice.textContent!, /未独立评审/)
@@ -360,7 +401,7 @@ test('the project page saves deletion and restores all selected shots with their
     assert.equal(server.graph.nodes.find(node => node.settings.visual_profile_id)?.id, profile.id)
     await view.showShots()
     await addAllShots()
-    assert.equal(server.requests.filter(request => request.method === 'PUT').length, 3, 'a repeat add does not write duplicates')
+    assert.equal(server.requests.filter(request => request.path.endsWith('/handoff')).length, 3, 'a repeat add does not write duplicates')
     assert.equal(server.requests.some(request => request.path.endsWith('/canvas/prepare')), false)
   } finally { await view.destroy() }
 })
@@ -385,10 +426,11 @@ test('preparing references for an existing canvas keeps the complete result duri
     assert.ok(document.querySelector('.storyboard-production-modal'))
     await act(async () => { const primary=document.querySelector<HTMLButtonElement>('.storyboard-production-modal .storyboard-production-primary'); assert.ok(primary); assert.equal(primary.disabled,false); primary.click() }); await settle()
     assert.equal(document.querySelector('.storyboard-production-modal'), null)
-    const save = server.requests.find(request => request.method === 'PUT')!
+    const save = server.requests.find(request => request.path.endsWith('/handoff'))!
     assert.ok(save)
-    assert.equal(save.body.nodes.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
-    assert.equal(save.body.nodes.find((node: any) => node.shot_id === 'old-shot').settings.visual_dependencies, true)
+    const written = [...save.body.add.nodes, ...(save.body.update?.nodes || [])]
+    assert.equal(written.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
+    assert.equal(written.find((node: any) => node.shot_id === 'old-shot').settings.visual_dependencies, true)
     assert.equal(server.requests.filter(request => request.path.endsWith('/script/storyboard/canvas')).length, 2)
     assert.equal(server.requests.filter(request => request.path.endsWith('/canvas/prepare')).length, 1)
   } finally { await view.destroy() }
@@ -400,9 +442,10 @@ test('the regular import-storyboard action checks prepared references and create
     await click('关闭分镜管理'); await click('导入分镜')
     assert.ok(server.requests.some(request => request.path.endsWith('/script/canvas/check')))
     assert.ok(server.requests.some(request => request.path.endsWith('/script/storyboard/canvas')))
-    const save = server.requests.find(request => request.method === 'PUT')!
+    const save = server.requests.find(request => request.path.endsWith('/handoff'))!
     assert.ok(save)
-    assert.equal(save.body.nodes.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
+    assert.equal([...save.body.add.nodes, ...(save.body.update?.nodes || [])]
+      .filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
   } finally { await view.destroy() }
 })
 
@@ -415,11 +458,11 @@ test('a prepared script design can target another canvas with that canvas revisi
     const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent === '另一画布')!
     assert.ok(option); await act(async () => option.click()); await settle()
     await click('加入画布')
-    const save = server.requests.find(request => request.method === 'PUT')!
+    const save = server.requests.find(request => request.path === `/api/projects/${projectId}/canvases/${target}/handoff`)!
     assert.ok(save)
-    assert.equal(save.path, `/api/projects/${projectId}/canvases/${target}`)
-    assert.equal(save.body.revision, 'target-revision')
-    assert.equal(save.body.nodes.filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
+    assert.equal(save.body.base_revision, 'target-revision')
+    assert.equal([...save.body.add.nodes, ...(save.body.update?.nodes || [])]
+      .filter((node: any) => node.settings.visual_profile_id === 'reference-profile').length, 1)
     assert.equal(server.requests.some(request => request.path.endsWith('/canvas') && request.method === 'PUT'), false)
   } finally { await view.destroy() }
 })

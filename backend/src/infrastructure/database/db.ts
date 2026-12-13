@@ -568,6 +568,19 @@ export function initDb(): void {
       FOREIGN KEY (project_id, source) REFERENCES canvas_nodes(project_id, id) ON DELETE CASCADE,
       FOREIGN KEY (project_id, target) REFERENCES canvas_nodes(project_id, id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS canvas_handoff_receipts (
+      intent_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      canvas_id TEXT NOT NULL,
+      intent_hash TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('completed')),
+      canvas_revision TEXT NOT NULL,
+      receipt TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_canvas_handoff_receipts_target ON canvas_handoff_receipts(project_id, canvas_id, created_at);
     CREATE TABLE IF NOT EXISTS job_image_recovery (
       job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
       result_url_ciphertext TEXT NOT NULL, created_at TEXT NOT NULL

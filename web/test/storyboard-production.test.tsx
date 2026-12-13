@@ -197,7 +197,7 @@ test('production freezes in-flight references and clears a cached preparation af
     assert.match(document.querySelector('[role="alert"]')!.textContent!, /保存暂不可用/)
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.deepEqual(requests.filter(request => request.path.endsWith('/canvas/prepare')).map(request => request.body.model_id), ['default-text', 'ordinary-text'])
-    assert.equal(button('已加入画布').disabled, true)
+    assert.equal(button('已提交画布').disabled, true)
     await act(() => rememberModelSelection('text', 'default-text'))
     assert.equal(selected().value, '普通文本', 'a completed import keeps its preparation model')
   } finally { await view.destroy() }
@@ -354,7 +354,7 @@ test('a reference commit locks closing and repeated confirmation until the write
     assert.equal(cancelled, 0)
     await act(async () => resolveCommit(Response.json(result)))
     assert.equal(requests.filter(path => path.endsWith('/storyboard/canvas')).length, 2)
-    assert.equal(button('已加入画布').disabled, true)
+    assert.equal(button('已提交画布').disabled, true)
   } finally { await view.destroy() }
 })
 
@@ -536,7 +536,7 @@ for (const sourceChanged of [false, true]) test(`adoption refresh ${sourceChange
     assert.equal(requests.filter(item => item.path.endsWith('/canvas/commit')).length, sourceChanged ? 0 : 1)
     assert.equal(completed, sourceChanged ? 0 : 1)
     if (sourceChanged) { assert.match(document.body.textContent!, /旧版镜头/); assert.equal(button('加入画布').disabled, true) }
-    else { assert.equal(requests.find(item => item.path.endsWith('/canvas/commit'))!.body.signature, nextSignature); assert.equal(button('已加入画布').disabled, true) }
+    else { assert.equal(requests.find(item => item.path.endsWith('/canvas/commit'))!.body.signature, nextSignature); assert.equal(button('已提交画布').disabled, true) }
   } finally { await view.destroy() }
 })
 
@@ -583,7 +583,7 @@ test('successful reference adoption is not committed again when canvas import ne
     assert.equal(commits, 1); assert.match(document.body.textContent!, /画布暂时不可用/)
     await act(async () => { button('重试加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.equal(commits, 1); assert.equal(imports, 3); assert.equal(reads, 2)
-    assert.equal(button('已加入画布').disabled, true)
+    assert.equal(button('已提交画布').disabled, true)
   } finally { await view.destroy() }
 })
 
@@ -853,7 +853,7 @@ test('a pending design review preflight can be cancelled without creating, and c
     const handoffs = confirmRequests.filter(request => request.path.endsWith('/storyboard/canvas'))
     assert.deepEqual(handoffs.map(request => request.body.preflight), [true, false])
     assert.equal(completed, 1)
-    assert.equal(button('已加入画布').disabled, true)
+    assert.equal(button('已提交画布').disabled, true)
   } finally { await confirmView.destroy() }
 })
 
