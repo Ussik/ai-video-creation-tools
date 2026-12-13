@@ -6,7 +6,8 @@ import { all, db, now, required, type Project } from '../../infrastructure/datab
 import { createScriptRequestUsage, withTextRequestUsage, type ScriptRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext, type ModelTaskPolicy, type ModelUnitProgress } from './model-task-policy.js'
 import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
-import { correlationIdForModelTask, operationCorrelationMetadataForTrace, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from './operation-correlation-store.js'
+import { correlationIdForModelTask, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from '../../infrastructure/observability/operation-correlation-store.js'
+import { operationCorrelationMetadataForTrace } from '../observability/operation-correlation.js'
 
 type Owner = 'request' | 'job' | 'director'
 type ObservationOptions = { taskId?: string; projectId?: string; modelId?: string; providerId?: string; route?: string; label: string; owner: Owner; signal?: AbortSignal; policy?: ModelTaskPolicy; operationStage?: ModelOperationStage }

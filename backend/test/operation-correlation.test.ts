@@ -13,7 +13,7 @@ const {
   beginBusinessOperation, beginOperationRound, listOperationCorrelations, linkOperationAlias, operationCorrelationRuntimeId,
   reconcileOperationCorrelation, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace,
   registerOperationCorrelation,
-} = await import('../src/modules/generation/operation-correlation-store.js')
+} = await import('../src/modules/observability/operation-correlation.js')
 const { registerAiOperations } = await import('../src/modules/generation/ai-operations.js')
 const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
@@ -201,7 +201,7 @@ test('one HTTP acceptance creates a stable operation, aliases the domain id and 
     assert.equal(view.domain, 'source'); assert.equal(view.operation_id, 'http-operation')
     assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.model.model_success_count, 1)
     assert.ok(db.prepare('SELECT 1 FROM operation_correlation_aliases WHERE alias=? AND correlation_id=?').get('source:http-analysis-id', 'http-operation'))
-    assert.ok((await app.inject({ method: 'GET', url: `/api/projects/${p}/operation-correlations` })).json().some((item: { id: string }) => item.id === 'http-operation'))
+    assert.ok(listOperationCorrelations(p).some(item => item.id === 'http-operation'))
   } finally { await app.close() }
 })
 
@@ -214,4 +214,102 @@ test('director, storyboard, canvas and source keep their own domain aliases and 
     assert.equal(view.id, `op-${domain}`); assert.equal(view.domain, domain)
     assert.equal(view.trace.state, 'unknown'); assert.ok(view.unknown_facts.includes('trace_correlation_unknown'))
   }
+})
+
+test('a 2xx recovery preparation with a failed analysis cannot write a successful parent', async () => {
+  const app = Fastify()
+  registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/source/analysis/request-recovery/prepare', async () => ({
+    analysis: { status: 'failed' }, recovery: { outcome: 'stopped', phase: 'stopped' },
+  }))
+  const p = project(), analysisId = 'failed-analysis-route'
+  const parent = beginBusinessOperation({ id: 'failed-route-parent', projectId: p, domain: 'source', operationId: 'failed-route-parent' })!
+  linkOperationAlias(parent.id, `source:${analysisId}`)
+  recordOperationOutcome(parent.id, { terminalState: 'running', termination: 'unknown' })
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis/request-recovery/prepare`,
+      headers: { 'x-ai-operation-id': 'failed-route-operation' },
+      payload: { analysis_id: analysisId, cas_token: 'a'.repeat(64), client_action_id: 'failed-route-action', decision: 'reconcile_local' } })
+    assert.equal(response.statusCode, 200)
+    const parentView = reconcileOperationCorrelation(parent.id)!
+    assert.equal(parentView.terminal.state, 'failed')
+    assert.equal(parentView.terminal.business_success, false)
+    const list = listOperationCorrelations(p)
+    const child = list.find(item => item.parent_id === parent.id)!
+    assert.ok(child); assert.equal(child.terminal.state, 'failed'); assert.equal(child.terminal.business_success, false)
+  } finally { await app.close() }
+})
+
+function directorTask(projectId: string, taskId: string, status: string) {
+  const stamp = now(), conversation = `conversation-${taskId}`
+  db.prepare('INSERT INTO script_conversations (id,project_id,label,created_at,updated_at) VALUES (?,?,?,?,?)').run(conversation, projectId, 'fixture', stamp, stamp)
+  db.prepare(`INSERT INTO script_director_tasks (id,project_id,conversation_id,user_message_id,message_id,request_hash,status,snapshot,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(taskId, projectId, conversation, 'user', 'message', 'hash', status,
+    JSON.stringify({ id: taskId, project_id: projectId, status }), stamp, stamp)
+}
+
+test('director stream, cancel, continue and discard distinguish snapshots, candidates and business completion', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/director/chat/stream', async (_request, reply) => { reply.type('text/event-stream'); return 'data: {"type":"close"}\n\n' })
+  app.post('/api/projects/:id/script/director/tasks/:taskId/cancel', async () => ({ status: 'cancelled' }))
+  app.post('/api/projects/:id/script/director/tasks/:taskId/continue', async () => ({ status: 'running' }))
+  app.post('/api/projects/:id/script/director/tasks/:taskId/discard-draft', async () => ({ status: 'running' }))
+  const p = project()
+  try {
+    const successId = 'director-success'
+    directorTask(p, successId, 'succeeded')
+    const success = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/chat/stream`, payload: { task: { id: successId } } })
+    assert.equal(success.statusCode, 200)
+    assert.equal(reconcileOperationCorrelation(`director:${successId}`)!.terminal.state, 'succeeded')
+
+    const failedId = 'director-failed'
+    directorTask(p, failedId, 'failed')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/chat/stream`, payload: { task: { id: failedId } } })
+    assert.equal(reconcileOperationCorrelation(`director:${failedId}`)!.terminal.state, 'failed')
+
+    const noSnapshot = 'director-no-snapshot'
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/chat/stream`, payload: { task: { id: noSnapshot } } })
+    const unknown = reconcileOperationCorrelation(`director:${noSnapshot}`)!
+    assert.equal(unknown.terminal.state, 'unknown')
+    assert.equal(unknown.terminal.business_success, false)
+    assert.ok(unknown.unknown_facts.includes('stream_terminal_unobserved'))
+
+    const cancelId = 'director-cancel'
+    directorTask(p, cancelId, 'running')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tasks/${cancelId}/cancel`, payload: {} })
+    db.prepare("UPDATE script_director_tasks SET status='cancelled',snapshot=? WHERE id=?").run(JSON.stringify({ id: cancelId, project_id: p, status: 'cancelled' }), cancelId)
+    assert.equal(reconcileOperationCorrelation(`director:${cancelId}`)!.terminal.state, 'cancelled')
+
+    const continueId = 'director-continue'
+    const parent = beginBusinessOperation({ id: `director:${continueId}`, projectId: p, domain: 'director', stage: 'director_creation' })!
+    recordOperationOutcome(parent.id, { terminalState: 'failed', observedAt: 10 })
+    directorTask(p, continueId, 'running')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tasks/${continueId}/continue`, payload: {} })
+    assert.equal(reconcileOperationCorrelation(parent.id)!.terminal.state, 'running')
+    db.prepare("UPDATE script_director_tasks SET status='succeeded',snapshot=? WHERE id=?").run(JSON.stringify({ id: continueId, project_id: p, status: 'succeeded' }), continueId)
+    assert.equal(reconcileOperationCorrelation(parent.id)!.terminal.state, 'succeeded')
+
+    const discardId = 'director-discard'
+    const discardParent = beginBusinessOperation({ id: `director:${discardId}`, projectId: p, domain: 'director' })!
+    recordOperationOutcome(discardParent.id, { terminalState: 'running', termination: 'unknown' })
+    directorTask(p, discardId, 'running')
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tasks/${discardId}/discard-draft`, payload: {} })
+    const discard = reconcileOperationCorrelation(discardParent.id)!
+    assert.equal(discard.terminal.state, 'running')
+    assert.equal(discard.terminal.business_success, false)
+  } finally { await app.close() }
+})
+
+test('correlation storage failure cannot change the business response', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  app.post('/api/projects/:id/script/source/analysis', async () => ({ status: 'ready' }))
+  const p = project(), operation = 'storage-failure-operation'
+  db.exec(`CREATE TRIGGER fail_correlation_insert BEFORE INSERT ON operation_correlations
+    WHEN NEW.project_id='${p}' BEGIN SELECT RAISE(ABORT,'injected correlation storage failure'); END`)
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': operation }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(response.json(), { status: 'ready' })
+    assert.equal(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(operation), undefined)
+  } finally { db.exec('DROP TRIGGER fail_correlation_insert'); await app.close() }
 })
