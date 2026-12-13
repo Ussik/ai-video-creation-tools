@@ -812,13 +812,15 @@ export async function analyzeSourceSnapshot(document: Source, modelId: string,
     if (options.explicitResume) resumeSourceDomainRepairs(state)
     const recovery = { rebuilds: state.quality_rebuild_for ? 1 : 0 }
     await runModelWorkflowBudget({ kind: 'source_analysis', scale: { units: sourceWorkPlan(scriptSourcePassages(document.content)).length,
-      inputChars: document.content.length }, steps: state.budget_steps ??= {}, signal, persist, explicitResume: options.explicitResume }, budgetSignal =>
-      withUnrestrictedScriptExecution(() => withSourceAnalysisRecovery(() => processSource(document, state,
-      (_project, _model, prompt, contract, requestSignal) => generate(prompt, contract, requestSignal),
-      persist, budgetSignal, budgets, options.onProgress, proposalReuse, recovery), { signal: budgetSignal,
-      progressFingerprint: () => sourceAnalysisProgressFingerprint(state), diagnosisFingerprint: issue => sourceAnalysisDiagnosisFingerprint(state, issue), onRecovery: ({ message }) => {
-        state.progress = { stage: 'repairing', message }; persist(); options.onProgress?.(structuredClone(state))
-      } })))
+      inputChars: document.content.length }, steps: state.budget_steps ??= {}, signal, persist, explicitResume: options.explicitResume }, budgetSignal => {
+      const work = () => withSourceAnalysisRecovery(() => processSource(document, state,
+        (_project, _model, prompt, contract, requestSignal) => generate(prompt, contract, requestSignal),
+        persist, budgetSignal, budgets, options.onProgress, proposalReuse, recovery), { signal: budgetSignal,
+        progressFingerprint: () => sourceAnalysisProgressFingerprint(state), diagnosisFingerprint: issue => sourceAnalysisDiagnosisFingerprint(state, issue), onRecovery: ({ message }) => {
+          state.progress = { stage: 'repairing', message }; persist(); options.onProgress?.(structuredClone(state))
+        } })
+      return withUnrestrictedScriptExecution(work)
+    })
     persistScriptSourceProposalBase(document, state, configurationHash)
     rememberPreparedSnapshot(cacheKey, state)
     options.onProgress?.(structuredClone(state))
@@ -1210,6 +1212,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         const directoryFailures = silentDirectory?.action === 'retry' ? directoryPageTransportFailures(state, silentPage) : 0
         const directoryAuto = silentDirectory?.action === 'retry' && directoryFailures >= 1 && directoryFailures < 2
         return options.automaticRetries && !stopped && !controller.signal.aborted && state.analysis_mode === 'extract' &&
+          !state.story_work?.tasks.some(task => task.gap_authorization) &&
           (directoryAuto || (!silentDirectory && canAutomaticallyRetrySource(planSourceCheckpointRetry(state, document.content), state.automatic_retry_attempt ?? 0)))
       }
     } finally { scope.close(); releaseClaim(projectId, state.id) }
@@ -1407,6 +1410,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         status: 'queued', completed_chunks: compatiblePrevious?.completed_chunks || 0,
         total_chunks: compatiblePrevious?.total_chunks || 0,
         sections: compatiblePrevious?.sections || [], error: null, failure: undefined, updated_at: now() }
+    delete state.execution_scope
     state.analysis_generation = analysisGeneration
     if (selection) state.text_generation_options = selection
     else delete state.text_generation_options

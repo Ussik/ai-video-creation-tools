@@ -202,6 +202,9 @@ export type ScriptSourceAnalysis = {
         section_ids: number[]; identity_evidence: { section_id: number; quote: string } }> }; diagnostics?: string } }
   /** Prior compatible execution whose exact completed short-story response may be adopted once. */
   story_response_run_ids?: string[]
+  /** Bounded, redacted recovery audit that survives a successful publish. */
+  story_recovery_audit?: Array<{ task_key: string; gaps: string[]; retained_count: number; failure_code?: string; failure_message?: string;
+    evidence: Array<{ round?: number; code?: string; message?: string; raw_length?: number; raw_hash?: string }> }>
   /** Public description of results that an explicit retry can actually reuse. */
   resume?: { available: boolean; message: string; blocked?: boolean; action?: 'continue' | 'revalidate' | 'reconcile_request' | 'blocked';
     next?: { phase: 'quality_repair' | 'quality_review'; response: 'not_started' | 'saved_response' | 'unknown_response'; model_required: boolean } }
@@ -236,7 +239,7 @@ export type ScriptSourceAnalysis = {
       /** Redacted retry history; never includes raw model bytes. */
       retries?: Array<{ label: string; message: string; code?: string }>
       /** Token bound to the exact blocked state and the next confirmation round. */
-      confirmation?: { token: string; round: number } }
+      confirmation?: { token: string; round: number; attempted?: boolean } }
     execution?: 'running' | 'failed' | 'blocked'; failure_code?: string }> }
   local_validation?: { checked_at: string; reused_tasks: number; model_required: boolean; summary: string }
   pipeline_version?: number

@@ -154,7 +154,8 @@ export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTa
     list_items: task.list_progress?.items || null, cursor: task.list_progress?.cursor ?? null,
     retries: (task.retry_history || []).map(item => [item.code, item.message, item.candidate?.input_hash]),
   }
-  return { token: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), round: evidence.next_round }
+  return { token: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), round: evidence.next_round,
+    attempted: !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt }
 }
 
 /** Derive the public truncation summary from the checkpoint that actually
@@ -183,8 +184,11 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
     : overview ? { min: task.overview_progress ? Math.max(1, gaps.length) : 1,
       max: task.overview_progress ? Math.max(1, gaps.length) : 4 }
       : sectionIds ? { min: remaining.length ? 1 : 0, max: remaining.length * 2 } : undefined
-  const requestBudget = state.execution_scope === 'restricted-step' || !state.execution_scope && state.analysis_mode !== 'extract'
-    ? maxModelStepAttempts : Infinity
+  // A confirmed gap round in real extraction becomes the full analysis flow,
+  // so display that next scope now instead of the synthetic restricted view.
+  const requestBudget = recovery === 'confirm' && state.analysis_mode === 'extract' ? Infinity
+    : state.execution_scope === 'restricted-step' || !state.execution_scope && state.analysis_mode !== 'extract'
+      ? maxModelStepAttempts : Infinity
   const expected_requests = recovery === 'blocked' ? { min: 0, max: 0 } : planned ? {
     min: Math.min(planned.min, requestBudget), max: Math.min(planned.max, requestBudget),
   } : undefined

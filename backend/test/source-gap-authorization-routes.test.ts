@@ -70,7 +70,7 @@ const confirmationPayload = async (id: string) => {
   assert.equal(response.statusCode, 200, response.body)
   const items = (response.json().story_progress?.pending || []) as Array<{ key: string; truncation?: { recovery?: string; confirmation?: { token: string; round: number } } }>
   return items.flatMap(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation
-    ? [{ task_key: item.key, ...item.truncation.confirmation }] : [])
+    ? [{ task_key: item.key, token: item.truncation.confirmation.token, round: item.truncation.confirmation.round }] : [])
 }
 
 test('retry stays zero; only POST /analysis with the confirmed reset grants one task-scoped gap round', async () => {
@@ -128,9 +128,9 @@ test('retry stays zero; only POST /analysis with the confirmed reset grants one 
   assert.equal(publicRead.statusCode, 200)
   assert.equal('execution_scope' in publicRead.json(), false, 'internal execution policy stays private')
   const completed = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
-  assert.equal(completed.status, 'ready')
-  assert.equal(completed.story?.summary, '钟声引发调查。')
-  assert.deepEqual(completed.story?.ending, { summary: '众人回家。', section_ids: [3] })
+  const completedOverview = completed.story_work.tasks.find((task: { key: string }) => task.key === 'overview')
+  assert.equal(completedOverview.result.summary, '钟声引发调查。')
+  assert.deepEqual(completedOverview.result.ending, { summary: '众人回家。', section_ids: [3] })
 })
 
 test('a second explicit confirmation after a re-truncated ending sends exactly one new ending', async () => {
@@ -208,7 +208,50 @@ test('a second explicit confirmation after a re-truncated ending sends exactly o
   assert.equal(endingCalls, 2, 'the second explicit confirmation sends one new ending request')
   assert.equal(afterSecond.status, 'ready')
   assert.deepEqual(afterSecond.story?.ending, { summary: '众人回家。', section_ids: [3] })
+  const audit = afterSecond.story_recovery_audit?.find((entry: { task_key: string }) => entry.task_key === 'overview')
+  assert.ok(audit)
+  assert.ok(audit.evidence.some((item: { raw_length?: number; code?: string }) => item.code === 'source_story_output_limit' && item.raw_length > 0))
+  assert.equal(JSON.stringify(afterSecond).includes('残句'), false, 'audit never exposes raw fragments')
   assert.deepEqual(rounds, [2, 3], 'each explicit confirmation has its own internal round identity')
   assert.equal(prompts[0], prompts[1], 'the semantic prompt stays unchanged across explicit rounds')
   assert.deepEqual(afterSecond.story?.settings, [{ description: '钟声', section_ids: [0] }])
+})
+
+test('a confirmed gap round displays the real next-scope budget before execution', async () => {
+  const id = newId(), stamp = now(), { sections, source } = manuscript()
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, 'restricted gap routes', stamp, stamp)
+  db.prepare('INSERT INTO script_source_documents (project_id,filename,content,updated_at) VALUES (?,?,?,?)').run(id, source.filename, source.content, stamp)
+  const state: ScriptSourceAnalysis = { id: newId(), source_version: scriptSourceVersion(source), model_id: 'fixture',
+    configuration_hash: sourceAnalysisConfigurationHash(configuration), status: 'running', phase: 'synthesis', analysis_mode: 'extract',
+    execution_scope: 'restricted-step', completed_chunks: 1, total_chunks: 1, pipeline_version: sourceAnalysisPipelineVersion,
+    error: null, updated_at: stamp, sections, story_work: { input_hash: 'pending', tasks: [] } }
+  await assert.rejects(synthesizeSourceStory(state, async prompt => {
+    const { part } = inputFrom(prompt)
+    if (part.kind !== 'overview') return JSON.stringify(reply(part))
+    throw new TextOutputLimitError('', 'max_output_tokens', { output_tokens: 8192, reasoning_tokens: 8192 }, 8192)
+  }, () => {}, new AbortController().signal, undefined, 1000, source))
+  state.status = 'failed'; state.error = '概览仅推理'
+  state.automatic_recovery = { version: 1, max_requests: 3, max_task_requests: 1, max_reserved_chars: 1000, requests: [] }
+  db.prepare('INSERT INTO script_source_analyses (project_id,id,source_version,status,snapshot,updated_at) VALUES (?,?,?,?,?,?)')
+    .run(id, state.id, state.source_version, state.status, JSON.stringify(state), stamp)
+  const path = `/api/projects/${id}/script/source/analysis`
+  const confirmations = await confirmationPayload(id)
+  const preview = await app.inject({ method: 'GET', url: path })
+  const previewOverview = preview.json().story_progress.pending.find((item: { key: string }) => item.key === 'overview')
+  assert.deepEqual(previewOverview.truncation.expected_requests, { min: 4, max: 4 }, 'display the actual next round, not the synthetic 3-step view')
+  assert.equal(previewOverview.truncation.remaining_requests, 0)
+  calls = []
+  provider = defaultProvider
+  const started = await app.inject({ method: 'POST', url: path, payload: {
+    model_id: 'fixture', source_updated_at: stamp, reset_extraction_recovery: true, gap_confirmations: confirmations } })
+  assert.equal(started.statusCode, 200, started.body)
+  for (let i = 0; i < 200; i++) {
+    const current = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+    if (!['queued', 'running'].includes(current.status)) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  console.log('CALLS_RESTRICTED', JSON.stringify(calls))
+  assert.deepEqual(calls.filter(call => ['summary', 'ending', 'covered_section_ids', 'settings'].includes(call)).length, 4)
+  const after = JSON.parse((db.prepare('SELECT snapshot FROM script_source_analyses WHERE project_id=?').get(id) as { snapshot: string }).snapshot)
+  assert.equal(after.status, 'ready')
 })

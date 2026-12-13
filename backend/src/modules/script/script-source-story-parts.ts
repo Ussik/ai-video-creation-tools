@@ -1627,6 +1627,20 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     threads: results.flatMap((result, index) => tasks[index]!.kind === 'threads' ? (result as z.infer<typeof threadsSchema>).threads : []) }))
   signal.throwIfAborted()
   state.story = story
+  const recoveryAudit = (state.story_work?.tasks || []).flatMap(task => {
+    const evidence = (task.retry_history || []).map(item => {
+      const raw = item.candidate?.raw
+      return { ...(item.code ? { code: item.code } : {}),
+        ...(item.message ? { message: item.message.slice(0, 300) } : {}),
+        ...(typeof raw === 'string' ? { raw_length: raw.length, raw_hash: createHash('sha256').update(raw).digest('hex') } : {}) }
+    })
+    if (!evidence.length && !task.failure) return []
+    return [{ task_key: task.key, gaps: task.overview_progress?.gaps || [], retained_count:
+      task.list_progress?.items.length ?? Object.keys(task.overview_progress?.retained || {}).length,
+      ...(task.failure?.code ? { failure_code: task.failure.code } : {}),
+      ...(task.failure?.message ? { failure_message: task.failure.message.slice(0, 300) } : {}), evidence }]
+  }).slice(-32)
+  if (recoveryAudit.length) state.story_recovery_audit = [...(state.story_recovery_audit || []), ...recoveryAudit].slice(-64)
   delete state.story_work
   persist()
   return story

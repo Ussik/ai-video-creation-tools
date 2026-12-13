@@ -210,6 +210,13 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
       : needsModelConfirmation ? () => setConfirmingGeneration(true) : () => onStart()
   const actionUnavailable = !act || unavailable && !resumeBlocked && !semanticStop && !reconcile && resume.action !== 'revalidate'
   const saved = analysis?.story_progress
+  const confirmable = (saved?.pending || []).filter(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation)
+    .sort((left, right) => Number(left.truncation?.confirmation?.attempted) - Number(right.truncation?.confirmation?.attempted))
+  const confirmBatch = confirmable.slice(0, 32)
+  const deferredConfirm = confirmable.slice(32)
+  const localRecoverable = (saved?.pending || []).filter(item => item.status === 'saved_response' ||
+    item.status === 'truncated' && item.truncation?.recovery === 'available')
+  const stillBlocked = (saved?.pending || []).filter(item => item.status === 'unknown_response' || item.truncation?.recovery === 'blocked')
   const unknownBatch = responseUnknown ? saved?.pending.find(item => item.status === 'unknown_response') : undefined
   const failedBatch = onRetry && interrupted ? unknownBatch || saved?.pending.find(item => item.execution === 'failed') : undefined
   const failureReason = onRetry && responseUnknown
@@ -244,6 +251,17 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
           {saved && <p className="sd-analysis-detail-hint">{extractionOnly ? '计数为当前已展开的整合任务，已保存成果会复用。' : '计数范围仅为当前已展开的全剧整合子任务；后续仍可能展开人物归并，且独立质量核对另行进行。'}</p>}
 
         </section>
+        {!!analysis.story_recovery_audit?.length && <section className="sd-analysis-detail-group" aria-label="恢复审计">
+          <h4>恢复审计</h4>
+          <List size="xs" spacing={2}>
+            {analysis.story_recovery_audit.slice(-8).map((entry, index) => <List.Item key={`${entry.task_key}:${index}`}>
+              <strong>{entry.task_key}</strong>：已保留 {entry.retained_count} 项{entry.gaps.length ? `，待补${entry.gaps.join('、')}` : ''}
+              {entry.failure_code ? `；${entry.failure_code}` : ''}
+              {entry.evidence.length ? `；${entry.evidence.map(item => `${item.code || '记录'}${item.raw_length !== undefined ? `（保留片段 ${item.raw_length} 字）` : ''}`).join('；')}` : ''}
+            </List.Item>)}
+          </List>
+          <p className="sd-analysis-detail-hint">审计只保留失败/重试元数据和片段长度，不展示原文，也不进入模型或追踪。</p>
+        </section>}
         {!!saved?.pending.length && <section className="sd-analysis-detail-group" aria-label="待处理任务">
           <h4>待处理任务</h4>
           {pendingTasks.map((item, index) => <div className="sd-analysis-task-detail" key={item.key}>
@@ -366,12 +384,21 @@ export function ScriptSourceAnalysisStatus({ source, extractionOnly = false, sho
         <SourceAnalysisField label="已保存">{analysis.story_progress.completed}/{analysis.story_progress.total} 项</SourceAnalysisField>
         <SourceAnalysisField label="待处理">{analysis.story_progress.pending.length} 项</SourceAnalysisField>
       </WorkspaceDisclosure>}
+      {canContinueBlocked && <div className="sd-analysis-detail-group" aria-label="本次确认范围">
+        <h4>本次确认范围</h4>
+        {!!localRecoverable.length && <p>本地可恢复：{localRecoverable.map(item => item.label).join('、')}</p>}
+        {!!confirmBatch.length && <p>需要模型新请求：{confirmBatch.map(item => `${item.label}${item.truncation?.gaps.length ? `（补${item.truncation.gaps.join('、')}）` : ''}，预计 ${item.truncation?.expected_requests?.min === item.truncation?.expected_requests?.max
+          ? item.truncation?.expected_requests?.min : `${item.truncation?.expected_requests?.min}–${item.truncation?.expected_requests?.max}`} 次${item.truncation?.remaining_requests ? `，余 ${item.truncation.remaining_requests} 次需下次确认` : ''}`).join('；')}</p>}
+        {!!deferredConfirm.length && <p>本批后仍待确认：{deferredConfirm.length} 项（刷新后可确认下一批，不会自动继续）。</p>}
+        {!!stillBlocked.length && <p>仍待核实或受阻：{stillBlocked.map(item => item.label).join('、')}（不自动重发）。</p>}
+        <p>本批只授权以上 {confirmBatch.length} 项缺口，最多 32 项；取消不会新增调用。</p>
+      </div>}
       <div className="sd-source-dialog-actions">
         <Button variant="default" onClick={() => setConfirmingBlockedContinuation(false)}>暂不继续</Button>
         <Button disabled={starting || unavailable || !(canContinueBlocked || canRetry || retryNeedsConfirmedStart)} onClick={() => {
           setConfirmingBlockedContinuation(false)
-          const gap_confirmations = (saved?.pending || []).flatMap(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation
-            ? [{ task_key: item.key, ...item.truncation.confirmation }] : [])
+          const gap_confirmations = confirmBatch.flatMap(item => item.truncation?.confirmation
+            ? [{ task_key: item.key, token: item.truncation.confirmation.token, round: item.truncation.confirmation.round }] : [])
           onStart({ reset_extraction_recovery: true, ...(gap_confirmations.length ? { gap_confirmations } : {}),
             ...(canRetry ? { retry_analysis_id: analysis!.id } : {}) })
         }}>确认并继续</Button>
