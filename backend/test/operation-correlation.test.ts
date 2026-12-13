@@ -15,11 +15,13 @@ const {
   registerOperationCorrelation, resolveOperationCorrelation,
 } = await import('../src/modules/observability/operation-correlation.js')
 const { registerAiOperations } = await import('../src/modules/generation/ai-operations.js')
+const { initSourceAnalysisTaskLedger } = await import('../src/modules/script/source-analysis-task-ledger.js')
 const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
 const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
 const { createLangfuseTracer, readLangfuseConfig } = await import('../src/infrastructure/observability/langfuse-tracing.js')
 initDb()
 initModelRequestObservation()
+initSourceAnalysisTaskLedger()
 after(async () => { db.close(); await rm(dataDir, { recursive: true, force: true }) })
 
 function project(name = '关联项目') {
@@ -455,4 +457,95 @@ test('read-only context and lookup 200 responses do not create a business operat
     }
     assert.equal(listOperationCorrelations(p).length, 0)
   } finally { await app.close() }
+})
+
+test('storyboard plan, a different commit request id and canvas handoff are linked only by exact stable keys', async () => {
+  const app = Fastify(); registerOperationCorrelation(app)
+  const planId = 'storyboard-plan-linked', signature = 'a'.repeat(64), otherSignature = 'b'.repeat(64)
+  app.post('/api/projects/:id/script/storyboard/tasks', async () => ({ id: planId, status: 'succeeded', result: { signature } }))
+  app.post('/api/projects/:id/script/storyboard/commit', async () => ({ shots: [{ id: 'shot-linked' }], design_id: 'design-linked' }))
+  app.post('/api/projects/:id/script/storyboard/canvas', async () => ({ shots: [{ id: 'shot-linked' }], design_id: 'design-linked' }))
+  const p = project()
+  try {
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/tasks`, payload: { request_id: planId } })
+    const commit = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/commit`, payload: { request_id: 'commit-request-linked', signature } })
+    assert.equal(commit.statusCode, 200)
+    const commitView = reconcileOperationCorrelation('storyboard:commit-request-linked')!
+    assert.ok(commitView.links.some(link => link.kind === 'storyboard_commit_plan' && link.to_id === `storyboard:${planId}`))
+    const canvas = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/canvas`, payload: { design_id: 'design-linked', shot_ids: ['shot-linked'] } })
+    assert.equal(canvas.statusCode, 200)
+    const canvasRows = listOperationCorrelations(p).filter(item => item.domain === 'storyboard' && item.id !== `storyboard:${planId}` && item.id !== 'storyboard:commit-request-linked')
+    const handoff = canvasRows.find(item => item.links.some(link => link.kind === 'canvas_handoff_commit'))!
+    assert.ok(handoff)
+    assert.ok(handoff.links.some(link => link.kind === 'canvas_handoff_commit' && link.to_id === 'storyboard:commit-request-linked'))
+    await app.inject({ method: 'POST', url: `/api/projects/${p}/script/storyboard/commit`, payload: { request_id: 'other-commit', signature: otherSignature } })
+    const other = reconcileOperationCorrelation('storyboard:other-commit')!
+    assert.equal(other.links.some(link => link.kind === 'storyboard_commit_plan'), false)
+  } finally { await app.close() }
+})
+
+
+test('source counts use the task ledger as one authority and expose missing dispatch explicitly', () => {
+  const p = project(), runId = 'source-count-run', stamp = now()
+  db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run('source-revision-count', p, '{}', '正文', 'a'.repeat(64), 'v1', '{}', '{}', stamp)
+  db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'failed','{}',?,?)`).run(runId, p, 'source-revision-count', '{}', 'cfg', 'v1', 'prompt-v1', 'schema-v1', 'validator-v1', stamp, stamp)
+  db.prepare(`INSERT INTO analysis_tasks (id,run_id,task_key,kind,input,input_hash,dependencies,budget,priority,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,'source',?,'hash','[]','{}',0,'failed','{}',?,?)`).run('source-count-task', runId, 'story:1', '{}', stamp, stamp)
+  for (let index = 0; index < 7; index++) db.prepare(`INSERT INTO model_attempts (id,task_id,attempt_no,normalized_input,normalized_input_hash,model_id,contract_version,provider_request_id,status,trace_context,created_at,updated_at)
+    VALUES (?,?,?,? ,?,'model','contract-v1',?,?,?,?,?)`).run(`source-count-attempt-${index}`, 'source-count-task', index + 1, '{}', `hash-${index}`,
+      index === 0 ? 'provider-request-1' : null, index === 0 ? 'completed' : 'prepared', '{}', stamp, stamp)
+  const root = beginBusinessOperation({ id: 'source-count-root', projectId: p, domain: 'source' })!
+  linkOperationAlias(root.id, `source:${runId}`)
+  recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
+  recordOperationDispatch(root.id, { requestId: 'source-correlated-request' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.model.attempt_count, 7)
+  assert.equal(view.model.dispatch_count, 1)
+  assert.equal(view.model.unknown_dispatch_count, 6)
+  assert.equal(view.model.auxiliary_dispatch_count, 0)
+  assert.equal(view.model.model_success_count, 1)
+  assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
+  assert.equal(view.terminal.state, 'failed')
+  assert.equal(view.terminal.business_success, false)
+})
+
+test('an authoritative source success is persisted before a not-dispatched retry rejection and survives restart', async () => {
+  const app = Fastify(); registerOperationCorrelation(app); registerAiOperations(app)
+  app.post('/api/projects/:id/script/source/analysis', async () => ({ status: 'running' }))
+  const p = project(), stamp = now(), runId = 'retry-source-run'
+  try {
+    const first = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'retry-source-operation' }, payload: { model_id: 'model-a' } })
+    assert.equal(first.statusCode, 200)
+    db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run('retry-source-revision', p, '{}', '正文', 'b'.repeat(64), 'v1', '{}', '{}', stamp)
+    db.prepare(`INSERT INTO analysis_runs (id,project_id,source_revision_id,config,config_hash,parser_version,prompt_version,schema_version,validator_version,status,trace_context,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'ready','{}',?,?)`).run(runId, p, 'retry-source-revision', '{}', 'cfg', 'v1', 'prompt-v1', 'schema-v1', 'validator-v1', stamp, stamp)
+    linkOperationAlias('retry-source-operation', `source:${runId}`)
+    assert.equal(db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get('retry-source-operation')?.terminal_state, 'running')
+    const retry = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'retry-source-operation' }, payload: { model_id: 'model-b' } })
+    assert.equal(retry.statusCode, 409)
+    assert.equal(retry.json().code, 'ai_operation_conflict')
+    const view = reconcileOperationCorrelation('retry-source-operation')!
+    assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
+    assert.ok(view.unknown_facts.includes('request_rejected'))
+    assert.ok(view.unknown_facts.includes('ai_operation_conflict'))
+    assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get('retry-source-operation') as { terminal_state: string }).terminal_state, 'succeeded')
+    db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'retry-source-operation')
+    assert.equal(reconcileOperationCorrelation('retry-source-operation')!.terminal.state, 'succeeded')
+  } finally { await app.close() }
+})
+
+test('a current 200 running receipt is accepted after an older failure, while a genuinely late running receipt stays ignored', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'running-receipt-root', projectId: p, domain: 'storyboard' })!
+  recordOperationOutcome(root.id, { terminalState: 'failed', observedAt: 100 })
+  recordOperationOutcome(root.id, { terminalState: 'running', observedAt: 200 })
+  let view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'running'); assert.equal(view.unknown_facts.includes('late_terminal_ignored'), false)
+  recordOperationOutcome(root.id, { terminalState: 'succeeded', observedAt: 300 })
+  recordOperationOutcome(root.id, { terminalState: 'running', observedAt: 250 })
+  view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'succeeded')
+  assert.ok(view.unknown_facts.includes('late_terminal_ignored'))
 })

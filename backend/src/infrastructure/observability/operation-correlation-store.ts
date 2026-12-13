@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { all, db, now, one } from '../../infrastructure/database/db.js'
 import {
   mergeOperationFacts, operationConfirmationStates, operationDeliveries, operationEnvironment, operationEnvironments,
@@ -107,6 +107,15 @@ export function initOperationCorrelation() {
     facts TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     PRIMARY KEY(correlation_id,request_id));
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_attempts_request ON operation_correlation_attempts(request_id);
+    CREATE TABLE IF NOT EXISTS operation_correlation_keys (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, key_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(project_id,kind,key_hash,correlation_id));
+    CREATE INDEX IF NOT EXISTS idx_operation_correlation_keys_lookup ON operation_correlation_keys(project_id,kind,key_hash);
+    CREATE TABLE IF NOT EXISTS operation_correlation_links (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, from_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE,
+    to_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, kind TEXT NOT NULL, key_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL, PRIMARY KEY(from_id,to_id,kind,key_hash));
+    CREATE INDEX IF NOT EXISTS idx_operation_correlation_links_target ON operation_correlation_links(project_id,to_id,kind);
     CREATE TABLE IF NOT EXISTS operation_correlation_aliases (
     alias TEXT PRIMARY KEY, correlation_id TEXT NOT NULL REFERENCES operation_correlations(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlation_aliases_target ON operation_correlation_aliases(correlation_id);`)
@@ -308,10 +317,12 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   const changed = requested !== resolved.terminal_state
   const knownCurrent = !['running', 'unknown'].includes(resolved.terminal_state)
   const allowChange = input.allowTerminalChange === true || forcedFailure
-  const runningRegression = requested === 'running' && (resolved.terminal_state === 'succeeded' || !allowChange)
+  const runningRegression = requested === 'running' && (resolved.terminal_state === 'succeeded'
+    || knownCurrent && observedAt < resolved.terminal_at)
   // A late response for an older attempt cannot replace a newer known result.
   // An explicit recovery action may replace an older terminal with newer proof.
-  const replace = !runningRegression && (!changed || !knownCurrent || allowChange && observedAt >= resolved.terminal_at)
+  const newerRunning = requested === 'running' && !runningRegression && observedAt >= resolved.terminal_at
+  const replace = !runningRegression && (!changed || !knownCurrent || newerRunning || allowChange && observedAt >= resolved.terminal_at)
   const terminal = replace ? requested : resolved.terminal_state
   const termination = replace ? requestedTermination : resolved.termination
   const terminalAt = replace && changed ? observedAt : resolved.terminal_at
@@ -334,7 +345,8 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
     if (parent) {
       const parentKnown = !['running', 'unknown'].includes(parent.terminal_state)
       const parentSame = parent.terminal_state === terminal
-      const parentReplace = !(terminal === 'running' && (parent.terminal_state === 'succeeded' || !allowChange)) && (!parentKnown || parentSame
+      const parentReplace = !(terminal === 'running' && (parent.terminal_state === 'succeeded'
+        || parentKnown && observedAt < parent.terminal_at)) && (!parentKnown || parentSame
         || allowChange && observedAt >= parent.terminal_at
         || ['failed', 'cancelled'].includes(terminal) && !['succeeded', 'failed', 'cancelled'].includes(parent.terminal_state))
       if (parentReplace) {
@@ -389,6 +401,37 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
     }
     db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)').run(alias, target.id, stamp)
   })()
+}
+
+const linkKinds = new Set(['storyboard_plan', 'storyboard_commit_plan', 'canvas_handoff_commit'])
+export function recordOperationKey(correlationId: string | undefined, kind: string, key: string): void {
+  initOperationCorrelation()
+  if (!tablesAvailable) return
+  const target = correlationId ? resolveOperationCorrelation(correlationId) : undefined
+  if (!target || !linkKinds.has(kind) || !key) return
+  const keyHash = createHash('sha256').update(key).digest('hex')
+  db.prepare('INSERT OR IGNORE INTO operation_correlation_keys(project_id,correlation_id,kind,key_hash,created_at) VALUES(?,?,?,?,?)')
+    .run(target.project_id, target.id, kind, keyHash, now())
+}
+export function recordOperationLink(fromId: string | undefined, toId: string | undefined, kind: string, key: string): void {
+  initOperationCorrelation()
+  if (!tablesAvailable) return
+  const from = fromId ? resolveOperationCorrelation(fromId) : undefined, to = toId ? resolveOperationCorrelation(toId) : undefined
+  if (!from || !to || from.id === to.id || from.project_id !== to.project_id || !linkKinds.has(kind) || !key) return
+  const keyHash = createHash('sha256').update(key).digest('hex')
+  db.prepare('INSERT OR IGNORE INTO operation_correlation_links(project_id,from_id,to_id,kind,key_hash,created_at) VALUES(?,?,?,?,?,?)')
+    .run(from.project_id, from.id, to.id, kind, keyHash, now())
+}
+export function operationCorrelationsByKey(projectId: string, kind: string, key: string): string[] {
+  initOperationCorrelation()
+  if (!tablesAvailable || !linkKinds.has(kind) || !key) return []
+  const keyHash = createHash('sha256').update(key).digest('hex')
+  return all<{ correlation_id: string }>('SELECT correlation_id FROM operation_correlation_keys WHERE project_id=? AND kind=? AND key_hash=?', projectId, kind, keyHash).map(item => item.correlation_id)
+}
+export function operationCorrelationLinks(correlationId: string): Array<{ kind: string; key_hash: string; from_id: string; to_id: string }> {
+  initOperationCorrelation()
+  if (!tablesAvailable) return []
+  return all<{ kind: string; key_hash: string; from_id: string; to_id: string }>('SELECT kind,key_hash,from_id,to_id FROM operation_correlation_links WHERE from_id=? OR to_id=? ORDER BY created_at,rowid', correlationId, correlationId)
 }
 
 /** Known model-task prefixes describe durable work whose HTTP acceptance is
