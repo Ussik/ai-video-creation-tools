@@ -328,13 +328,17 @@ test('an explicit round redoes a failed ending field with a new identity', async
   const held = '{"summary":"钟声引发调查。","covered_section_ids":[0,1,2,3],"settings":[{"description":"钟声","section_ids":[0]}],"ending":{"summary":"残句'
   for (const kind of ['truncated', 'invalid'] as const) {
     const { state, source } = manuscript(4)
-    let endingCalls = 0, field = ''
+    let endingCalls = 0
+    const rounds: string[][] = []
     const generate = async (prompt: string) => {
       const { part } = inputFrom(prompt)
       if (part.kind !== 'overview') return JSON.stringify(reply(part))
       const targeted = /仅返回 (\w+)/.exec(prompt)?.[1]
-      if (!targeted) throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
-      field = targeted
+      if (!targeted) {
+        rounds.push([])
+        throw new TextOutputLimitError(held, 'max_output_tokens', { output_tokens: 8192 }, 8192)
+      }
+      rounds.at(-1)!.push(targeted)
       if (targeted === 'ending') {
         endingCalls++
         if (endingCalls === 1) {
@@ -349,16 +353,22 @@ test('an explicit round redoes a failed ending field with a new identity', async
     }
     await assert.rejects(synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source))
     assert.equal(endingCalls, 1, kind)
+    assert.deepEqual(rounds, [['ending']], `${kind}: only the missing column is bought`)
     const task = overviewTask(state)
     assert.deepEqual(task.overview_progress?.gaps, ['结局'], kind)
     assert.equal(task.overview_progress?.stopped, true, kind)
+    const retainedBefore = structuredClone(task.overview_progress?.retained)
     state.story_retry_by_task = true
     state.automatic_recovery_round = 1
     task.gap_authorization = { round: 1, gaps: ['结局'] }
+    rounds.push([])
     const story = await synthesizeSourceStory(state, generate, () => {}, signal(), undefined, 1000, source)
     assert.equal(endingCalls, 2, `${kind}: a new identity actually reaches the provider`)
-    assert.equal(field, 'ending')
+    assert.deepEqual(rounds, [['ending'], ['ending']], `${kind}: the retry redoes only ending`)
+    assert.deepEqual(task.overview_progress?.retained, { ...retainedBefore, ending: { summary: '众人回家。', section_ids: [3] } }, kind)
     assert.deepEqual(story.ending, { summary: '众人回家。', section_ids: [3] }, kind)
+    assert.equal(story.summary, '钟声引发调查。', kind)
+    assert.deepEqual(story.settings?.map(item => item.description), ['钟声'], kind)
     assert.ok(task.retry_history?.some(item => item.message?.includes('新开请求')), kind)
   }
 })
