@@ -144,3 +144,31 @@ export function workflowReplayCoverage(shots: ReadonlyArray<{ id: string; source
     }
   })
 }
+
+type InjectApp = { inject(options: { method: string; url: string; headers?: Record<string, string>; payload?: unknown }): Promise<{ statusCode: number; body: string; json(): any }> }
+
+/** Shared multipart upload used by both the in-process and separate-process tests. */
+export async function uploadWorkflowReplaySource(app: InjectApp, projectId: string, content: string, modelId?: string) {
+  const boundary = `workflow-replay-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const response = await app.inject({ method: 'POST', url: `/api/projects/${projectId}/script/source${modelId ? `?model_id=${modelId}` : ''}`,
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    payload: Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="replay.txt"\r\nContent-Type: text/plain\r\n\r\n${content}\r\n--${boundary}--\r\n`) })
+  if (response.statusCode !== 200) throw new Error(`upload failed: ${response.statusCode} ${response.body}`)
+  return response.json()
+}
+
+/** Poll only the public source snapshot; the caller decides which terminal state is expected. */
+export async function waitForWorkflowReplayAnalysis(app: InjectApp, projectId: string) {
+  let document = await app.inject({ method: 'GET', url: `/api/projects/${projectId}/script/source` }).then(response => {
+    if (response.statusCode !== 200) throw new Error(`source read failed: ${response.statusCode} ${response.body}`)
+    return response.json()
+  })
+  for (let attempt = 0; attempt < 300 && document.analysis && !['ready', 'failed', 'paused'].includes(document.analysis.status); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    document = await app.inject({ method: 'GET', url: `/api/projects/${projectId}/script/source` }).then(response => {
+      if (response.statusCode !== 200) throw new Error(`source read failed: ${response.statusCode} ${response.body}`)
+      return response.json()
+    })
+  }
+  return document
+}

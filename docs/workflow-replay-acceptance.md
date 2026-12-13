@@ -1,7 +1,7 @@
 # 剧本冻结到画布的离线验收基线
 
 > 固定基线：main `7a9d735257e7fb1faa35e25406d67ff8564fd01b`。
-> 本次返修起点：PR 分支 `Ussik/workflow-replay` `32f2cf34c891bb36c925ba86004f0a071df43308`。
+> 本次返修起点：PR 分支 `Ussik/workflow-replay` `580214c9ddf4c4fbe05c784d9a884ac13d854515`（原验收首提交 `32f2cf3`）。
 > 验收 PR：<https://github.com/Ussik/ai-video-creation-tools/pull/27>。
 > 本记录只使用隔离临时数据库、合成原稿和模拟文本供应商；不代表真实模型质量、时延、费用、真实媒体生成或真实画布节点写入。
 
@@ -13,6 +13,8 @@ npm run build:shared
 
 # 默认测试：只断言已确认的正确行为，不锁定错误行为
 node --import tsx --test backend/test/workflow-offline-acceptance.test.ts
+# 独立进程复用同一临时库，验证未知请求不会新增派发
+node --import tsx --test backend/test/workflow-offline-restart-process.test.ts
 
 # 单次运行全部对照场景；report 模式总退出 0，strict 模式遇到偏差非零退出
 node --import tsx scripts/workflow-replay-gaps.mjs
@@ -32,7 +34,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 ## 冻结样例与真值
 
-夹具：`backend/test/fixtures/workflow-replay.ts`；贯通测试：`backend/test/workflow-offline-acceptance.test.ts`；对照脚本：`scripts/workflow-replay-gaps.mjs`。
+夹具：`backend/test/fixtures/workflow-replay.ts`；贯通测试：`backend/test/workflow-offline-acceptance.test.ts`；独立进程测试：`backend/test/workflow-offline-restart-process.test.ts`；子进程入口：`scripts/workflow-replay-restart-child.mjs`；对照脚本：`scripts/workflow-replay-gaps.mjs`。
 
 合成稿为两集三场：第 1 集两场、第 2 集一场，含两名人物、对白与明确集标题。固定观测值：
 
@@ -52,26 +54,28 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 | 场景 | 基线现况 | 证据 |
 | --- | --- | --- |
-| 合法小稿贯通 | 10/10 新测试通过 | 新贯通测试 |
+| 合法小稿贯通 | 11/11 新测试通过（acceptance 10 + 独立进程 1） | 新贯通测试、独立进程测试 |
 | 分析任务并发与依赖 | 按集合和数量校验；统一稿早于目录，目录早于全剧任务 | 新贯通测试 |
 | 阶段文档实际存在 | 19 份逐项核对标题、正文、状态；模型阶段不再落入“人物”默认分支 | 新贯通测试 |
 | 长稿跨段 / 同名人物 | 既有专门用例通过 | 既有测试 |
 | 已结算截断 | 已保存截断正文再次进入时提交合法条目，不重复购买 | 既有测试 |
-| 真实未知 | 重启后仍保留：快照 `failed`、请求 `dispatched/unknown`、尝试 `settled/unknown`、分析任务未完成；再次操作 409，实际派发仍为 1 | 新贯通测试 |
+| 真实未知 | 同进程重建和独立进程复用同库都保留：快照 `failed`、请求 `dispatched/unknown`、尝试 `settled/unknown`、任务未完成；再次操作 409，独立进程派发 0、总派发仍为 1 | 新贯通测试、独立进程测试 |
 | 人物漏关系 / 九栏缺一 | 阶段契约拒绝并指出缺失项 | 新契约用例 |
 | 新场空 ID | 缺失 ID 的场次新建，原场次 ID 保留 | 新场景用例 |
 | 中间坏场 | 整次提交回滚，已有场次内容不变 | 新场景用例 |
-| 过期确认 / 旧页面 | 旧签名 409，未写镜头或画布缓存 | 新分镜、画布用例 |
+| 过期确认 / 旧页面 | 旧签名 409，业务码为 `ai_source_conflict` 或目标码，写前写后快照与派发数不变 | 新分镜、画布用例与对照脚本 |
 | 并发编辑 | 旧页面确认期间编辑场次后提交被拒绝，零镜头写入 | 新分镜用例 |
 | 重复提交 | 相同 `request_id` 经屏障并发提交，一次写入、一次回执重放，镜头不重复 | 新分镜用例 |
-| 明确删除 | 删除场次后旧确认 422，无画布缓存；旧镜头不挂到其他场次 | 新分镜、画布用例 |
-| 选两场只回一场 | 旧两场签名提交单场子集 409，不静默丢场；原两场候选与签名保留在报告中 | 新测试与对照脚本 |
-| 用户真正发起单场新请求 | 用单场重算签名可正常写入 2 镜，另一场无镜头 | 对照脚本 |
+| 明确删除 | 删除场次后旧确认 422，业务码/说明明确“不属于当前项目”；无画布缓存，旧镜头不挂到其他场次，持久表和派发数不变 | 新分镜、画布用例与对照脚本 |
+| 选两场只回一场 | 旧两场签名提交单场子集 409 `ai_source_conflict`，写前写后持久状态不变；原两场候选与签名保留在报告中 | 新测试与对照脚本 |
+| 用户真正发起单场新请求 | 用单场重算签名可正常写入 2 镜，另一场无镜头；PR #29 下凭据/验收仅含该单场 | 对照脚本 |
 | 逆序 ID | 候选逆序仍按 `scene_id` 对齐，镜头顺序跟随场景身份 | 新测试与对照脚本 |
-| 固定时长 | **已知缺项**：原 8 秒被改成 5+4 后，显式 review 与独立 commit/仅保存均仍返回 200 并写入；commit 使用候选自身合计，未独立核对原目标 | 对照脚本 3 个 fail |
-| 参考已齐 | 复查 `needs_analysis=[]`，文本/图片/视频请求计数不增 | 新贯通测试 |
-| 真实画布事务失败 | 通过临时库触发器强制事务失败：接口 500，档案、镜头、准备缓存和成功回执全部回滚 | 新画布用例与对照脚本 |
-| 画布回执丢失 | 成功后模拟客户端丢失回执并重试：返回原镜头，准备缓存和回执各 1 份，不重复写 | 新画布用例与对照脚本 |
+| 固定时长（基线） | **已知缺项**：原 8 秒被改成 5+4 后，显式 review 与独立 commit/仅保存均仍返回 200 并写入；commit 使用候选自身合计，未独立核对原目标 | 对照脚本 3 个 fail，`--strict` 退出 1 |
+| 固定时长（PR #29 副本） | 通过：显式 review 和两种 commit 均 422，detail 明确为“保留原时长”，写前写后快照不变、无新增派发 | 本地一次性副本组合 `08d72f`；14/14 pass |
+| 错误来源控制 | “时长方式”无关 409 不被固定时长判定接受；任意 422 也不行 | 对照场景 `fixed-duration-unrelated-error-control` |
+| 参考已齐 | 复查 `needs_analysis=[]`，文本/图片/视频请求计数不增，PR #29 下返回 `plan_acceptance.status=verified` | 新贯通测试 |
+| 真实画布事务失败 | 通过临时库触发器强制事务失败：接口 500，档案、镜头、准备缓存、请求回执全部回滚，写前写后快照一致 | 新画布用例与对照脚本 |
+| 画布回执丢失 | 成功后模拟客户端丢失回执并重试：返回原镜头，持久化快照不变，准备缓存/回执各 1 份，不重复写 | 新画布用例与对照脚本 |
 | 图片/视频派发 | 加入画布和参考复查均不派发媒体任务 | 新贯通测试 |
 
 ### 负向控制（为什么不是只靠绿数）
@@ -87,20 +91,20 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 重复提交 | 屏障并发只写一次、一次 `replayed` | 若两次都新建镜头，总数为 4 而不是 2 |
 | 参考已齐 | 复查无缺项，文本/图片/视频计数不增 | 初始 `needs_analysis` 非空；错误覆盖预写返回 422 |
 | 真实事务失败 | 触发器造成 500，档案/镜头/缓存/回执全回滚 | 任一行残留或出现成功回执即失败；重试成功并只有一份回执 |
-| 固定时长 | review/commit 应 422 且零写入 | 当前实际 200 且写入，`--strict` 已因此非零退出 |
-| 未知结果 | 重启后 409，派发数仍为 1 | 再发一次或新增分析运行会使计数失败 |
+| 固定时长 | review/commit 应 422 且 detail 明确保留原时长；零写入、零新增派发 | 基线实际 200 且写入；PR #29 副本实际 422，二者均被记录 |
+| 未知结果 | 同进程重建/独立进程重启后均 409，独立进程派发 0、总派发仍为 1 | 再发一次、独立进程新增派发或新增分析运行都会失败 |
 
-`--strict` 当前因固定时长三项真实偏差退出 1，说明对照器不是“只写通过”；其余场景同时保留合法正例与错误反例，生产修复后应全部转为 pass。
+`--strict` 在基线因固定时长三项真实偏差退出 1；在本地组合 PR #29 后 14/14 pass、退出 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过。
 
 ## 固定时长与单场边界
 
 固定时长缺项分三层保留，避免只修一道检查就假绿：
 
 1. 显式 `review`：`duration_mode=preserve` 时，候选把原 8 秒改成 9 秒（5+4），必须拒绝。
-2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入通过的复核证据，分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、转制作均为零。
-3. 直接验库：镜头数、准备缓存、方案提交记录、回执均从 SQLite 读取，不以接口返回代替持久化事实。
+2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入可用复核凭据（基线为旧 review evidence，PR #29 为 target-bound credential），分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、凭据/验收、转制作均为零。
+3. 直接验库：镜头、方案、准备缓存、请求回执、`storyboard_plan_credentials`/`storyboard_plan_acceptances`（存在时）的写前写后快照均从 SQLite 读取，不以接口返回代替持久化事实。
 
-对照脚本当前结果：12 个场景中 9 个 pass、3 个 fail，失败项正是上述 review、仅保存 commit、转制作 commit。`--strict` 退出码为 1；修复生产实现后同一命令应全部 pass 并退出 0。默认测试未对错误行为写通过断言。
+对照脚本当前结果：基线 14 个场景中 11 个 pass、3 个 fail，失败项正是上述 review、仅保存 commit、转制作 commit；`--strict` 退出码为 1。基线固定时长错误是 200（并非 422），PR #29 副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
 
 单场边界同时保留正反例：
 
@@ -117,8 +121,50 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 - `source_model_requests` 保留 `dispatched` / `unknown`。
 - `model_request_attempts` 保留 `settled` / `unknown`。
 - `analysis_tasks` 未完成，`analysis_runs` 仍只有一次。
-- 在新应用实例（同一临时库，模拟服务重启）读取恢复信息后再次发起分析：409，实际供应商请求数不增加。
+- 同进程新 application instance（同一临时库）读取恢复信息后再次发起分析：409，实际供应商请求数不增加；测试名称明确为 same-process app rebuild。
+- 另一个独立进程脚本 `scripts/workflow-replay-restart-child.mjs` 复用同一临时库，读取恢复并再次发起分析：409，独立进程派发计数为 0，总请求/尝试/分析运行仍各 1。
 - 没有调用放弃/重开接口，因此没有授权新的付费请求。
+
+## 错误来源与持久状态
+
+不是只看 409/422，也不是看到“时长”就通过。对照脚本按以下顺序判定：
+
+1. 读取 HTTP 状态、`code`、`category`、`detail`，并记录实际业务合同，不把前端提示当作业务码。
+2. 固定时长必须同时满足：状态 422、存在非空业务 `code` 且不是来源冲突码、detail 明确包含“保留原时长”、不包含“时长方式”等无关原因。
+3. 删除、过期、旧页面、子集拒绝还必须满足：允许的业务码（`ai_output_contract`、`ai_source_conflict`、目标码）加匹配 detail；`stateStable` 为真；派发计数不变。
+4. 写前写后快照覆盖：`shots`、`storyboard_designs`、`script_canvas_preparations`、`model_unit_checkpoints`、`shot_plan_requests`、存在时的 `storyboard_plan_credentials`/`storyboard_plan_acceptances`。
+5. 反例 `fixed-duration-unrelated-error-control` 故意制造真实 409 `ai_source_conflict`（detail 含“时长方式”），要求固定时长判定返回 false，证明“任意 422/409”不会被当作达标。
+
+实际合同观察：
+
+| 场景 | 基线 7a9d735 | PR #29 副本 `08d72f` |
+| --- | --- | --- |
+| 固定时长 review | 200 `passed`，无写入但会调用模型 | 422 `ai_output_contract`，detail “保留原时长”，零派发 |
+| 固定时长 save-only commit | 200，写入 2 镜和方案请求 | 422 同上，零写入 |
+| 固定时长转制作 commit | 200，写入 2 镜和方案请求 | 422 同上，零写入 |
+| 删除后旧确认 | 422 `ai_output_contract` “所选场次不属于当前项目或重复” | 同左，零写入、镜头不重挂 |
+| 过期画布确认 | 409 `ai_source_conflict` “剧本或视觉设定已更新” | 同左，零写入 |
+| 两场子集旧签名 | 409 `ai_source_conflict` “资料…已更新” | 同左，零写入，原两场证据保留 |
+
+## 70 项与 141 项口径
+
+这是两组不同命令、不同日期/基线的数字，不能混写：
+
+| 口径 | 命令 | 结果 |
+| --- | --- | --- |
+| 70 项历史返修前 | `node --import tsx --test backend/test/workflow-offline-acceptance.test.ts backend/test/script-source-production.test.ts backend/test/script-canvas-preparation.test.ts`（当时 acceptance 7 项） | 2026-12-13 返修前 7+22+41=70 项，全部通过 |
+| 当前新增验收 | `node --import tsx --test backend/test/workflow-offline-acceptance.test.ts backend/test/workflow-offline-restart-process.test.ts` | 2026-12-13：10+1=11 项，通过 |
+| 另五文件基线组 | `script-source-analysis`（17）+ `script-source-story-parts`（55）+ `script-source-story-list-cursor`（6）+ `script-source-production`（22）+ `script-canvas-preparation`（41） | 2026-12-13 核对：141 项，128 通过、13 失败，均在 `script-source-analysis.test.ts` |
+
+## PR #29 本地组合回放
+
+隔离回放顺序：
+
+1. 在固定基线 `7a9d735` 上运行本 PR #27 的测试和对照脚本：新增测试 11/11；脚本 14 项中 11 pass、3 fail（固定时长），strict 退出 1。
+2. 在一次性副本 `$TMPDIR/workflow-replay-plus29` 中执行 `git archive HEAD | tar -x`，再用 `git apply` 应用 PR #29 的 `08d72f027954d5aaf0d5a1c28daddaa020ef18e5` 差异；仅本地，不修改/推送 `Ussik/board-revalidation`。
+3. 副本执行 `npm ci && npm rebuild better-sqlite3 && npm run build:shared`，再运行同一测试与脚本：新增测试 11/11；对照脚本 14/14 pass，strict 退出 0。
+4. 差异原因：PR #29 把 `duration_mode=preserve` 传入 review/commit，并用服务端 target-bound credential 恢复原目标，不再使用候选自身合计；基线两处都缺少该复核。不是跳过场景，也不是放宽断言。
+5. 新合同能力按表存在性识别：`storyboard_plan_credentials`/`storyboard_plan_acceptances` 存在时，单场任务核对凭据和验收 target 仅含所选单场；基线不存在时记录 `contract=legacy`，不伪造凭据。
 
 ## 集成接口与观测点
 
@@ -140,8 +186,8 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 - **画布写入失败**：本次触发的是准备缓存写入阶段的真实 SQLite 事务失败；前端节点图提交失败/远端写入失败尚未接入，不能称为完整画布写入失败。
 - **阶段模型派发**：大纲与人物走阶段合同和模拟供应商；场景、道具与分集正文使用同一确认/文档接口写入合成夹具，未为每一项再模拟提取/设计子任务，不证明真实生成质量。
 - **原稿分析**：统一稿、目录和全剧整合为确定性夹具；长稿、同名人物和截断恢复引用既有专门回归，不把合成结果当作真实语义质量或账单证据。
-- **固定时长**：当前生产实现仍使用候选自身的场次合计；review 与 commit 都缺少原目标校验。对照脚本已记录，但本次未修改生产代码。
-- **选两场只回一场**：旧签名拒绝是真实的 409 来源冲突，但没有“缺少场次”的精确业务码；没有丢场或写入，错误信息仍可改进。
+- **固定时长**：基线生产实现仍使用候选自身的场次合计；review 与 commit 都缺少原目标校验。PR #29 副本已改为按凭据目标复核，三项场景通过；本次未修改生产代码，也未合并该副本。
+- **选两场只回一场**：旧签名拒绝是真实的 409 `ai_source_conflict`；业务说明包含“已更新/重新规划”，没有丢场或写入。没有伪造一个尚不存在的“缺少场次”专用码，错误信息仍可改进。
 - **未知结果**：只验证不自动重发和重启后的只读恢复，不覆盖真实供应商账单核对、放弃/重开授权或迟到回包。
 - 未使用真实业务数据、模型、媒体、Langfuse 凭据或部署，也没有读取任何密钥。
 
@@ -149,16 +195,16 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 | 项目 | 返修前（`32f2cf3`） | 本次返修后 |
 | --- | --- | --- |
-| 贯通测试 | 7/7 | 10/10 |
+| 贯通测试 | 7/7 | 11/11（含独立进程） |
 | 分析调用校验 | 固定顺序精确数组 | 集合、数量和依赖；允许独立任务并发 |
 | 阶段文档 | 只核对类型集合，存在 `?.length || 0` 掩盖缺失 | 必须存在并逐项核对标题、正文、状态 |
 | 画布写入失败 | 写前 422 被当作写入失败 | 触发器强制真实事务失败并验回滚 |
 | 回执丢失 | 仅重复提交 | 重复提交 + 持久化回执/准备/镜头计数 |
-| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 12 场景单次报告；strict 对偏差非零 |
-| 未知重启 | 仅同进程重试 | 新应用实例、台账、尝试、派发数 |
+| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 14 场景单次报告；strict 对偏差非零；PR #29 副本 14/14 |
+| 未知重启 | 仅同进程重试 | 同进程重建 + 独立进程复用同库、台账、尝试、派发数 |
 
-新增失败只来自新增的严格场景：固定时长 review、仅保存 commit、转制作 commit 三项与生产实现不符；没有把失败改成功，也没有删除既有断言。既有基线旧失败仍为 `script-source-analysis.test.ts` 的 13 项整合/恢复场景，与本次新增文件无关。
+基线新增严格场景有 3 项 fail：固定时长 review、仅保存 commit、转制作 commit，均与当时生产实现不符；没有把失败改成功，也没有删除既有断言。组合 PR #29 后这 3 项转为 pass。既有基线旧失败仍为 `script-source-analysis.test.ts` 的 13 项整合/恢复场景，与本次新增文件无关。
 
-基线对照前提：在 main `7a9d735` 的独立临时副本执行 `npm ci && npm run build:shared`，不带本 PR 新增测试，再运行上面“相关既有覆盖”的同一组命令；基线该组为 141 项中 128 通过、13 失败，失败项均在 `script-source-analysis.test.ts`。本分支同组多出的项是新增测试，新增测试本身 10/10 通过。该副本只用于只读核对，未修改主工作区或其他分支。
+基线对照前提：在 main `7a9d735` 的独立临时副本执行 `npm ci && npm run build:shared`，不带本 PR 新增测试，再运行上面“相关既有覆盖”的同一组命令；基线该组为 141 项中 128 通过、13 失败，失败项均在 `script-source-analysis.test.ts`。本分支同组多出的项是新增测试，新增测试本身 11/11 通过（acceptance 10 + 独立进程 1）。该副本只用于只读核对，未修改主工作区或其他分支。
 
 `npm run build` 在基线和本分支同样失败于既有业务类型错误（`script-source-analysis.ts`、`script-source-map.ts`、`visual-profiles.ts`），不是本次测试改动造成。`npm run check` 通过。以上是测试观测，不是生产修复或真实模型验收。

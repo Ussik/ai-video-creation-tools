@@ -15,7 +15,7 @@ const { retainCandidateReview } = await import('../src/modules/generation/candid
 const { draftCompletenessFixtureResponse } = await import('./fixtures/script-draft-completeness.js')
 const { workflowReplayArtifactTypes, workflowReplayBaseline, workflowReplayCoverage, workflowReplayLocalArtifactContent,
   workflowReplayModelArtifactContent, workflowReplaySource, workflowReplaySourceAnalysis, workflowReplayStageDraft,
-  workflowReplayStoryboardCandidate, workflowReplayStageTypes } = await import('./fixtures/workflow-replay.js')
+  workflowReplayStoryboardCandidate, workflowReplayStageTypes, uploadWorkflowReplaySource, waitForWorkflowReplayAnalysis } = await import('./fixtures/workflow-replay.js')
 
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(dataDir, { recursive: true, force: true }) })
@@ -31,6 +31,9 @@ async function call(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: st
 async function raw(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, payload?: unknown) {
   return app.inject({ method, url, ...(payload === undefined ? {} : { payload }) })
 }
+function failureBody(response: Awaited<ReturnType<typeof raw>>) {
+  try { return response.json() as { code?: string; detail?: string } } catch { return {} as { code?: string; detail?: string } }
+}
 const provider = await call('POST', '/api/providers', { name: '离线验收供应商', base_url: 'https://workflow-replay.example.invalid/v1' })
 const model = await call('POST', '/api/models', { provider_id: provider.id, name: '离线验收文本', remote_id: 'fixture', modality: 'text', protocol: 'chat_completions',
   settings: { structured_output_mode: 'json_schema', request_path: 'chat/completions',
@@ -40,22 +43,6 @@ async function newProject(name: string) {
 }
 async function newScene(projectId: string, heading: string, extra: Record<string, unknown> = {}) {
   return call('POST', `/api/projects/${projectId}/script/scenes`, { heading, episode_number: 1, action: `${heading}的动作`, duration: 8, ...extra })
-}
-async function upload(projectId: string, content: string, modelId?: string) {
-  const boundary = `workflow-replay-${randomUUID()}`
-  const result = await app.inject({ method: 'POST', url: `/api/projects/${projectId}/script/source${modelId ? `?model_id=${modelId}` : ''}`,
-    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
-    payload: Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="replay.txt"\r\nContent-Type: text/plain\r\n\r\n${content}\r\n--${boundary}--\r\n`) })
-  assert.equal(result.statusCode, 200, result.body)
-  return result.json() as any
-}
-async function analysisReady(projectId: string) {
-  let document = await call('GET', `/api/projects/${projectId}/script/source`)
-  for (let attempt = 0; attempt < 300 && document.analysis && !['ready', 'failed', 'paused'].includes(document.analysis.status); attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 10))
-    document = await call('GET', `/api/projects/${projectId}/script/source`)
-  }
-  return document
 }
 async function storyboardContext(projectId: string, sceneIds: string[]) {
   return call('POST', `/api/projects/${projectId}/script/storyboard/context`, { scene_ids: sceneIds })
@@ -100,9 +87,9 @@ test('frozen script reaches confirmed stages, imported scenes, reviewed shots an
   })
 
   const project = await newProject('冻结剧本到画布离线验收')
-  const uploaded = await upload(project.id, workflowReplaySource, model.id)
+  const uploaded = await uploadWorkflowReplaySource(app, project.id, workflowReplaySource, model.id)
   assert.equal(uploaded.filename, 'replay.txt')
-  const source = await analysisReady(project.id)
+  const source = await waitForWorkflowReplayAnalysis(app, project.id)
   assert.equal(source.analysis?.status, 'ready', source.analysis?.error || '')
   assert.equal(source.analysis.effective_manuscript_ready, true)
   assert.equal(calls.length, workflowReplayBaseline.analysisCalls.length, 'each declared analysis unit is requested exactly once')
@@ -244,6 +231,8 @@ test('an expired canvas confirmation is rejected before any profile, shot or pre
   const stale = await raw('POST', `/api/projects/${project.id}/script/canvas/commit`, { scene_ids: [scene.id], signature: checked.signature,
     profiles: [], coverage_version: 1, visual_coverage: [], reference_usage_version: 1 })
   assert.equal(stale.statusCode, 409, stale.body)
+  assert.ok(['ai_source_conflict', 'storyboard_target_source_changed'].includes(failureBody(stale).code || ''))
+  assert.match(failureBody(stale).detail || '', /更新|过期/)
   assert.equal(all('SELECT * FROM script_canvas_preparations WHERE scene_id=?', scene.id).length, 0)
   assert.equal(all('SELECT * FROM shots WHERE project_id=?', project.id).length, 0)
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', project.id).length, 0)
@@ -289,7 +278,9 @@ test('a stale storyboard page and an explicitly deleted scene are rejected witho
   const stale = await raw('POST', `/api/projects/${project.id}/script/storyboard/commit`, { signature: context.signature, request_id: randomUUID(),
     mode: 'update', instructions: '', duration_mode: 'preserve', scenes: candidate, review_id: review.review_id })
   assert.ok([409, 422].includes(stale.statusCode), stale.body)
-  assert.match(stale.body, /更新|重新规划|缺少场次|范围/)
+  const staleBody = failureBody(stale)
+  assert.ok(['ai_source_conflict', 'storyboard_target_source_changed', 'storyboard_candidate_changed'].includes(staleBody.code || ''))
+  assert.match(staleBody.detail || '', /更新|重新规划|过期|已修改/)
   assert.equal(all('SELECT * FROM shots WHERE project_id=?', project.id).length, 0)
 
   const scene = await newScene(project.id, '会被删除的场次')
@@ -299,6 +290,9 @@ test('a stale storyboard page and an explicitly deleted scene are rejected witho
   const deleted = await raw('POST', `/api/projects/${project.id}/script/canvas/commit`, { scene_ids: [scene.id], signature: checked.signature,
     profiles: [], coverage_version: 1, visual_coverage: workflowReplayCoverage([shot]), reference_usage_version: 1 })
   assert.ok(deleted.statusCode === 404 || deleted.statusCode === 409 || deleted.statusCode === 422, deleted.body)
+  const deletedBody = failureBody(deleted)
+  assert.ok(['ai_output_contract', 'storyboard_target_scenes_changed', 'storyboard_production_scope_changed'].includes(deletedBody.code || ''))
+  assert.match(deletedBody.detail || '', /不属于当前项目|重复|场次|scope/)
   assert.equal(all('SELECT * FROM script_canvas_preparations WHERE scene_id=?', scene.id).length, 0, 'a deleted scene cannot become cached')
   assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', project.id).length, 0)
   const orphan = one<{ source_scene_id: string | null }>('SELECT source_scene_id FROM shots WHERE project_id=? AND id=?', project.id, shot.id)
@@ -316,7 +310,9 @@ test('two selected scenes returning one are rejected without dropping the other 
   const missing = await raw('POST', `/api/projects/${project.id}/script/storyboard/commit`, { signature: context.signature, request_id: randomUUID(),
     mode: 'update', instructions: '', duration_mode: 'preserve', scenes: allScenes.slice(0, 1) })
   assert.ok([409, 422].includes(missing.statusCode), missing.body)
-  assert.match(missing.body, /缺少场次|已更新|重新规划|范围/)
+  const missingBody = failureBody(missing)
+  assert.ok(['ai_source_conflict', 'storyboard_target_scenes_changed', 'ai_output_contract'].includes(missingBody.code || ''))
+  assert.match(missingBody.detail || '', /缺少场次|已更新|重新规划|范围/)
   assert.equal(all('SELECT * FROM shots WHERE project_id=?', project.id).length, 0,
     'a returned subset never silently drops the other selected scene')
   assert.deepEqual(all<{ duration: number }>('SELECT duration FROM script_scenes WHERE project_id=? ORDER BY position', project.id).map(row => row.duration), [8, 8])
@@ -371,13 +367,13 @@ test('a real canvas transaction failure rolls back, and a lost success receipt r
   assert.equal((await call('GET', `/api/projects/${project.id}/asset-tasks`)).tasks.length, 0)
 })
 
-test('an unknown upload-analysis dispatch survives restart and cannot be repeated by a fresh request', async t => {
+test('an unknown upload-analysis dispatch survives a same-process app rebuild and cannot be repeated by a fresh request', async t => {
   const project = await newProject('真实未知派发')
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => { calls++; throw new TypeError('connection closed after dispatch') })
-  const uploaded = await upload(project.id, workflowReplaySource, model.id)
+  const uploaded = await uploadWorkflowReplaySource(app, project.id, workflowReplaySource, model.id)
   assert.equal(uploaded.content, workflowReplaySource)
-  const source = await analysisReady(project.id)
+  const source = await waitForWorkflowReplayAnalysis(app, project.id)
   assert.equal(source.analysis.status, 'failed')
   assert.match(source.analysis.error, /connection closed after dispatch/)
   assert.equal(calls, 1)
@@ -392,16 +388,16 @@ test('an unknown upload-analysis dispatch survives restart and cannot be repeate
   assert.ok(task && task.status !== 'completed' && task.status !== 'succeeded', 'the task stays recoverable rather than becoming a terminal success')
   assert.equal((one<{ total: number }>('SELECT COUNT(*) AS total FROM analysis_runs WHERE project_id=?', project.id)!).total, 1)
 
-  const restarted = buildApp()
+  const rebuilt = buildApp()
   try {
-    const afterRestart = await restarted.inject({ method: 'GET', url: `/api/projects/${project.id}/script/source` })
-    assert.equal(afterRestart.statusCode, 200, afterRestart.body)
-    assert.equal(afterRestart.json().analysis.status, 'failed', 'restart preserves the observation without making it a successful terminal result')
-    assert.equal(afterRestart.json().content, workflowReplaySource)
-    const recovery = await restarted.inject({ method: 'GET', url: `/api/projects/${project.id}/script/source/analysis/request-recovery` })
+    const afterRebuild = await rebuilt.inject({ method: 'GET', url: `/api/projects/${project.id}/script/source` })
+    assert.equal(afterRebuild.statusCode, 200, afterRebuild.body)
+    assert.equal(afterRebuild.json().analysis.status, 'failed', 'restart preserves the observation without making it a successful terminal result')
+    assert.equal(afterRebuild.json().content, workflowReplaySource)
+    const recovery = await rebuilt.inject({ method: 'GET', url: `/api/projects/${project.id}/script/source/analysis/request-recovery` })
     assert.equal(recovery.statusCode, 200, recovery.body)
     assert.match(JSON.stringify(recovery.json()), /unknown|blocked|blockers/i, 'read-only recovery still exposes the uncertain delivery')
-    const retried = await restarted.inject({ method: 'POST', url: `/api/projects/${project.id}/script/source/analysis`, payload: {
+    const retried = await rebuilt.inject({ method: 'POST', url: `/api/projects/${project.id}/script/source/analysis`, payload: {
       model_id: model.id, source_updated_at: source.updated_at, text_generation_options: undefined } })
     assert.equal(retried.statusCode, 409, retried.body)
     assert.match(retried.body, /source_request_unknown|核对/)
@@ -409,7 +405,7 @@ test('an unknown upload-analysis dispatch survives restart and cannot be repeate
     assert.equal((one<{ total: number }>('SELECT COUNT(*) AS total FROM source_model_requests WHERE project_id=?', project.id)!).total, 1)
     assert.equal((one<{ total: number }>('SELECT COUNT(*) AS total FROM analysis_runs WHERE project_id=?', project.id)!).total, 1)
   } finally {
-    await restarted.close()
+    await rebuilt.close()
   }
 })
 
