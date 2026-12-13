@@ -20,7 +20,7 @@ export type OperationCorrelationRow = {
   trace_name: string; trace_state: OperationTraceState; trace_reason: string | null; trace_id: string | null; root_span_id: string | null;
   confirmation_state: OperationConfirmationState; persistence_state: OperationPersistenceState;
   terminal_state: OperationTerminalState; termination: OperationTermination; terminal_at: number; result_count: number; reuse_count: number;
-  http_accepted: number; model_expected: number; unknown_facts: string; runtime_id: string; created_at: string; updated_at: string;
+  http_accepted: number; model_expected: number; unknown_facts: string; historical_facts: string; runtime_id: string; created_at: string; updated_at: string;
 }
 export type OperationCorrelationAttemptRow = {
   correlation_id: string; request_id: string; model_task_id: string | null; round_key: string | null; stage: string | null;
@@ -58,6 +58,7 @@ type SettlementInput = { requestId?: unknown; modelTaskId?: unknown; stage?: unk
 type OutcomeInput = { terminalState?: OperationTerminalState; termination?: OperationTermination; confirmation?: OperationConfirmationState;
   persistence?: OperationPersistenceState; stage?: string; resultCount?: unknown; reuseCount?: unknown; unknownFacts?: readonly string[];
   businessTaskId?: string; contractVersion?: string; validationVersion?: string; quotaSource?: OperationQuotaSource;
+  historicalFacts?: readonly string[];
   /** Monotonic terminal evidence time. Earlier observations cannot replace a
    * newer known terminal; explicit recovery success may replace an older one. */
   observedAt?: number; allowTerminalChange?: boolean; propagate?: boolean }
@@ -96,7 +97,7 @@ export function initOperationCorrelation() {
     trace_id TEXT, root_span_id TEXT, confirmation_state TEXT NOT NULL DEFAULT 'unknown',
     persistence_state TEXT NOT NULL DEFAULT 'unknown', terminal_state TEXT NOT NULL DEFAULT 'running',
     termination TEXT NOT NULL DEFAULT 'unknown', terminal_at INTEGER NOT NULL DEFAULT 0, result_count INTEGER NOT NULL DEFAULT 0, reuse_count INTEGER NOT NULL DEFAULT 0,
-    http_accepted INTEGER NOT NULL DEFAULT 0, model_expected INTEGER NOT NULL DEFAULT 1, unknown_facts TEXT NOT NULL DEFAULT '[]', runtime_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    http_accepted INTEGER NOT NULL DEFAULT 0, model_expected INTEGER NOT NULL DEFAULT 1, unknown_facts TEXT NOT NULL DEFAULT '[]', historical_facts TEXT NOT NULL DEFAULT '[]', runtime_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_project ON operation_correlations(project_id,created_at);
     CREATE INDEX IF NOT EXISTS idx_operation_correlations_parent ON operation_correlations(parent_id,round_index);
     CREATE TABLE IF NOT EXISTS operation_correlation_attempts (
@@ -125,6 +126,7 @@ export function initOperationCorrelation() {
     if (!columns.some(column => column.name === 'http_accepted')) db.exec('ALTER TABLE operation_correlations ADD COLUMN http_accepted INTEGER NOT NULL DEFAULT 0')
     if (!columns.some(column => column.name === 'trace_reason')) db.exec('ALTER TABLE operation_correlations ADD COLUMN trace_reason TEXT')
     if (!columns.some(column => column.name === 'model_expected')) db.exec('ALTER TABLE operation_correlations ADD COLUMN model_expected INTEGER NOT NULL DEFAULT 1')
+    if (!columns.some(column => column.name === 'historical_facts')) db.exec('ALTER TABLE operation_correlations ADD COLUMN historical_facts TEXT NOT NULL DEFAULT \'[]\'')
   } catch { tablesAvailable = false }
   tablesReady = true
 }
@@ -144,10 +146,13 @@ function row(id: string): OperationCorrelationRow | undefined {
   return one<OperationCorrelationRow>('SELECT * FROM operation_correlations WHERE id=?', id)
 }
 
+const scopedKey = (projectId: string, value: string) => `${projectId}|${value}`
+const scopedCorrelationId = (projectId: string, value: string) => `scoped:${createHash('sha256').update(scopedKey(projectId, value)).digest('hex').slice(0, 32)}`
 function aliasTarget(alias: string, projectId?: string): OperationCorrelationRow | undefined {
   initOperationCorrelation()
   if (!tablesAvailable) return
-  const target = one<{ correlation_id: string }>('SELECT correlation_id FROM operation_correlation_aliases WHERE alias=?', alias)
+  const target = one<{ correlation_id: string }>('SELECT correlation_id FROM operation_correlation_aliases WHERE alias=?', projectId ? scopedKey(projectId, alias) : alias)
+    || one<{ correlation_id: string }>('SELECT correlation_id FROM operation_correlation_aliases WHERE alias=?', alias)
   const result = target ? row(target.correlation_id) : undefined
   return result && (!projectId || result.project_id === projectId) ? result : undefined
 }
@@ -161,17 +166,26 @@ export function resolveOperationCorrelationId(value: string): string | undefined
 export function resolveOperationCorrelation(value: string, projectId?: string): OperationCorrelationRow | undefined {
   const id = safeOperationId(value)
   const direct = id ? row(id) : undefined
-  return direct && (!projectId || direct.project_id === projectId) ? direct : id ? aliasTarget(id, projectId) : undefined
+  if (direct && (!projectId || direct.project_id === projectId)) return direct
+  if (!id) return undefined
+  const aliased = aliasTarget(id, projectId)
+  if (aliased) return aliased
+  return projectId ? row(scopedCorrelationId(projectId, id)) : undefined
 }
 
 export function beginBusinessOperation(input: BeginOperationInput): OperationCorrelationRow | undefined {
   initOperationCorrelation()
   if (!tablesAvailable) return
   const requested = safeOperationId(input.id) || randomUUID()
-  const existing = row(requested) || aliasTarget(requested, input.projectId)
+  const direct = row(requested)
+  const crossProject = !!direct && direct.project_id !== input.projectId
+  const scoped = crossProject ? scopedCorrelationId(input.projectId, requested) : requested
+  const existing = row(scoped) || aliasTarget(requested, input.projectId)
   if (existing) {
+    const directRequested = row(requested)
+    const crossExisting = !!directRequested && directRequested.id !== existing.id && directRequested.project_id !== existing.project_id
     const next = {
-      operation_id: existing.operation_id || safeOperationId(input.operationId),
+      operation_id: existing.operation_id || (crossExisting ? undefined : safeOperationId(input.operationId)),
       business_task_id: existing.business_task_id || safeOperationId(input.businessTaskId),
       model_task_id: existing.model_task_id || safeOperationId(input.modelTaskId),
       stage: existing.stage || safeOperationStage(input.stage),
@@ -181,13 +195,13 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
       unknown_facts: mergeOperationFacts(existing.unknown_facts, input.unknownFacts),
     }
     db.prepare(`UPDATE operation_correlations SET operation_id=?,business_task_id=?,model_task_id=?,stage=?,contract_version=?,
-      validation_version=?,quota_source=?,http_accepted=max(http_accepted,?),model_expected=min(model_expected,?),unknown_facts=?,updated_at=? WHERE id=?`).run(next.operation_id || null, next.business_task_id || null,
+      validation_version=?,quota_source=?,http_accepted=max(http_accepted,?),model_expected=min(model_expected,?),unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`).run(next.operation_id || null, next.business_task_id || null,
       next.model_task_id || null, next.stage || null, next.contract_version || null, next.validation_version || null, next.quota_source,
-      input.httpAccepted === true ? 1 : 0, input.modelExpected === false ? 0 : 1, JSON.stringify(next.unknown_facts), now(), existing.id)
+      input.httpAccepted === true ? 1 : 0, input.modelExpected === false ? 0 : 1, JSON.stringify(next.unknown_facts), existing.historical_facts, now(), existing.id)
     return row(existing.id)
   }
-  const id = requested
-  const parent = safeOperationId(input.parentId) ? resolveOperationCorrelation(input.parentId!) : undefined
+  const id = scoped
+  const parent = safeOperationId(input.parentId) ? resolveOperationCorrelation(input.parentId!, input.projectId) : undefined
   const roundKind = operationRoundKinds.includes(input.roundKind as OperationRoundKind) ? input.roundKind! : 'business'
   const roundIndex = safeOperationCount(input.roundIndex) ?? (roundKind === 'business' ? 0
     : all<{ n: number }>('SELECT count(*) AS n FROM operation_correlations WHERE parent_id=?', parent?.id).at(0)?.n || 0)
@@ -195,10 +209,10 @@ export function beginBusinessOperation(input: BeginOperationInput): OperationCor
   db.prepare(`INSERT INTO operation_correlations
     (id,project_id,domain,parent_id,round_kind,round_index,round_key,operation_id,business_task_id,model_task_id,stage,
      environment,build_version,contract_version,validation_version,quota_source,trace_name,trace_state,
-     confirmation_state,persistence_state,terminal_state,termination,terminal_at,result_count,reuse_count,http_accepted,model_expected,unknown_facts,runtime_id,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown',0,0,0,?,?,?,?,?,?)`)
+     confirmation_state,persistence_state,terminal_state,termination,terminal_at,result_count,reuse_count,http_accepted,model_expected,unknown_facts,historical_facts,runtime_id,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ai_operation','unknown','unknown','unknown','running','unknown',0,0,0,?,?,'[]',?,?,?,?)`)
     .run(id, input.projectId, input.domain, parent?.id || safeOperationId(input.parentId) || null, roundKind, roundIndex,
-      safeOperationId(input.roundKey) || null, safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
+      safeOperationId(input.roundKey) || null, crossProject ? null : safeOperationId(input.operationId) || null, safeOperationId(input.businessTaskId) || null,
       safeOperationId(input.modelTaskId) || null, safeOperationStage(input.stage) || null,
       operationEnvironments.includes(input.environment as OperationEnvironment) ? input.environment : operationEnvironment(),
       safeOperationVersion(input.buildVersion) || buildVersion(),
@@ -343,15 +357,16 @@ export function recordOperationOutcome(correlationId: string | undefined, input:
   const termination = replace ? requestedTermination : resolved.termination
   const terminalAt = replace && changed ? observedAt : resolved.terminal_at
   const facts = mergeOperationFacts(resolved.unknown_facts, input.unknownFacts)
-  if (!replace) facts.push('late_terminal_ignored')
+  const history = mergeOperationFacts(resolved.historical_facts, input.historicalFacts)
+  if (!replace) history.push('late_terminal_ignored')
   db.prepare(`UPDATE operation_correlations SET terminal_state=?,termination=?,terminal_at=?,confirmation_state=?,persistence_state=?,stage=coalesce(?,stage),
     result_count=coalesce(?,result_count),reuse_count=coalesce(?,reuse_count),business_task_id=coalesce(?,business_task_id),
     contract_version=coalesce(?,contract_version),validation_version=coalesce(?,validation_version),quota_source=coalesce(?,quota_source),
-    unknown_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, terminalAt, confirmation, persistence, safeOperationStage(input.stage) || null,
+    unknown_facts=?,historical_facts=?,updated_at=? WHERE id=?`).run(terminal, termination, terminalAt, confirmation, persistence, safeOperationStage(input.stage) || null,
     safeOperationCount(input.resultCount) ?? null, safeOperationCount(input.reuseCount) ?? null, safeOperationId(input.businessTaskId) || null,
     safeOperationVersion(input.contractVersion) || null, safeOperationVersion(input.validationVersion) || null,
     operationQuotaSources.includes(input.quotaSource as OperationQuotaSource) ? input.quotaSource : null,
-    JSON.stringify(facts), now(), resolved.id)
+    JSON.stringify(facts), JSON.stringify(history), now(), resolved.id)
   if (terminal !== 'running') notifyOperationTerminal(resolved.id, terminal)
   // A recovery round is still the same business operation. Intermediate
   // preparation/préflight responses disable propagation explicitly; a known
@@ -385,8 +400,12 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
   const alias = safeOperationId(aliasValue)
   if (!target || !alias || alias === target.id) return
   const other = row(alias)
-  if (other && other.project_id !== target.project_id) return
   const stamp = now()
+  if (other && other.project_id !== target.project_id) {
+    db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)')
+      .run(scopedKey(target.project_id, alias), target.id, stamp)
+    return
+  }
   const lineage = (ancestorId: string, descendant: OperationCorrelationRow) => {
     let current = descendant.parent_id, seen = new Set<string>()
     while (current && !seen.has(current)) {
@@ -401,6 +420,8 @@ export function linkOperationAlias(correlationId: string | undefined, aliasValue
   // the root id; deleting it here loses the original model task and self-links
   // the child. Lineage aliases are retained as separate rows instead.
   if (other && (other.id === target.id || lineage(other.id, target) || lineage(target.id, other))) return
+  db.prepare('INSERT OR IGNORE INTO operation_correlation_aliases(alias,correlation_id,created_at) VALUES(?,?,?)')
+    .run(scopedKey(target.project_id, alias), target.id, stamp)
   db.transaction(() => {
     if (other) {
       for (const item of all<AttemptRow>('SELECT * FROM operation_correlation_attempts WHERE correlation_id=?', other.id)) {

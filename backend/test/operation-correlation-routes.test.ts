@@ -89,7 +89,7 @@ test('late and duplicate terminal receipts cannot replace a newer known result, 
   recordOperationOutcome(root.id, { terminalState: 'failed', observedAt: 100 })
   let view = reconcileOperationCorrelation(root.id)!
   assert.equal(view.terminal.state, 'succeeded')
-  assert.ok(view.unknown_facts.includes('late_terminal_ignored'))
+  assert.ok(view.history_facts.includes('late_terminal_ignored'))
   recordOperationOutcome(root.id, { terminalState: 'succeeded', observedAt: 150 })
   assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'succeeded')
   recordOperationOutcome(root.id, { terminalState: 'failed', observedAt: 300, allowTerminalChange: true })

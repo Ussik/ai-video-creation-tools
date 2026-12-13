@@ -14,7 +14,7 @@ const { buildApp } = await import('../src/app.js')
 const { db, all, one, run } = await import('../src/infrastructure/database/db.js')
 const { documentTools, getToolDraft } = await import('../src/modules/script/script-document-tools.js')
 const { directorStageContext } = await import('../src/modules/script/script-workflow.js')
-const { listOperationCorrelations, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
+const { listOperationCorrelations, operationCorrelationsByKey, reconcileOperationCorrelation } = await import('../src/modules/observability/operation-correlation.js')
 assert.equal(db.name, join(directory, 'studio.db'), 'work-contract integration must use its own temporary database')
 const app = buildApp()
 after(async () => { await app.close(); db.close(); await rm(directory, { recursive: true, force: true }) })
@@ -418,4 +418,46 @@ test('a server-selected full-design contract cannot be narrowed to only its firs
   await assert.rejects(tools.execute('create_document_draft', { stage: 'outline', artifacts: [artifact('outline')], scenes: [] }), /缺少完整文档/)
   assert.equal(getToolDraft(f.project.id), null)
   assert.deepEqual(f.formal(), before)
+})
+
+test('same operation id in two projects keeps independent generation facts and isolates the conflict', async t => {
+  t.mock.method(globalThis, 'fetch', async (_url, init) => draftCompletenessFixtureResponse(init) || response(wireTypes(JSON.parse(String(init?.body)))))
+  const a = await fixture(), b = await fixture(), shared = 'shared-real-operation'
+  const request = (f: Awaited<ReturnType<typeof fixture>>) => ({ method: 'POST' as const, url: `/api/projects/${f.project.id}/script/director/chat`,
+    headers: { 'x-ai-operation-id': shared }, payload: { model_id: f.model.id, mode: 'script', use_tools: true,
+      workflow: { stage: 'outline', intent: 'stage_design' }, messages: [{ role: 'user', text: '按已约定范围完成完整设计资料包，保留所有已有文档；生成后先给我预览。' }] } })
+  const first = await app.inject(request(a))
+  assert.equal(first.statusCode, 200, first.body)
+  const beforeA = db.prepare('SELECT terminal_state,unknown_facts,historical_facts,result_count FROM operation_correlations WHERE project_id=?').all(a.project.id)
+  const beforeExport = JSON.stringify(listOperationCorrelations(a.project.id))
+  const second = await app.inject(request(b))
+  assert.equal(second.statusCode, 409)
+  assert.equal(second.json().code, 'ai_operation_conflict')
+  assert.deepEqual(db.prepare('SELECT terminal_state,unknown_facts,historical_facts,result_count FROM operation_correlations WHERE project_id=?').all(a.project.id), beforeA)
+  assert.equal(JSON.stringify(listOperationCorrelations(a.project.id)), beforeExport)
+  assert.equal(listOperationCorrelations(b.project.id).length, 1)
+  const rejected = listOperationCorrelations(b.project.id)[0]!
+  assert.ok(rejected.history_facts.includes('request_rejected'))
+  assert.ok(rejected.history_facts.includes('ai_operation_conflict'))
+  assert.equal(rejected.model.dispatch_count, 0)
+})
+
+
+test('real SSE director stream links the done tool draft and does not turn a clean close into unknown', { timeout: 10000 }, async t => {
+  const f = await fixture()
+  t.mock.method(globalThis, 'fetch', async (_url, init) => draftCompletenessFixtureResponse(init) || response(wireTypes(JSON.parse(String(init?.body)))))
+  const streamed = await app.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/director/chat/stream`, payload: {
+    model_id: f.model.id, mode: 'script', use_tools: true, workflow: { stage: 'outline', intent: 'stage_design' },
+    messages: [{ role: 'user', text: '按已约定范围完成完整设计资料包，保留所有已有文档；生成后先给我预览。' }] } })
+  assert.equal(streamed.statusCode, 200, streamed.body)
+  assert.match(streamed.body, /"type":"done"/)
+  const draft = one<{ id: string }>('SELECT id FROM script_tool_drafts WHERE project_id=? ORDER BY created_at DESC LIMIT 1', f.project.id)!
+  const generationIds = operationCorrelationsByKey(f.project.id, 'director_tool_draft', draft.id)
+  assert.equal(generationIds.length, 1)
+  const generation = reconcileOperationCorrelation(generationIds[0]!)!
+  assert.equal(generation.terminal.state, 'succeeded')
+  assert.equal(generation.unknown_facts.includes('stream_terminal_unobserved'), false)
+  await api('POST', `/api/projects/${f.project.id}/script/director/tool-drafts/${draft.id}/commit`, { version: getToolDraft(f.project.id, draft.id)!.version, approved: true })
+  const commit = reconcileOperationCorrelation(`director-draft:${draft.id}:commit`)!
+  assert.ok(commit.links.some(link => link.kind === 'director_tool_draft' && link.to_id === generationIds[0]))
 })

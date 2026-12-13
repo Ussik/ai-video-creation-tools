@@ -536,8 +536,8 @@ test('an authoritative source success is persisted before a not-dispatched retry
     assert.equal(retry.json().code, 'ai_operation_conflict')
     const view = reconcileOperationCorrelation('retry-source-operation')!
     assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
-    assert.ok(view.unknown_facts.includes('request_rejected'))
-    assert.ok(view.unknown_facts.includes('ai_operation_conflict'))
+    assert.ok(view.history_facts.includes('request_rejected'))
+    assert.ok(view.history_facts.includes('ai_operation_conflict'))
     assert.equal((db.prepare('SELECT terminal_state FROM operation_correlations WHERE id=?').get('retry-source-operation') as { terminal_state: string }).terminal_state, 'succeeded')
     db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'retry-source-operation')
     assert.equal(reconcileOperationCorrelation('retry-source-operation')!.terminal.state, 'succeeded')
@@ -549,12 +549,12 @@ test('a current 200 running receipt is accepted after an older failure, while a 
   recordOperationOutcome(root.id, { terminalState: 'failed', observedAt: 100 })
   recordOperationOutcome(root.id, { terminalState: 'running', observedAt: 200 })
   let view = reconcileOperationCorrelation(root.id)!
-  assert.equal(view.terminal.state, 'running'); assert.equal(view.unknown_facts.includes('late_terminal_ignored'), false)
+  assert.equal(view.terminal.state, 'running'); assert.equal(view.history_facts.includes('late_terminal_ignored'), false)
   recordOperationOutcome(root.id, { terminalState: 'succeeded', observedAt: 300 })
   recordOperationOutcome(root.id, { terminalState: 'running', observedAt: 250 })
   view = reconcileOperationCorrelation(root.id)!
   assert.equal(view.terminal.state, 'succeeded')
-  assert.ok(view.unknown_facts.includes('late_terminal_ignored'))
+  assert.ok(view.history_facts.includes('late_terminal_ignored'))
 })
 
 test('real plan, review, repair and async task responses distinguish candidate completion from adoption', async () => {
@@ -738,7 +738,7 @@ test('canvas commit action receipts separate pre-write rejection, true write fai
       await app.inject({ method: 'POST', url: `/api/projects/${p}/script/canvas/commit`, payload: { run_id: 'commit-run', signature, fail } })
       const view = action()!
       assert.equal(view.terminal.state, expected)
-      if (fail === '409') assert.ok(view.unknown_facts.includes('canvas_preparation_adoption_blocked'))
+      if (fail === '409') assert.ok(view.history_facts.includes('canvas_preparation_adoption_blocked'))
       if (fail === '500') { assert.equal(view.persistence, 'failed'); assert.equal(view.confirmation, 'failed') }
       assert.equal(reconcileOperationCorrelation(prepared.id)!.terminal.state, 'succeeded')
     }
@@ -881,7 +881,7 @@ test('director tool-draft commit and discard are separate actions and late confl
     const late = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-one/commit`, payload: { fail: '409' } })
     assert.equal(late.statusCode, 409)
     view = reconcileOperationCorrelation('director-draft:draft-one:commit')!
-    assert.equal(view.terminal.state, 'succeeded'); assert.ok(view.unknown_facts.includes('request_rejected'))
+    assert.equal(view.terminal.state, 'succeeded'); assert.ok(view.history_facts.includes('request_rejected'))
     const firstConflict = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-three/commit`, payload: { fail: '409' } })
     assert.equal(firstConflict.statusCode, 409)
     const rejectedView = reconcileOperationCorrelation('director-draft:draft-three:commit')!
@@ -889,7 +889,12 @@ test('director tool-draft commit and discard are separate actions and late confl
     db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', 'director-draft:draft-three:commit')
     assert.equal(reconcileOperationCorrelation('director-draft:draft-three:commit')!.terminal.state, 'unknown')
     await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-three/commit`, payload: {} })
-    assert.equal(reconcileOperationCorrelation('director-draft:draft-three:commit')!.terminal.state, 'succeeded')
+    const recovered = reconcileOperationCorrelation('director-draft:draft-three:commit')!
+    assert.equal(recovered.terminal.state, 'succeeded')
+    assert.equal(recovered.unknown_facts.includes('write_not_committed'), false)
+    assert.equal(recovered.unknown_facts.includes('request_rejected'), false)
+    assert.ok(recovered.history_facts.includes('request_rejected'))
+    assert.ok(recovered.history_facts.includes('write_not_committed'))
     const writeFailure = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/director/tool-drafts/draft-four/commit`, payload: { fail: '500' } })
     assert.equal(writeFailure.statusCode, 500)
     const failedView = reconcileOperationCorrelation('director-draft:draft-four:commit')!
@@ -929,8 +934,15 @@ test('cross-project operation aliases cannot merge, delete or resolve another pr
   assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(left.id))
   assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=?').get(right.id))
   assert.equal(resolveOperationCorrelation('shared-alias')!.id, left.id)
-  assert.equal(resolveOperationCorrelation('shared-alias', b), undefined)
+  assert.equal(resolveOperationCorrelation('shared-alias', b)!.id, right.id)
   assert.equal(resolveOperationCorrelation('shared-alias', a)!.id, left.id)
+  const sameA = beginBusinessOperation({ id: 'same-operation-id', projectId: a, domain: 'director' })!
+  const sameB = beginBusinessOperation({ id: 'same-operation-id', projectId: b, domain: 'director' })!
+  assert.notEqual(sameA.id, sameB.id)
+  assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=? AND project_id=?').get(sameA.id, a))
+  assert.ok(db.prepare('SELECT 1 FROM operation_correlations WHERE id=? AND project_id=?').get(sameB.id, b))
+  assert.equal(resolveOperationCorrelation('same-operation-id', a)!.id, sameA.id)
+  assert.equal(resolveOperationCorrelation('same-operation-id', b)!.id, sameB.id)
 })
 
 test('production shape dispatched with delivery unknown is dispatched but not missing dispatch evidence', () => {

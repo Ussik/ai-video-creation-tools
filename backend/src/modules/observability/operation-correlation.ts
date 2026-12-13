@@ -32,7 +32,7 @@ export type OperationReconciliation = {
   model: { attempt_count: number; dispatch_count: number; settlement_count: number; model_success_count: number; metrics_only_count: number;
     auxiliary_dispatch_count: number; unknown_dispatch_count: number; legacy_attempt_count: number; legacy_settled_count: number; result_count: number; reuse_count: number };
   attempts: OperationAttemptReconciliation[]; links: Array<{ kind: string; key_hash: string; from_id: string; to_id: string }>;
-  unknown_facts: string[]; created_at: string; updated_at: string;
+  unknown_facts: string[]; history_facts: string[]; created_at: string; updated_at: string;
 }
 const requestCorrelations = new WeakMap<FastifyRequest, string>()
 const requestStartedAt = new WeakMap<FastifyRequest, number>()
@@ -383,7 +383,8 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
       unknown_dispatch_count: domainFacts?.unknownDispatchCount ?? legacy.attempts.filter(item => item.dispatch === 'unknown').length,
       legacy_attempt_count: legacy.count, legacy_settled_count: legacy.settled,
       result_count: Math.max(resolved.result_count, domainFacts?.resultCount || 0), reuse_count: Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0) },
-    attempts: allAttempts, links: operationCorrelationLinks(resolved.id), unknown_facts: mergeOperationFacts(unknown), created_at: resolved.created_at, updated_at: resolved.updated_at }
+    attempts: allAttempts, links: operationCorrelationLinks(resolved.id), unknown_facts: mergeOperationFacts(unknown),
+    history_facts: mergeOperationFacts(resolved.historical_facts), created_at: resolved.created_at, updated_at: resolved.updated_at }
 }
 
 export function operationCorrelationMetadataForTrace(value: string): OperationCorrelationMetadata | undefined {
@@ -705,6 +706,41 @@ function safe(work: () => void) {
   try { work() } catch { /* Observation never owns business execution. */ }
 }
 
+function observeDirectorStream(reply: { raw: { write: (...args: any[]) => any; once: (event: string, listener: () => void) => unknown } }, target: OperationCorrelationRow) {
+  if (typeof reply.raw.write !== 'function' || typeof reply.raw.once !== 'function') return
+  let done = false, failed = false, buffer = ''
+  const record = (event: Record<string, unknown>) => {
+    const type = String(event.type || '')
+    if (type === 'done') {
+      done = true
+      const keys = stableKeysFrom(event)
+      if (keys.draftId) recordOperationKey(target.id, 'director_tool_draft', keys.draftId)
+      recordOperationOutcome(target.id, { terminalState: 'succeeded', termination: 'completed', confirmation: 'not_requested',
+        persistence: 'not_requested', propagate: false, unknownFacts: keys.draftId ? ['candidate_ready'] : ['reply_completed'] })
+    } else if (type === 'error') {
+      failed = true
+      recordOperationOutcome(target.id, { terminalState: 'failed', termination: 'failed', propagate: false, unknownFacts: ['stream_error'] })
+    }
+  }
+  const inspect = (chunk: unknown) => {
+    try {
+      buffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+      const lines = buffer.split('\n'); buffer = lines.pop() || ''
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue
+        const value: unknown = JSON.parse(line.slice(5).trim())
+        if (value && typeof value === 'object' && !Array.isArray(value)) record(value as Record<string, unknown>)
+      }
+    } catch { /* Never parse or retain response text beyond fixed event fields. */ }
+  }
+  const write = reply.raw.write.bind(reply.raw)
+  reply.raw.write = ((chunk: unknown, ...args: unknown[]) => { inspect(chunk); return write(chunk, ...args) })
+  reply.raw.once('close', () => {
+    if (!done && !failed) recordOperationOutcome(target.id, { terminalState: 'unknown', termination: 'unknown',
+      propagate: false, unknownFacts: ['stream_terminal_unobserved'] })
+  })
+}
+
 export function registerOperationCorrelation(app: FastifyInstance) {
   initOperationCorrelation()
   app.addHook('preHandler', (request, reply, done) => {
@@ -750,6 +786,9 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         } catch { /* A lost response still leaves the business path untouched. */ } }
         request.raw.once('aborted', lost); reply.raw.once('close', lost)
       }
+      if (/\/script\/director\/chat\/stream$/.test(route)) {
+        try { observeDirectorStream(reply, correlation) } catch { /* Observation never blocks the stream. */ }
+      }
       return withOperationCorrelation({ id: correlation.id, projectId, domain, stage: stageForRoute(domain, route), operationId: headerId,
         roundKind: correlation.round_kind, parentId: correlation.parent_id || undefined }, done)
     } catch { return done() }
@@ -783,7 +822,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           requestRejections.add(request)
           recordOperationOutcome(target.id, { observedAt: requestStartedAt.get(request), propagate: false,
             ...(isActionOnlyRoute(request.routeOptions.url || request.url) ? { terminalState: 'unknown', termination: 'unknown' } : {}),
-            unknownFacts: ['request_rejected', requestRejectionCode(parsed), ...(writeReceipt ? ['write_not_committed'] : [])] })
+            historicalFacts: ['request_rejected', requestRejectionCode(parsed), ...(writeReceipt ? ['write_not_committed'] : [])] })
           return
         }
         const outcome = terminalFromPayload(reply.statusCode, parsed, request.raw.aborted, semantics)
@@ -885,9 +924,9 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       const code = safeOperationCode(value?.code)
       if (status && status >= 400 && status < 500) {
         if (target.parent_id) recordOperationOutcome(target.id, { terminalState: 'failed', termination: 'failed',
-          observedAt: requestStartedAt.get(request), propagate: false, unknownFacts: ['request_rejected', code || 'request_rejected'] })
+          observedAt: requestStartedAt.get(request), propagate: false, historicalFacts: ['request_rejected', code || 'request_rejected'] })
         else recordOperationOutcome(target.id, { observedAt: requestStartedAt.get(request), propagate: false,
-          unknownFacts: ['request_rejected', code || 'request_rejected'] })
+          historicalFacts: ['request_rejected', code || 'request_rejected'] })
       } else recordOperationOutcome(target.id, { terminalState: 'failed', termination: 'failed',
         observedAt: requestStartedAt.get(request), propagate: target.parent_id ? false : true })
     })
@@ -908,7 +947,7 @@ export function registerOperationCorrelation(app: FastifyInstance) {
       if (!action) return
       if (reply.statusCode >= 400 && reply.statusCode < 500) {
         recordOperationOutcome(action.id, { terminalState: 'unknown', termination: 'unknown', observedAt: Date.now(),
-          propagate: false, unknownFacts: ['commit_rejected', canvasCommitCodes.get(request) || 'commit_rejected'] })
+          propagate: false, historicalFacts: ['commit_rejected', canvasCommitCodes.get(request) || 'commit_rejected'] })
       } else if (reply.statusCode >= 500) {
         recordOperationOutcome(action.id, { terminalState: 'failed', termination: 'failed', confirmation: 'failed',
           persistence: 'failed', observedAt: Date.now(), propagate: false })
