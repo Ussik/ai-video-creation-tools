@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import Fastify from 'fastify'
+import type { LangfuseBatch, LangfuseSpan } from '../src/infrastructure/observability/langfuse-tracing.js'
+
+const dataDir = await mkdtemp(join(tmpdir(), 'operation-correlation-'))
+process.env.VIDEO_STUDIO_DATA_DIR = dataDir
+const { db, initDb, now } = await import('../src/infrastructure/database/db.js')
+const {
+  beginBusinessOperation, beginOperationRound, listOperationCorrelations, linkOperationAlias, operationCorrelationRuntimeId,
+  reconcileOperationCorrelation, recordOperationDispatch, recordOperationOutcome, recordOperationSettlement, recordOperationTrace,
+  registerOperationCorrelation,
+} = await import('../src/modules/generation/operation-correlation-store.js')
+const { registerAiOperations } = await import('../src/modules/generation/ai-operations.js')
+const { registerModelRequestObservation, initModelRequestObservation } = await import('../src/modules/generation/model-request-observation.js')
+const { currentModelRequestContext } = await import('../src/modules/generation/model-task-policy.js')
+const { createLangfuseTracer, readLangfuseConfig } = await import('../src/infrastructure/observability/langfuse-tracing.js')
+initDb()
+initModelRequestObservation()
+after(async () => { db.close(); await rm(dataDir, { recursive: true, force: true }) })
+
+function project(name = '关联项目') {
+  const id = `p-${Math.random().toString(36).slice(2)}`
+  db.prepare('INSERT INTO projects (id,name,created_at,updated_at) VALUES (?,?,?,?)').run(id, name, now(), now())
+  return id
+}
+function metadata(span: LangfuseSpan) {
+  return Object.fromEntries(span.attributes.filter(item => item.key.startsWith('langfuse.observation.metadata.'))
+    .map(item => [item.key.slice('langfuse.observation.metadata.'.length), JSON.parse(item.value.stringValue!)]))
+}
+function enabled(overrides: NodeJS.ProcessEnv = {}) {
+  return readLangfuseConfig({ LANGFUSE_TRACING: 'true', LANGFUSE_PUBLIC_KEY: 'pk-test', LANGFUSE_SECRET_KEY: 'sk-test',
+    LANGFUSE_BASE_URL: 'http://localhost:3035', ...overrides })
+}
+function capture() {
+  const batches: LangfuseBatch[] = []
+  const tracer = createLangfuseTracer(enabled(), { salt: 'correlation-test-salt', random: () => 0, now: () => 1770000000000,
+    clientFactory: () => ({ async send(batch) { batches.push(structuredClone(batch)) } }) })
+  return { tracer, batches, spans: () => batches.flatMap(batch => batch.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans))) }
+}
+
+test('same business operation owns two child rounds with one parent and immutable attempt facts', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-rounds', projectId: p, domain: 'storyboard', operationId: 'op-rounds', stage: 'storyboard_planning' })!
+  const first = beginOperationRound(root.id, { domain: 'storyboard', roundKind: 'subtask', roundKey: 'round-one', stage: 'storyboard_generation' })!
+  const second = beginOperationRound(root.id, { domain: 'storyboard', roundKind: 'recovery', roundKey: 'round-two', stage: 'storyboard_repair' })!
+  assert.equal(first.parent_id, root.id); assert.equal(second.parent_id, root.id)
+  assert.equal(first.round_index, 0); assert.equal(second.round_index, 1)
+  recordOperationDispatch(first.id, { requestId: 'req-one', modelTaskId: 'storyboard:first', stage: 'storyboard_generation', transportKind: 'text' })
+  recordOperationSettlement(first.id, { requestId: 'req-one', delivery: 'completed', httpStatus: 200 })
+  recordOperationDispatch(second.id, { requestId: 'req-two', modelTaskId: 'storyboard:second', stage: 'storyboard_repair', transportKind: 'text' })
+  recordOperationSettlement(second.id, { requestId: 'req-two', delivery: 'completed', httpStatus: 200 })
+  recordOperationOutcome(root.id, { terminalState: 'succeeded', resultCount: 2, reuseCount: 1 })
+  const parent = reconcileOperationCorrelation(root.id)!
+  const one = reconcileOperationCorrelation(first.id)!, two = reconcileOperationCorrelation(second.id)!
+  assert.equal(parent.terminal.state, 'succeeded')
+  assert.equal(parent.model.model_success_count, 0, 'child work is not promoted to the parent count')
+  assert.equal(one.parent_id, root.id); assert.equal(two.parent_id, root.id)
+  assert.equal(one.model.model_success_count, 1); assert.equal(two.model.model_success_count, 1)
+  assert.equal(listOperationCorrelations(p).length, 3)
+})
+
+test('a completed parent with metrics but no dispatch never counts as model success', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-metrics-only', projectId: p, domain: 'canvas', operationId: 'op-metrics-only' })!
+  recordOperationSettlement(root.id, { requestId: 'metrics-only-request', delivery: 'completed', httpStatus: 200 })
+  recordOperationOutcome(root.id, { terminalState: 'succeeded' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.terminal.business_success, true)
+  assert.equal(view.model.dispatch_count, 0); assert.equal(view.model.model_success_count, 0)
+  assert.equal(view.model.metrics_only_count, 1); assert.equal(view.attempts[0]!.model_success, false)
+  assert.ok(view.unknown_facts.includes('zero_dispatch_success'))
+})
+
+test('legacy settled metric rows without dispatch evidence stay non-success', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-legacy-metric', projectId: p, domain: 'canvas', modelTaskId: 'legacy-metric-task' })!
+  db.prepare(`INSERT INTO model_request_tasks(id,project_id,label,owner,state,usage,created_at,updated_at)
+    VALUES('legacy-metric-task',?,'历史指标','request','succeeded','{}',?,?)`).run(p, now(), now())
+  db.prepare(`INSERT INTO model_request_attempts(task_id,id,state,metrics,updated_at)
+    VALUES('legacy-metric-task','legacy-request','settled',?,?)`).run(JSON.stringify({ delivery: 'completed', transport_kind: 'text' }), now())
+  recordOperationOutcome(root.id, { terminalState: 'succeeded' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.model.legacy_attempt_count, 1); assert.equal(view.model.legacy_settled_count, 1)
+  assert.equal(view.model.model_success_count, 0)
+  assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
+})
+
+test('cancellation and a missing trace are explicit, never a successful model claim', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-cancel', projectId: p, domain: 'director', operationId: 'op-cancel' })!
+  recordOperationTrace(root.id, { trace_state: 'absent' })
+  recordOperationDispatch(root.id, { requestId: 'cancel-request', modelTaskId: 'director:cancel', transportKind: 'text' })
+  recordOperationSettlement(root.id, { requestId: 'cancel-request', delivery: 'unknown', failureReason: 'disconnected' })
+  recordOperationOutcome(root.id, { terminalState: 'cancelled', termination: 'cancelled' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.terminal.state, 'cancelled'); assert.equal(view.terminal.termination, 'cancelled')
+  assert.equal(view.terminal.business_success, false); assert.equal(view.model.model_success_count, 0)
+  assert.equal(view.trace.state, 'absent'); assert.ok(view.unknown_facts.includes('trace_correlation_unknown'))
+})
+
+test('a prior validation failure remains visible after a later successful attempt', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-validation-history', projectId: p, domain: 'source', operationId: 'op-validation-history' })!
+  recordOperationDispatch(root.id, { requestId: 'validation-bad', modelTaskId: 'source:one', transportKind: 'text' })
+  recordOperationSettlement(root.id, { requestId: 'validation-bad', delivery: 'completed', httpStatus: 200 })
+  recordOperationOutcome(root.id, { terminalState: 'running', unknownFacts: ['validation_invalid_contract'] })
+  recordOperationDispatch(root.id, { requestId: 'validation-good', modelTaskId: 'source:one', transportKind: 'text' })
+  recordOperationSettlement(root.id, { requestId: 'validation-good', delivery: 'completed', httpStatus: 200 })
+  recordOperationOutcome(root.id, { terminalState: 'succeeded', resultCount: 1 })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.model.dispatch_count, 2); assert.equal(view.model.model_success_count, 2)
+  assert.equal(view.terminal.state, 'succeeded'); assert.ok(view.unknown_facts.includes('validation_invalid_contract'))
+})
+
+test('confirmation followed by a persistence failure is terminal failure, not success', () => {
+  const p = project(), root = beginBusinessOperation({ id: 'op-save-failure', projectId: p, domain: 'canvas', operationId: 'op-save-failure' })!
+  recordOperationDispatch(root.id, { requestId: 'save-request', modelTaskId: 'canvas:run', transportKind: 'text' })
+  recordOperationSettlement(root.id, { requestId: 'save-request', delivery: 'completed', httpStatus: 200 })
+  recordOperationOutcome(root.id, { terminalState: 'succeeded', confirmation: 'confirmed', persistence: 'saved' })
+  recordOperationOutcome(root.id, { persistence: 'failed' })
+  const view = reconcileOperationCorrelation(root.id)!
+  assert.equal(view.confirmation, 'confirmed'); assert.equal(view.persistence, 'failed')
+  assert.equal(view.terminal.state, 'failed'); assert.equal(view.terminal.termination, 'failed')
+  assert.equal(view.terminal.business_success, false)
+})
+
+test('a process restart preserves known terminal facts and turns only running work into unknown interruption', () => {
+  const p = project()
+  const known = beginBusinessOperation({ id: 'op-known-restart', projectId: p, domain: 'storyboard' })!
+  recordOperationOutcome(known.id, { terminalState: 'succeeded' })
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', known.id)
+  assert.equal(reconcileOperationCorrelation(known.id)!.terminal.state, 'succeeded')
+  const running = beginBusinessOperation({ id: 'op-running-restart', projectId: p, domain: 'storyboard' })!
+  recordOperationDispatch(running.id, { requestId: 'restart-request', transportKind: 'text' })
+  assert.notEqual(operationCorrelationRuntimeId.length, 0)
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', running.id)
+  const view = reconcileOperationCorrelation(running.id)!
+  assert.equal(view.terminal.state, 'interrupted'); assert.equal(view.terminal.termination, 'unknown')
+  assert.equal(view.terminal.business_success, false); assert.ok(view.unknown_facts.includes('restart_unknown_outcome'))
+})
+
+test('trace export keeps only salted references, fixed categories and counts', async () => {
+  const c = capture(), privateId = 'PRIVATE_OPERATION_ID'
+  const correlation = { operation_id: privateId, parent_operation_id: 'PRIVATE_PARENT_ID', business_task_id: 'PRIVATE_BUSINESS_TASK',
+    model_task_id: 'PRIVATE_MODEL_TASK', domain: 'source' as const, round_kind: 'recovery' as const, round_index: 2,
+    environment: 'test' as const, build_version: '1.2.3', contract_version: 'contract-v3', validation_version: 'validator-v4',
+    stage: 'source_analysis', quota_source: 'task' as const, trace_state: 'present' as const, trace_id: 'a'.repeat(32),
+    root_span_id: 'b'.repeat(16), terminal_state: 'succeeded' as const, termination: 'completed' as const,
+    confirmation_state: 'confirmed' as const, persistence_state: 'saved' as const, business_success: true,
+    result_count: 2, reuse_count: 1, model_dispatch_count: 3, model_settlement_count: 3, model_success_count: 2, metrics_only_count: 1,
+    unknown_facts: ['trace_correlation_unknown', 'PRIVATE raw error text'] }
+  const observation = c.tracer.observation({ taskId: 'PRIVATE_TASK_ID', projectId: 'PRIVATE_PROJECT', owner: 'request', correlation })
+  observation.dispatch({ request_id: 'PRIVATE_REQUEST_ID', transport_kind: 'text' })
+  observation.metrics({ request_id: 'PRIVATE_REQUEST_ID', delivery: 'completed', input_tokens: 4, output_tokens: 2 })
+  observation.finish('succeeded', correlation)
+  await c.tracer.flush()
+  const raw = JSON.stringify(c.batches)
+  for (const secret of [privateId, 'PRIVATE_PARENT_ID', 'PRIVATE_BUSINESS_TASK', 'PRIVATE_MODEL_TASK', 'PRIVATE_TASK_ID',
+    'PRIVATE_PROJECT', 'PRIVATE_REQUEST_ID', 'PRIVATE raw error text', 'a'.repeat(32), 'b'.repeat(16)]) assert.equal(raw.includes(secret), false, secret)
+  const root = c.spans().find(span => !span.parentSpanId)!
+  const data = metadata(root)
+  assert.equal(root.name, 'ai_operation')
+  for (const key of ['operation_ref', 'parent_operation_ref', 'business_task_ref', 'model_task_ref', 'trace_ref', 'root_span_ref']) assert.match(String(data[key]), /^[a-f0-9]{64}$/, key)
+  assert.equal(data.correlation_domain, 'source'); assert.equal(data.correlation_round, 'recovery'); assert.equal(data.correlation_round_index, 2)
+  assert.equal(data.environment, 'test'); assert.equal(data.build_version, '1.2.3'); assert.equal(data.contract_version, 'contract-v3')
+  assert.equal(data.validation_version, 'validator-v4'); assert.equal(data.correlation_stage, 'source_analysis'); assert.equal(data.quota_source, 'task')
+  assert.equal(data.trace_state, 'present'); assert.equal(data.terminal_state, 'succeeded'); assert.equal(data.termination, 'completed')
+  assert.equal(data.confirmation_state, 'confirmed'); assert.equal(data.persistence_state, 'saved'); assert.equal(data.business_success, true)
+  assert.deepEqual([data.result_count, data.reuse_count, data.operation_model_dispatch_count, data.operation_model_settlement_count,
+    data.operation_model_success_count, data.operation_metrics_only_count], [2, 1, 3, 3, 2, 1])
+  assert.equal(data.model_dispatch_count, 1, 'the trace keeps its own actual child dispatch count')
+  assert.deepEqual(data.unknown_facts, ['trace_correlation_unknown'])
+  assert.equal(root.attributes.find(item => item.key === 'langfuse.trace.name')?.value.stringValue, 'ai_operation')
+})
+
+test('an exporter failure cannot change the business result or throw', async () => {
+  const tracer = createLangfuseTracer(enabled(), { clientFactory: () => { throw new Error('PRIVATE exporter failure') } })
+  const observation = tracer.observation({ taskId: 'private-task', owner: 'request', correlation: { operation_id: 'safe-operation', domain: 'canvas', terminal_state: 'succeeded' } })
+  assert.doesNotThrow(() => { observation.dispatch({ request_id: 'private-request' }); observation.metrics({ request_id: 'private-request' }); observation.finish('succeeded') })
+  await tracer.flush()
+  assert.ok(tracer.status().failed > 0)
+  const p = project(), root = beginBusinessOperation({ id: 'op-export-failure', projectId: p, domain: 'canvas' })!
+  recordOperationOutcome(root.id, { terminalState: 'succeeded' })
+  assert.equal(reconcileOperationCorrelation(root.id)!.terminal.state, 'succeeded')
+})
+
+test('one HTTP acceptance creates a stable operation, aliases the domain id and records a dispatched model success', async () => {
+  const app = Fastify()
+  registerOperationCorrelation(app); registerModelRequestObservation(app); registerAiOperations(app)
+  app.post('/api/projects/:id/script/source/analysis', async () => {
+    const context = currentModelRequestContext()!
+    context.onDispatch?.({ request_id: 'http-request', transport_kind: 'text', operation_stage: 'source_analysis' })
+    context.onMetrics?.({ request_id: 'http-request', delivery: 'completed', http_status: 200 })
+    return { id: 'http-analysis-id', status: 'ready' }
+  })
+  const p = project()
+  try {
+    const response = await app.inject({ method: 'POST', url: `/api/projects/${p}/script/source/analysis`, headers: { 'x-ai-operation-id': 'http-operation' }, payload: {} })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.headers['x-ai-operation-id'], 'http-operation')
+    const view = reconcileOperationCorrelation('http-operation')!
+    assert.equal(view.domain, 'source'); assert.equal(view.operation_id, 'http-operation')
+    assert.equal(view.terminal.state, 'succeeded'); assert.equal(view.model.model_success_count, 1)
+    assert.ok(db.prepare('SELECT 1 FROM operation_correlation_aliases WHERE alias=? AND correlation_id=?').get('source:http-analysis-id', 'http-operation'))
+    assert.ok((await app.inject({ method: 'GET', url: `/api/projects/${p}/operation-correlations` })).json().some((item: { id: string }) => item.id === 'http-operation'))
+  } finally { await app.close() }
+})
+
+test('director, storyboard, canvas and source keep their own domain aliases and explicit unknowns', () => {
+  const p = project()
+  for (const [domain, alias] of [['source', 'source:one'], ['director', 'director:one'], ['storyboard', 'storyboard:one'], ['canvas', 'canvas:one']] as const) {
+    const root = beginBusinessOperation({ id: `op-${domain}`, projectId: p, domain })!
+    linkOperationAlias(root.id, alias)
+    const view = reconcileOperationCorrelation(alias)!
+    assert.equal(view.id, `op-${domain}`); assert.equal(view.domain, domain)
+    assert.equal(view.trace.state, 'unknown'); assert.ok(view.unknown_facts.includes('trace_correlation_unknown'))
+  }
+})

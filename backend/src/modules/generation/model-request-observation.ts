@@ -5,6 +5,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { all, db, now, required, type Project } from '../../infrastructure/database/db.js'
 import { createScriptRequestUsage, withTextRequestUsage, type ScriptRequestUsage } from '../../infrastructure/providers/text-request-usage.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext, type ModelTaskPolicy, type ModelUnitProgress } from './model-task-policy.js'
+import { currentOperationCorrelation } from '../../infrastructure/observability/operation-correlation-context.js'
+import { correlationIdForModelTask, operationCorrelationMetadataForTrace, recordOperationDispatch, recordOperationSettlement, recordOperationTrace } from './operation-correlation-store.js'
 
 type Owner = 'request' | 'job' | 'director'
 type ObservationOptions = { taskId?: string; projectId?: string; modelId?: string; providerId?: string; route?: string; label: string; owner: Owner; signal?: AbortSignal; policy?: ModelTaskPolicy; operationStage?: ModelOperationStage }
@@ -105,12 +107,17 @@ export function initModelRequestObservation() {
 export function createModelRequestObservation(options: ObservationOptions, tracer: LangfuseTracer = getLangfuseTracer()) {
   const id = options.taskId || randomUUID()
   const parentId = currentModelRequestContext()?.taskId
+  const correlationId = currentOperationCorrelation()?.id || correlationIdForModelTask(id, options.projectId)
+  const correlationForTrace = () => {
+    try { return correlationId ? operationCorrelationMetadataForTrace(correlationId) : undefined } catch { return undefined }
+  }
   let parentLinked = false
   // Export is subordinate to the existing local observation. A failed client
   // or exporter cannot prevent dispatch, change its result or create a retry.
   const quietTrace = (work: () => void) => { try { work() } catch { /* Tracing never owns execution. */ } }
+  const safelyCorrelation = (work: () => void) => { try { work() } catch { /* Correlation never owns execution. */ } }
   let trace: ReturnType<LangfuseTracer['observation']> | undefined
-  quietTrace(() => { trace = tracer.observation({ taskId: id, projectId: options.projectId, modelId: options.modelId, providerId: options.providerId, route: options.route, operationStage: options.operationStage, owner: options.owner, label: options.label }) })
+  quietTrace(() => { trace = tracer.observation({ taskId: id, projectId: options.projectId, modelId: options.modelId, providerId: options.providerId, route: options.route, operationStage: options.operationStage, owner: options.owner, label: options.label, correlation: correlationForTrace() }) })
   const previous = options.taskId ? db.prepare('SELECT usage,progress,results FROM model_request_tasks WHERE id=?').get(id) as {usage: string; progress: string; results: string} | undefined : undefined
   let usage = createScriptRequestUsage()
   if (previous) { try { usage = JSON.parse(previous.usage) as ScriptRequestUsage } catch { throw new Error('任务用量记录损坏，不能丢弃后重新派发') } }
@@ -127,8 +134,10 @@ export function createModelRequestObservation(options: ObservationOptions, trace
   const isCurrent = () => !closed && observationOwners.get(id) === owner
   const canObserve = () => isCurrent() && !options.signal?.aborted
   const persistTrace = () => {
-    const correlation = trace?.correlation?.()
-    if (correlation && isCurrent()) db.prepare('UPDATE model_request_tasks SET trace_context=? WHERE id=?').run(JSON.stringify(correlation), id)
+    const traceContext = trace?.correlation?.()
+    if (traceContext && isCurrent()) db.prepare('UPDATE model_request_tasks SET trace_context=? WHERE id=?').run(JSON.stringify(traceContext), id)
+    if (correlationId) safelyCorrelation(() => recordOperationTrace(correlationId, { ...traceContext,
+      trace_state: traceContext?.trace_id ? 'present' : traceContext?.reason === 'not_sampled' ? 'unsampled' : traceContext?.enabled === false ? 'disabled' : 'unknown' }))
   }
   const persist = () => {
     if (!isCurrent()) return
@@ -167,7 +176,7 @@ export function createModelRequestObservation(options: ObservationOptions, trace
   const safely = (work: () => void) => { try { work() } catch (error) { console.error('模型请求记录保存失败', error) } }
   const finish = (next: 'succeeded' | 'failed' | 'cancelled') => {
     if (closed) return
-    state = next; safely(persist); quietTrace(() => { trace?.finish(next); persistTrace() }); closed = true
+    state = next; safely(persist); quietTrace(() => { trace?.finish(next, correlationForTrace()); persistTrace() }); closed = true
     if (observationOwners.get(id) === owner) observationOwners.delete(id)
     options.signal?.removeEventListener('abort', aborted)
   }
@@ -198,7 +207,10 @@ export function createModelRequestObservation(options: ObservationOptions, trace
           const unit = Object.fromEntries(Object.entries(context?.operationUnit || {}).filter(([, value]) => value !== undefined))
           const metrics = safeModelMetrics({ ...safeModelMetrics(value), ...unit, ...(stage ? { operation_stage: stage } : {}) })
           if (typeof metrics.request_id === 'string') dispatchedRequests.add(metrics.request_id)
-          safely(() => observe(metrics, false)); quietTrace(() => { const traceStage = context?.traceStage; trace?.dispatch({ ...metrics, ...(traceStage ? { trace_stage: traceStage } : {}) }); persistTrace() })
+          safely(() => observe(metrics, false)); safelyCorrelation(() => recordOperationDispatch(correlationId, { requestId: metrics.request_id,
+            modelTaskId: id, projectId: options.projectId, stage: metrics.operation_stage, transportKind: metrics.transport_kind,
+            resultReused: metrics.checkpoint_reused, resultCount: metrics.unit_count, reuseCount: metrics.checkpoint_reused === true ? 1 : 0 }))
+          quietTrace(() => { const traceStage = context?.traceStage; trace?.dispatch({ ...metrics, ...(traceStage ? { trace_stage: traceStage } : {}) }); persistTrace() })
         },
         onActivity: value => {
           if (!canObserve()) return
@@ -225,11 +237,15 @@ export function createModelRequestObservation(options: ObservationOptions, trace
             // A finished root may still receive a dispatched child's final
             // usage. Settle only that attempt; never save the stale aggregate
             // over a resumed execution or create a new rejected dispatch.
-            if (typeof metrics.request_id !== 'string' || !dispatchedRequests.has(metrics.request_id)) return
-            safely(() => db.prepare(`UPDATE model_request_attempts SET state='settled',metrics=json_patch(metrics,?),updated_at=?
+            const requestId = typeof metrics.request_id === 'string' ? metrics.request_id : undefined
+            if (requestId && dispatchedRequests.has(requestId)) safely(() => db.prepare(`UPDATE model_request_attempts SET state='settled',metrics=json_patch(metrics,?),updated_at=?
               WHERE task_id=? AND id=? AND (state='dispatched' OR json_extract(metrics,'$.delivery')='unknown')`)
-              .run(JSON.stringify(metrics), now(), id, metrics.request_id))
+              .run(JSON.stringify(metrics), now(), id, requestId))
           }
+          safelyCorrelation(() => recordOperationSettlement(correlationId, { requestId: metrics.request_id, modelTaskId: id,
+            stage: metrics.operation_stage, delivery: metrics.delivery, failureReason: metrics.failure_reason,
+            httpStatus: metrics.http_status, outputStarted: metrics.output_started, resultReused: metrics.checkpoint_reused,
+            resultCount: metrics.unit_count, reuseCount: metrics.checkpoint_reused === true ? 1 : 0 }))
           quietTrace(() => trace?.metrics(metrics))
         } },
       () => withTextRequestUsage({ usage, signal: options.signal, onUpdate(_usage, phase) {

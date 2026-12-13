@@ -12,6 +12,7 @@ import { withScriptCheckpointModelMigration, migrateCompleteScriptDrafts } from 
 import { generateLongFormDocument, generateLongFormObject } from './modules/generation/long-form-output.js'
 import { creativeGenerationSteps, creativeInputHash, creativeModelIdentity, withCreativeRequest } from './modules/skills/creative-model-state.js'
 import { registerModelRequestObservation, observeModelTask } from './modules/generation/model-request-observation.js'
+import { registerOperationCorrelation } from './modules/generation/operation-correlation-store.js'
 import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext } from './modules/generation/model-task-policy.js'
 import { reportModelResult, withModelOperationStage } from './modules/generation/model-result-observation.js'
 import { classifyAiFailure } from './modules/generation/ai-execution-state.js'
@@ -2866,6 +2867,7 @@ export function buildApp(): FastifyInstance {
   initDb()
   migrateEffectiveManuscripts(scriptSourceBeforeNormalization)
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 })
+  registerOperationCorrelation(app)
   registerModelRequestObservation(app)
   registerAiOperations(app)
   registerBusinessTaskHistory(app)
