@@ -9,6 +9,7 @@
  *   node --import tsx scripts/workflow-replay-correlation.mjs
  *   node --import tsx scripts/workflow-replay-correlation.mjs --strict
  */
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -175,6 +176,17 @@ try {
   const failedRestart = view(failedOp)
   const failedRestartHistory = unknownViolations(failedRestart.reconciled?.history_facts, rejectionHistoryPolicy)
   const failedRestartCurrentForbidden = forbiddenFacts(failedRestart.reconciled?.unknown_facts, forbiddenCurrent)
+  // Real same-DB restart in a separate process: read the persisted record again.
+  const childPath = fileURLToPath(new URL('./workflow-replay-correlation-restart-child.mjs', import.meta.url))
+  const child = spawnSync(process.execPath, ['--import', 'tsx', childPath, failedOp], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, VIDEO_STUDIO_DATA_DIR: process.env.VIDEO_STUDIO_DATA_DIR || dataDir },
+    encoding: 'utf8',
+  })
+  let realRestart
+  try { realRestart = JSON.parse(String(child.stdout || '').trim().split('\n').at(-1) || '') } catch { realRestart = undefined }
+  const realRestartHistory = unknownViolations(realRestart?.history, rejectionHistoryPolicy)
+  const realRestartCurrentForbidden = forbiddenFacts(realRestart?.unknown, forbiddenCurrent)
   record('failed-receipt', { status: 409, code: 'ai_source_conflict', terminal: 'failed', termination: 'failed', confirmation: 'unknown', persistence: 'unknown',
     rejectedHistory: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], dispatch: 0, officialWrites: 0, sameAlias: true, restart: 'failed' },
   { status: failedResponse.statusCode, bodyCode: failedBody?.code, ...receipt(failedView), alias: failedView.resolved?.operation_id,
@@ -183,6 +195,8 @@ try {
     shots: failedShots, planRequests: failedPlans, acceptances: failedAcceptances,
     restart: failedRestart.reconciled?.terminal?.state, restartTermination: failedRestart.reconciled?.terminal?.termination,
     restartHistory: failedRestartHistory, restartCurrentForbidden: failedRestartCurrentForbidden,
+    realRestart, realRestartStatus: child.status, realRestartError: child.status === 0 ? undefined : String(child.stderr || '').slice(0, 400),
+    realRestartHistory, realRestartCurrentForbidden,
     ok: failedResponse.statusCode === 409 && failedBody?.code === 'ai_source_conflict'
       && sameOperation(failedView.resolved?.operation_id, failedOp)
       && failedView.reconciled?.terminal?.state === 'failed' && failedView.reconciled?.terminal?.termination === 'failed'
@@ -194,7 +208,10 @@ try {
       && failedShots === 0 && failedPlans === 0 && failedAcceptances === 0
       && failedRestart.reconciled?.terminal?.state === 'failed' && failedRestart.reconciled?.terminal?.termination === 'failed'
       && failedRestartHistory.unexpected.length === 0 && failedRestartHistory.missing.length === 0
-      && failedRestartCurrentForbidden.length === 0 })
+      && failedRestartCurrentForbidden.length === 0
+      && child.status === 0 && realRestart?.terminal === 'failed' && realRestart?.termination === 'failed'
+      && realRestartHistory.unexpected.length === 0 && realRestartHistory.missing.length === 0
+      && realRestartCurrentForbidden.length === 0 })
 
   const rejectThenSuccess = await setup()
   const rejectThenSuccessOp = `page-reject-success-${randomUUID()}`
