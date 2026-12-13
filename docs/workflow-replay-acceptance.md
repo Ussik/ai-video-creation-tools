@@ -1,8 +1,8 @@
 # 剧本冻结到画布的离线验收基线
 
 > 固定基线：main `7a9d735257e7fb1faa35e25406d67ff8564fd01b`。
-> 核对日期：2026-12-14。实际产品：本 PR #27 当前树（产品行为=基线）+ 从 `7a9d735` 一次性完整叠加现行 #29 `cffe0ab8b651c5e6d0fe50adeb6deed932a1885b`、#28 `7d5492c870b3f3a1f4a62340423ad9a491404425`；旧组合 `16763fd` + `712ae58` 另列对照。被测代码 SHA：`117496744b69fcbf9c8be523259eb0cc0b564972`；本文件随后的文档提交仅改文档，不影响测试结果。脚本：本 PR 当前 `scripts/workflow-replay-gaps.mjs`（读取外部 `workflow-replay-expected.json` 的 32 项）与 `scripts/workflow-replay-correlation.mjs`（读取同一外部清单的 17 项）。
-> 本次返修起点：PR 分支 `Ussik/workflow-replay` `39015c45e81153d2a2506dc4960deb634b935006`；本轮代码提交 `1174967`，文档提交单独列在报告中。
+> 核对日期：2026-12-14。实际产品：本 PR #27 当前树（产品行为=基线）+ 从 `7a9d735` 一次性完整叠加现行 #29 `cffe0ab8b651c5e6d0fe50adeb6deed932a1885b`、#28 `7d5492c870b3f3a1f4a62340423ad9a491404425`；旧组合 `16763fd` + `712ae58` 另列对照。被测代码 SHA：`97aa134a7088fb2f13ee45ea2e2c9866d5ec2989`；本文件随后的文档提交仅改文档，不影响测试结果。脚本：本 PR 当前 `scripts/workflow-replay-gaps.mjs`（读取外部 `workflow-replay-expected.json` 的 32 项）与 `scripts/workflow-replay-correlation.mjs`（读取同一外部清单的 17 项）。
+> 本次返修起点：PR 分支 `Ussik/workflow-replay` `39015c45e81153d2a2506dc4960deb634b935006`；本轮代码提交 `97aa134`，文档提交单独列在报告中。
 > 历史对照版本：旧分镜 `2dcadd7b902c169ec9e777704acda890a5518000`；新分镜 `0a9cc75030a882f8f2e69557495dedbb38bdb0d9`；旧追踪 `9865b8150604da93cb42e6f8ea0a47f402733fbe`、`c319e4873d7d6540e2f4d5affd5526a96f95d380`、更旧 `3b8c28644c44eeefbf647356b15aeb06177b6fcc`。
 > 验收 PR：<https://github.com/Ussik/ai-video-creation-tools/pull/27>。
 > 本记录只使用隔离临时数据库、合成原稿和模拟文本供应商；不代表真实模型质量、时延、费用、真实媒体生成或真实画布节点写入。
@@ -16,7 +16,7 @@ set -e
 WORK=$(mktemp -d)
 REPO=/path/to/ai-video-creation-tools
 BASE=7a9d735257e7fb1faa35e25406d67ff8564fd01b
-PR=117496744b69fcbf9c8be523259eb0cc0b564972   # 被测代码 SHA；随后仅文档提交
+PR=97aa134a7088fb2f13ee45ea2e2c9866d5ec2989   # 被测代码 SHA；随后仅文档提交
 export VIDEO_STUDIO_DATA_DIR="$WORK/db"
 mkdir -p "$VIDEO_STUDIO_DATA_DIR"
 
@@ -202,7 +202,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 ```bash
 set -e
 BASE=7a9d735257e7fb1faa35e25406d67ff8564fd01b
-PR=117496744b69fcbf9c8be523259eb0cc0b564972   # 被测代码 SHA
+PR=97aa134a7088fb2f13ee45ea2e2c9866d5ec2989   # 被测代码 SHA
 A29=cffe0ab8b651c5e6d0fe50adeb6deed932a1885b
 A28=7d5492c870b3f3a1f4a62340423ad9a491404425
 B29=16763fd67b86b2a2908bfb16f3a4130b64aecaf0
@@ -307,7 +307,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | 基线 7a9d735（无追踪模块） | `supported=false`，明确标为未支持，strict 1，不是通过 |
 | 成功写入回执 | 200；correlation `terminal=succeeded`、`confirmation=confirmed`、`persistence=saved`、`model_dispatch=0`，operation alias 两端非空且同一 |
 | 同操作重试 | 两次 200，第二次 `replayed=true`；同一非空 correlation/alias，`shot_plan_requests=1`、`shots=2`，无重复建档 |
-| 首次明确拒绝 | 409 `ai_source_conflict`；业务 correlation `terminal=failed`、`termination=failed`、`confirmation/persistence=unknown`；拒绝原因在 view 的 `history_facts`（持久列 `historical_facts`）含 `request_rejected`、`ai_source_conflict`、`write_not_committed`，当前 `unknown_facts` 不携带；`model_dispatch=0`，镜头/规划请求/验收 0；同库重启后仍 `failed` |
+| 首次明确拒绝 | 409 `ai_source_conflict`；业务 correlation `terminal=failed`、`termination=failed`、`confirmation/persistence=unknown`；拒绝原因在 view 的 `history_facts`（持久列 `historical_facts`）含 `request_rejected`、`ai_source_conflict`、`write_not_committed`，当前 `unknown_facts` 不携带；`model_dispatch=0`，镜头/规划请求/验收 0；独立进程重启（同库）后仍 `failed` |
 | 先拒后同请求成功 | 首次 409 `ai_source_conflict`，随后同 `request_id`/operation 正确提交 200 `succeeded/confirmed/saved`；history 保留拒绝原因，当前 unknown 不携带；`shot_plan_requests=1`、`shots=2` |
 | 成功后迟到 409 | 成功 200 后再发错误签名 409；终态仍 `succeeded/confirmed/saved`，history 保留拒绝原因，当前 unknown 不携带；`shot_plan_requests=1`、`shots=2`，不回退或追加写入 |
 | 画布交接 | 200，`links` 含 `canvas_handoff_commit`，回执 `succeeded/confirmed/saved`，验收 `verified`，交接回执可追到原 commit |
