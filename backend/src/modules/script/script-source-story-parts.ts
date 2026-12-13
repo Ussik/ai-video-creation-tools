@@ -1526,10 +1526,10 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       stage.sort((a, b) => priority(b) - priority(a))
     }
     const scope = state.story_run_scope
-    const runnable = scope ? stage.filter(task => {
-      const saved = checkpoint.tasks.find(item => item.key === task.key)
-      return saved?.result !== undefined || scope.keys.includes(task.key)
-    }) : stage
+    // Outside the confirmed scope, a completed task is only carried forward;
+    // it is never re-executed or revalidated in a way that could delete and
+    // re-purchase its saved result during this round.
+    const runnable = scope ? stage.filter(task => scope.keys.includes(task.key)) : stage
     const settled = await settleBounded(runnable, reconciling ? 1 : concurrency, signal,
       task => completeTask(task, tasks.findIndex(item => item.key === task.key)), continueAfterFailure)
     // Do not close the parent budget while a dispatched sibling is still
@@ -1543,7 +1543,9 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     const settledByKey = new Map(runnable.map((task, index) => [task.key, settled[index]]))
     for (const task of tasks.slice(start, end)) {
       const result = settledByKey.get(task.key)
+      const saved = checkpoint.tasks.find(item => item.key === task.key)
       if (result?.status === 'fulfilled') results.push(result.value)
+      else if (result === undefined && saved?.result !== undefined) results.push(saved.result as Result)
       else results.push(undefined as unknown as Result)
     }
   }
@@ -1586,8 +1588,14 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       mergeTasks.push(task)
     }
     if (state.story_run_scope && mergeTasks.some(task => !state.story_run_scope!.keys.includes(task.key))) {
-      // Dynamic merge is a new paid work unit; it must be shown and confirmed,
-      // never attached to an unrelated gap round.
+      // Dynamic merge is a new paid work unit; persist a visible todo instead
+      // of attaching it to an unrelated gap round.
+      for (const task of mergeTasks) {
+        let saved = checkpoint.tasks.find(item => item.key === task.key)
+        if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved) }
+        if (saved.result === undefined) saved.execution = { status: 'blocked', message: '人物归并未包含在本次确认范围，需刷新后单独确认。' }
+      }
+      persist()
       throw Object.assign(new Error('人物归并未包含在本次确认范围，已保留人物结果供后续处理。'), {
         code: 'source_scope_deferred', retryable: false,
       })

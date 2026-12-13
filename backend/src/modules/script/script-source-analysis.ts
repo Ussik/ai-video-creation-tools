@@ -13,7 +13,7 @@ import { recoverAdjacentSourceMapScope, sourceMapEvidenceFailure } from './scrip
 import { sourceModelRecovery, sourceModelCompletedReader, sourceModelRecoveryBlocked, sourceBlockedDirectoryRunIds, hasSourceModelRun, markSourceModelRun, initSourceModelRecovery, directoryPageSilentTransport, type DirectoryPageSilentTransport } from './source-model-recovery.js'
 import { supersedePreparedSourceEpochs } from './source-request-recovery.js'
 import { admitSourceRequestRecovery, preparedSourceInitialRetry, assertSourceRequestRecoveryBinding, sourceRequestRecoveryBinding, sourceRequestRecoveryDetails,
-  type SourceRequestRecoveryDecision, type SourceRequestLocalRecoveryDecision } from './source-request-recovery-admission.js'
+  type SourceRequestRecoveryDecision, type SourceRequestLocalRecoveryDecision, reconcileStoryLimits } from './source-request-recovery-admission.js'
 import { recoverSourceRequestWorkflow } from './source-request-recovery-workflow.js'
 import { settleLegacyTerminatedSourceRequest } from './source-model-legacy-recovery.js'
 import { observeModelTask, initModelRequestObservation } from '../generation/model-request-observation.js'
@@ -1307,6 +1307,10 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         statusCode: 409, code: 'source_controlled_recovery_scope', failure_stage: 'recovery', retryable: false,
       })
     const compatiblePrevious = previous && [sourceAnalysisPipelineVersion, 5].includes(previous.pipeline_version!) && previous.model_id === modelId && (!previous.configuration_hash || previous.configuration_hash === configurationHash) ? previous : null
+    // Use the same ledger-backed projection as GET before validating a
+    // confirmation; otherwise a displayable token could be rejected because
+    // the raw settled marker still looks unknown.
+    if (compatiblePrevious) reconcileStoryLimits(projectId, compatiblePrevious)
     const confirmations = new Map((compatiblePrevious ? sourceStoryProgress(compatiblePrevious)?.pending || [] : [])
       .filter(item => item.truncation?.recovery === 'confirm' && item.truncation.confirmation)
       .map(item => [item.key, item.truncation!.confirmation!]))
