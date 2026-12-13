@@ -16,7 +16,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readExpectedInventory, inventoryDiff, unknownViolations, unknownPolicyOk, forbiddenFacts, businessCodeMatches } from './workflow-replay-assertions.mjs'
+import { readExpectedInventory, inventoryDiff, unknownViolations, unknownPolicyOk, forbiddenFacts, businessCodeMatches, countMatches } from './workflow-replay-assertions.mjs'
 
 const strict = process.argv.includes('--strict')
 const correlationPath = fileURLToPath(new URL('../backend/src/modules/observability/operation-correlation.ts', import.meta.url))
@@ -101,6 +101,17 @@ const receipt = value => value.reconciled ? { state: value.reconciled.terminal.s
   unknown: value.reconciled.unknown_facts, history: value.reconciled.history_facts } : null
 const hasTable = name => !!one("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?", name)
 const tableCount = (name, sql, ...params) => hasTable(name) ? one(sql, ...params).total : 0
+const withProviderCounter = async work => {
+  const original = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => { calls += 1; throw new Error('unexpected provider fetch') }
+  try { return { result: await work(), calls } } finally { globalThis.fetch = original }
+}
+const writeSnapshot = projectId => ({
+  plans: tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', projectId),
+  shots: tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', projectId),
+  acceptances: tableCount('storyboard_plan_acceptances', 'SELECT COUNT(*) AS total FROM storyboard_plan_acceptances WHERE project_id=?', projectId),
+})
 
 try {
   const success = await setup()
@@ -155,21 +166,25 @@ try {
     ok: retryResponse.statusCode === 200 && retryResponse2.statusCode === 200 && retryResponse2.json().replayed === true
       && sameOperation(retryView.resolved?.id, retryView2.resolved?.id)
       && sameOperation(retryView.resolved?.operation_id, retryOp) && sameOperation(retryView2.resolved?.operation_id, retryOp)
-      && one('SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', retryProject.project.id).total === 1
-      && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total === 2 })
+      && countMatches(one('SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', retryProject.project.id).total, 1)
+      && countMatches(one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total, 2) })
 
   const failed = await setup()
   const failedOp = `page-commit-fail-${randomUUID()}`
-  const failedResponse = await inject('POST', `/api/projects/${failed.project.id}/script/storyboard/commit`, { ...failed.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': failedOp })
+  const failedBefore = writeSnapshot(failed.project.id)
+  const failedRun = await withProviderCounter(() => inject('POST', `/api/projects/${failed.project.id}/script/storyboard/commit`, { ...failed.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': failedOp }))
+  const failedResponse = failedRun.result
+  const failedProviderCalls = failedRun.calls
+  const failedAfter = writeSnapshot(failed.project.id)
   const failedBody = failedResponse.statusCode === 409 ? failedResponse.json() : null
   const failedView = view(failedOp)
   const failedHistory = unknownViolations(failedView.reconciled?.history_facts, rejectionHistoryPolicy)
   const failedCurrentForbidden = forbiddenFacts(failedView.reconciled?.unknown_facts, forbiddenCurrent)
   const failedBusinessCode = businessCodeMatches({ statusCode: failedResponse.statusCode, code: failedBody?.code },
     { statusCode: 409, code: 'ai_source_conflict' })
-  const failedShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id)
-  const failedPlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', failed.project.id)
-  const failedAcceptances = tableCount('storyboard_plan_acceptances', 'SELECT COUNT(*) AS total FROM storyboard_plan_acceptances WHERE project_id=?', failed.project.id)
+  const failedShots = failedAfter.shots
+  const failedPlans = failedAfter.plans
+  const failedAcceptances = failedAfter.acceptances
   // A first known rejection has no dispatched work and no write: persisted terminal
   // must be failed/failed, and a real restart in the same DB must keep it failed.
   db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE id=?').run('previous-runtime', failedView.resolved?.id)
@@ -193,6 +208,7 @@ try {
     sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), historyPolicy: failedHistory,
     currentForbidden: failedCurrentForbidden, businessCode: failedBusinessCode,
     shots: failedShots, planRequests: failedPlans, acceptances: failedAcceptances,
+    providerCalls: failedProviderCalls, writeBefore: failedBefore, writeAfter: failedAfter,
     restart: failedRestart.reconciled?.terminal?.state, restartTermination: failedRestart.reconciled?.terminal?.termination,
     restartHistory: failedRestartHistory, restartCurrentForbidden: failedRestartCurrentForbidden,
     realRestart, realRestartStatus: child.status, realRestartError: child.status === 0 ? undefined : String(child.stderr || '').slice(0, 400),
@@ -205,7 +221,9 @@ try {
       && failedView.reconciled?.model?.dispatch_count === 0
       && failedHistory.unexpected.length === 0 && failedHistory.missing.length === 0
       && failedCurrentForbidden.length === 0
-      && failedShots === 0 && failedPlans === 0 && failedAcceptances === 0
+      && countMatches(failedProviderCalls, 0)
+      && JSON.stringify(failedBefore) === JSON.stringify(failedAfter)
+      && countMatches(failedShots, 0) && countMatches(failedPlans, 0) && countMatches(failedAcceptances, 0)
       && failedRestart.reconciled?.terminal?.state === 'failed' && failedRestart.reconciled?.terminal?.termination === 'failed'
       && failedRestartHistory.unexpected.length === 0 && failedRestartHistory.missing.length === 0
       && failedRestartCurrentForbidden.length === 0
@@ -215,47 +233,65 @@ try {
 
   const rejectThenSuccess = await setup()
   const rejectThenSuccessOp = `page-reject-success-${randomUUID()}`
-  const rejectResponse = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
-    { ...rejectThenSuccess.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': rejectThenSuccessOp })
-  const rejectView = view(rejectThenSuccessOp)
-  const successAfterReject = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
-    rejectThenSuccess.body, { 'x-ai-operation-id': rejectThenSuccessOp })
-  const successAfterRejectView = view(rejectThenSuccessOp)
+  const rejectThenSuccessBefore = writeSnapshot(rejectThenSuccess.project.id)
+  const rejectThenSuccessRun = await withProviderCounter(async () => {
+    const reject = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
+      { ...rejectThenSuccess.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': rejectThenSuccessOp })
+    const rejectView = view(rejectThenSuccessOp)
+    const success = await inject('POST', `/api/projects/${rejectThenSuccess.project.id}/script/storyboard/commit`,
+      rejectThenSuccess.body, { 'x-ai-operation-id': rejectThenSuccessOp })
+    const successView = view(rejectThenSuccessOp)
+    return { reject, rejectView, success, successView }
+  })
+  const rejectResponse = rejectThenSuccessRun.result.reject, rejectView = rejectThenSuccessRun.result.rejectView
+  const successAfterReject = rejectThenSuccessRun.result.success, successAfterRejectView = rejectThenSuccessRun.result.successView
+  const rejectThenSuccessProviderCalls = rejectThenSuccessRun.calls
+  const rejectThenSuccessAfter = writeSnapshot(rejectThenSuccess.project.id)
   const successHistory = unknownViolations(successAfterRejectView.reconciled?.history_facts, rejectionHistoryPolicy)
   const successCurrentForbidden = forbiddenFacts(successAfterRejectView.reconciled?.unknown_facts, forbiddenCurrent)
-  const rejectThenSuccessPlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', rejectThenSuccess.project.id)
-  const rejectThenSuccessShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', rejectThenSuccess.project.id)
   record('same-operation-reject-then-success', { reject: 409, success: 200, terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved',
-    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2 },
+    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2, providerCalls: 0 },
   { rejectStatus: rejectResponse.statusCode, rejectTerminal: rejectView.reconciled?.terminal?.state,
     successStatus: successAfterReject.statusCode, ...receipt(successAfterRejectView),
     historyPolicy: successHistory, currentForbidden: successCurrentForbidden,
-    requests: rejectThenSuccessPlans, shots: rejectThenSuccessShots,
+    providerCalls: rejectThenSuccessProviderCalls, writeBefore: rejectThenSuccessBefore, writeAfter: rejectThenSuccessAfter,
     ok: rejectResponse.statusCode === 409 && successAfterReject.statusCode === 200
       && successAfterRejectView.reconciled?.terminal?.state === 'succeeded'
       && successAfterRejectView.reconciled?.confirmation === 'confirmed' && successAfterRejectView.reconciled?.persistence === 'saved'
       && successHistory.unexpected.length === 0 && successHistory.missing.length === 0
-      && successCurrentForbidden.length === 0 && rejectThenSuccessPlans === 1 && rejectThenSuccessShots === 2 })
+      && successCurrentForbidden.length === 0 && countMatches(rejectThenSuccessProviderCalls, 0)
+      && JSON.stringify(rejectThenSuccessBefore) === JSON.stringify({ plans: 0, shots: 0, acceptances: 0 })
+      && countMatches(rejectThenSuccessAfter.plans, 1) && countMatches(rejectThenSuccessAfter.shots, 2) })
 
   const late = await setup()
   const lateOp = `page-late-conflict-${randomUUID()}`
-  const lateSuccess = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`, late.body, { 'x-ai-operation-id': lateOp })
-  const lateConflict = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`,
-    { ...late.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': lateOp })
+  let lateAfterSuccess
+  const lateRun = await withProviderCounter(async () => {
+    const success = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`, late.body, { 'x-ai-operation-id': lateOp })
+    lateAfterSuccess = writeSnapshot(late.project.id)
+    const conflict = await inject('POST', `/api/projects/${late.project.id}/script/storyboard/commit`,
+      { ...late.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': lateOp })
+    return { success, conflict }
+  })
+  const lateSuccess = lateRun.result.success, lateConflict = lateRun.result.conflict
+  const lateProviderCalls = lateRun.calls
+  const lateAfterConflict = writeSnapshot(late.project.id)
+  const lateBody = lateConflict.statusCode === 409 ? lateConflict.json() : null
   const lateView2 = view(lateOp)
   const lateHistory = unknownViolations(lateView2.reconciled?.history_facts, rejectionHistoryPolicy)
   const lateCurrentForbidden = forbiddenFacts(lateView2.reconciled?.unknown_facts, forbiddenCurrent)
-  const latePlans = tableCount('shot_plan_requests', 'SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', late.project.id)
-  const lateShots = tableCount('shots', 'SELECT COUNT(*) AS total FROM shots WHERE project_id=?', late.project.id)
-  record('late-conflict-after-success', { success: 200, lateConflict: 409, terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved',
-    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2 },
-  { successStatus: lateSuccess.statusCode, lateStatus: lateConflict.statusCode, ...receipt(lateView2),
-    historyPolicy: lateHistory, currentForbidden: lateCurrentForbidden, requests: latePlans, shots: lateShots,
-    ok: lateSuccess.statusCode === 200 && lateConflict.statusCode === 409
+  record('late-conflict-after-success', { success: 200, lateConflict: 409, lateCode: 'ai_source_conflict', terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved',
+    history: ['request_rejected', 'ai_source_conflict', 'write_not_committed'], currentForbidden: [], requests: 1, shots: 2, providerCalls: 0 },
+  { successStatus: lateSuccess.statusCode, lateStatus: lateConflict.statusCode, lateCode: lateBody?.code, ...receipt(lateView2),
+    historyPolicy: lateHistory, currentForbidden: lateCurrentForbidden,
+    providerCalls: lateProviderCalls, writeAfterSuccess: lateAfterSuccess, writeAfterConflict: lateAfterConflict,
+    ok: lateSuccess.statusCode === 200 && lateConflict.statusCode === 409 && lateBody?.code === 'ai_source_conflict'
       && lateView2.reconciled?.terminal?.state === 'succeeded'
       && lateView2.reconciled?.confirmation === 'confirmed' && lateView2.reconciled?.persistence === 'saved'
       && lateHistory.missing.length === 0 && lateHistory.unexpected.length === 0
-      && lateCurrentForbidden.length === 0 && latePlans === 1 && lateShots === 2 })
+      && lateCurrentForbidden.length === 0 && countMatches(lateProviderCalls, 0)
+      && countMatches(lateAfterSuccess?.plans, 1) && countMatches(lateAfterSuccess?.shots, 2)
+      && JSON.stringify(lateAfterSuccess) === JSON.stringify(lateAfterConflict) })
 
   const inventoryMissing = inventoryDiff(expectedChecks, expectedChecks.filter(id => id !== 'unknown-delivery'))
   const inventoryDuplicate = inventoryDiff(expectedChecks, [...expectedChecks, 'unknown-delivery'])
@@ -276,7 +312,7 @@ try {
     currentRejectionRejected: forbiddenFacts(['request_rejected'], forbiddenCurrent).length === 1,
     rejectionHistoryMissingDetected: !unknownPolicyOk(['request_rejected'], rejectionHistoryPolicy),
     historyRejectionAccepted: unknownPolicyOk(['request_rejected', 'ai_source_conflict', 'write_not_committed'], rejectionHistoryPolicy),
-    countMismatchRejected: !(0 === 1) && (0 === 0),
+    countMismatchRejected: !countMatches(0, 1) && countMatches(0, 0),
     aiOutputContractCurrentRejected: forbiddenFacts(['ai_output_contract'], forbiddenCurrent).length === 1,
     successHistoryAiOutputRejected: forbiddenFacts([...cleanSuccessFacts, 'ai_output_contract'], forbiddenCurrent).length === 1,
     doubleNull: sameOperation(undefined, undefined) === false,

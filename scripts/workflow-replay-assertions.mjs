@@ -45,3 +45,7 @@ export function forbiddenFacts(facts, forbidden) {
 export function businessCodeMatches(actual, expected) {
   return !!actual && actual.statusCode === expected.statusCode && actual.code === expected.code
 }
+
+export function countMatches(actual, expected) {
+  return actual === expected
+}
