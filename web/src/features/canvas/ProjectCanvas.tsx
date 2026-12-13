@@ -915,7 +915,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
   const [clipPlanningOpen, setClipPlanningOpen] = useState(false)
   const handledShotManagement = useRef<string | null>(null)
   type ProductionRequest = { sceneIds: string[]; shotIds: string[]; designId: string | null; canvasPending: boolean;
-    targetCanvasId: string; resolve: () => void; reject: (issue: Error) => void }
+    targetCanvasId: string; resolve: (message?: string) => void; reject: (issue: Error) => void }
   const [productionRequest, setProductionRequest] = useState<ProductionRequest | null>(null)
   const productionRequestRef = useRef<ProductionRequest | null>(null)
   const shotNavigationImport = useRef<string | null>(null)
@@ -3412,7 +3412,7 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       if (pendingDesigns.length || check?.needs_analysis.length) {
         if (designIds.length !== 1) throw new Error('这些镜头需要准备参考设定，请按方案分别加入画布')
         if (productionRequestRef.current) throw new Error('请先完成当前制作准备')
-        return new Promise<void>((resolve, reject) => {
+        return new Promise<string | void>((resolve, reject) => {
           const request = { sceneIds, shotIds, designId: designIds[0], canvasPending: pendingDesigns.length > 0, targetCanvasId, resolve, reject }
           productionRequestRef.current = request; setProductionRequest(request)
         })
@@ -5670,16 +5670,18 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
       }} onComplete={async result => {
         const request = productionRequestRef.current
         if (!request) return
+        let message: string | undefined
         if (request.canvasPending) {
           await refreshManagedResources()
           if (productionRequestRef.current !== request) return
           requestScriptCanvas(detail.id, detail.ratio, result)
           setShotManagerOpen(false)
         } else {
-          await addManagedShotsToCanvas(request.shotIds, request.targetCanvasId, result)
+          const added = await addManagedShotsToCanvas(request.shotIds, request.targetCanvasId, result)
           if (productionRequestRef.current !== request) return
+          message = typeof added === 'string' ? added : undefined
         }
-        productionRequestRef.current = null; setProductionRequest(null); request.resolve()
+        productionRequestRef.current = null; setProductionRequest(null); request.resolve(message)
       }} />}
   </div>
 }
