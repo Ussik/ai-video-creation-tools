@@ -45,8 +45,8 @@ import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAu
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
 import { assertStoryboardCandidateScope, composeStoryboardProduction, findLatestStoryboardReviewCredential, findStoryboardCredential, findStoryboardLegacyEvidence, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
-  readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
-  storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
+  readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardAcceptedReviewStatuses, storyboardCredentialStatuses,
+  storyboardSaveOnlyReviewStatuses, storyboardShotContentSignature, storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
 const repairHistorySchema = z.object({ attempted: z.array(z.string().length(64)).max(3) }).strict()
 type RepairHistory = z.infer<typeof repairHistorySchema>
@@ -1110,8 +1110,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         const currentTarget = planningTarget(state, { mode: input.mode, duration_mode: input.duration_mode,
           target_duration: credential.target.target_duration ?? undefined, instructions: input.instructions }, target?.signature)
         readStoryboardCredential({ projectId: id, credentialId: input.review_id, candidate: input.scenes, target: currentTarget,
-          accepted: input.save_only ? ['not_reviewed', 'passed', 'warnings', 'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive']
-            : ['not_reviewed', 'passed', 'warnings'] })
+          accepted: input.save_only ? storyboardSaveOnlyReviewStatuses : storyboardAcceptedReviewStatuses })
         targetDuration = credential.target.target_duration ?? undefined
         targetBound = true
         originalTarget = credential.target
@@ -1225,6 +1224,8 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
         sourceFingerprints: Object.fromEntries(committed.scenes.map(scene => [scene.id, committed.sourceFingerprints.get(scene.id)!])),
         sceneDurations: Object.fromEntries(committed.scenes.map(scene => [scene.id, scene.duration])),
         shotDurations: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.duration])),
+        shotDesigns: Object.fromEntries(committed.shots.map(shot => [shot.id, shot.design_id || null])),
+        shotContentSignatures: Object.fromEntries(committed.shots.map(shot => [shot.id, storyboardShotContentSignature(shot)])),
         originalTarget, credentialId: credential?.credential_id ?? null, credentialStatus: credential?.status ?? null,
         requestId: input.request_id, saveOnly: input.save_only })
       const savedCredentialIds = [...(credential ? [credential.credential_id] : []), ...recoveredCredentialIds]
@@ -1238,7 +1239,7 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
   })
   app.post('/api/projects/:id/script/storyboard/canvas', async request => {
     const { id } = z.object({ id: z.string().min(1) }).parse(request.params), input = scope.extend({ mode: z.enum(['existing', 'scene']),
-      design_id: z.string().min(1).nullable().optional(), shot_ids: ids.min(1).optional() }).parse(request.body)
+      design_id: z.string().min(1).nullable().optional(), shot_ids: ids.min(1).optional(), preflight: z.boolean().optional() }).parse(request.body)
     if (input.mode !== 'existing') fail('加入画布前必须先规划并确认分镜，不再支持直接按场次创建镜头')
     return db.transaction(() => {
       const state = snapshot(id, input.scene_ids, context, input.design_id)
@@ -1259,11 +1260,12 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       // reference preparation changes anything. Each selected scene may belong
       // to a separate saved plan; compose their original targets instead of
       // downgrading the whole selection to legacy.
-      const shotIds = state.shots.map(shot => shot.id)
       const production: StoryboardProductionJudgment = composeStoryboardProduction({
         projectId: id, sceneIds: input.scene_ids, designId: designScope,
-        shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, duration: shot.duration,
-          prompt: shot.prompt, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt })),
+        shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, title: shot.title,
+          prompt: shot.prompt, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt, duration: shot.duration,
+          start_state: shot.start_state, end_state: shot.end_state, cut_note: shot.cut_note,
+          audio_plan: shot.audio_plan, continuity_plan: shot.continuity_plan })),
         sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
       })
       const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
@@ -1275,9 +1277,15 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       if (checkScriptCanvasPreparation(id, input.scene_ids, context, input.design_id).needs_analysis.length) {
         fail('所选场次的分镜参考设定尚未整理，请先整理人物、场景与道具引用后加入画布')
       }
-      createPendingDesignCanvas(id, state.shots)
-      reportModelResult({ stage: 'canvas_adjustment', phase: 'structure', status: 'valid', task_id: 'canvas_handoff',
-        is_new_model_call: false, request_category: 'local_reuse', reused_items: input.shot_ids?.length ?? state.shots.length })
+      // Preflight runs the same target and scope checks without creating the
+      // pending design canvas. A cancelled review notice therefore leaves no
+      // empty canvas, node, or handoff observation behind. Confirmation calls
+      // the same route again with preflight=false against the current version.
+      if (!input.preflight) {
+        createPendingDesignCanvas(id, state.shots)
+        reportModelResult({ stage: 'canvas_adjustment', phase: 'structure', status: 'valid', task_id: 'canvas_handoff',
+          is_new_model_call: false, request_category: 'local_reuse', reused_items: input.shot_ids?.length ?? state.shots.length })
+      }
       return { ...canvasResult(id, input.scene_ids, undefined, input.shot_ids || (input.design_id ? state.shots.map(shot => shot.id) : undefined)),
         plan_acceptance: production }
     }).immediate()

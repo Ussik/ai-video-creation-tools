@@ -34,6 +34,7 @@
 - 时长方式（`preserve` / `reestimate` / 指定总时长）和指定总时长。
 - 旧方案每个场次的镜头 ID。
 - 每个场次的来源指纹和来源版本签名。
+- 每个已保存镜头所属方案（`shot_designs`）和评审相关内容签名（`shot_content_signatures`）。
 - 目标视频模型签名。
 - 规划或复核文本模型与供应商配置的 SHA-256 签名（只存签名，不存原始配置或密钥）。
 
@@ -41,7 +42,7 @@
 
 `needs_work` 永远不能通过 `save_only` 或以无结论状态旁路；手工修改后原凭据不再匹配。未保存的旧凭据在文本模型或供应商配置变化后失效，返回 `storyboard_model_changed`，草稿仍可编辑并重新复查；已保存分镜保留提交时的验收记录，后续模型配置变化不会把历史成果改判为未保存草稿。
 
-复核或提交未带 `plan_credential_id` 时，服务端按同选场、同来源签名、同方案/时长方式、同目标视频模型查找原规划凭据并复用其目标，不会改用候选或源场次总和，也不会因缺凭据降级后反向签发通过结果。同一场次存在多个不同目标（例如不同指定总时长）时返回 409 `storyboard_target_ambiguous`，要求使用原规划凭据或重新规划；错误发生在模型派发和评审证据签发之前。
+复核请求未带 `plan_credential_id` 或提交未带 `review_id` 时，服务端按同选场、同来源签名、同方案/时长方式、同目标视频模型查找原规划凭据并复用其目标，不会改用候选或源场次总和，也不会因缺凭据降级后反向签发通过结果。同一场次存在多个不同目标（例如不同指定总时长）时返回 409 `storyboard_target_ambiguous`，要求使用原规划凭据或重新规划；错误发生在模型派发和评审证据签发之前。
 
 ## 时长与选场的边界
 
@@ -79,7 +80,7 @@ plan_acceptance?: {
     duration_mode: 'preserve' | 'reestimate' | null
     target_duration: number | null
     shot_ids: string[]
-    /** 手工补加、未被原独立评审覆盖的镜头。 */
+    /** 手工补加或评审后手改、未被原独立评审覆盖的镜头。 */
     unreviewed_shot_ids?: string[]
   }>
 }
@@ -88,7 +89,9 @@ plan_acceptance?: {
 - `verified`：所选范围全部按保存/提交时的原始目标复验通过；`scene_ids`、`shot_ids`、`duration_mode`、`target_duration`、`review_status` 可直接用于画布侧判断。`scene_ids`/`shot_ids` 是完整原目标，不一定等于本次交接镜头；`scene_judgments`、`verified_scene_ids` 只列本次实际选择的场次。
 - `legacy_unverified`：所选范围并非全部可复验。可能是纯历史分镜，也可能是新方案与历史场次混选；`verified_scene_ids` / `legacy_scene_ids` / `scene_judgments` 给出逐场结果。画布不得把这种结果改称“已复核通过”，也不得把混合状态显示成全体已验。
 - 每个场次按最新已保存世代及其验收证据判定：较新的保存版本缺少 acceptance 时，旧 acceptance 不能抵新，返回 409 `storyboard_production_acceptance_missing`；未保存预览不构成世代。多个场次分别保存时逐场选用各自最新验收；多份目标不同时 `credential_id`、`target_duration`、`review_status` 为 null。同一时刻存在多个无法唯一归属的已保存版本时返回 409 `storyboard_production_acceptance_ambiguous`。
-- 共享总时长目标的验收在部分选场时仍核对全部场次、固定逐镜时长和合计；独立逐场目标只核对所选场次，未选场次的时长/镜头时长变化不阻塞当前部分制作。丢旧镜保护对整份验收的场次生效，不能通过只选子集绕过。
+- 共享总时长目标的验收在部分选场时仍核对全部场次、固定逐镜时长、丢镜和合计；独立逐场目标只核对所选场次，未选场次的时长/镜头时长/旧镜变化不阻塞当前部分制作。共享目标不能通过只选子集绕过。
+- 一次 update 保存可以沿用分属不同方案的旧镜；验收按场次绑定实际镜头所属方案，不把跨方案更新当成项目级歧义。显式或省略 `design_id` 交接时，都取该场最新保存版本及其对应方案。只有同一场次内部镜头归属互相冲突或证据缺失时，才对该场返回 409 `storyboard_production_acceptance_ambiguous`，其他场次仍可交接；重新保存该场次即可恢复。旧数据没有 `shot_designs` 时按仍可查到的镜头归属兼容；无法确证归属的旧记录只保守拒绝相关场次。
+- 保存后通过 `PATCH /api/shots/:id` 修改评审相关文本（标题、提示词、首尾状态、连续性等）时，当前镜头内容签名与验收不一致：该场 `review_status` 变为 null，`unreviewed_shot_ids` 列出被改镜头；同一验收内未改的场次仍保留原评审状态。不会自动发起新的付费评审。旧验收没有 `shot_content_signatures` 时无法追溯保存后的手改，保持历史兼容；重新保存该场次后开始记录。
 - 转制作会检查本次实际返回的全部镜头（含手工补加）：prompt/图片/视频提示词为空时按基线返回 422 `storyboard_production_incomplete`。有效的完整补加镜头保留，但它不在原 acceptance 内，逐场 `review_status` 为 null 且 `unreviewed_shot_ids` 列出它，不能被旧独立评审冒充为已审。
 - 新流程保存过同选场、且该凭据实际保存过计划（`saved_request_id` 非空）但验收记录缺失时，不按历史绕过：返回 409 `storyboard_production_acceptance_missing`，要求重新保存分镜。部分选场时只要所选场次属于该已保存方案的活跃镜头，也同样拒绝；只有同场存在未保存预览凭据或完全无关的旧方案时不会封锁。
 - 已保存方案的镜头时长是原目标的一部分：转制作会逐个核对已验收镜头的当前时长。手动把 4+4 改成 5+4 返回 422 `storyboard_production_shot_duration_changed`，不写入画布节点、不新增模型派发。恢复原时长，或按明确的新目标（如 `reestimate`）重新规划并保存后，可正常交接。
@@ -100,6 +103,8 @@ plan_acceptance?: {
 该判断只描述分镜与目标是否仍然一致，不替代画布自身的授权、预算和写图校验。实际画布写图、素材交接和自动融合仍由画布侧负责。
 
 规划页、制作确认弹窗和画布直接交接都会读取 `scene_judgments` 与 `unreviewed_shot_ids`：逐场列出缺少独立评审的场次、补加镜头或历史场次，制作弹窗在继续前要求明确确认。提示只复用现有展示，不新增模型评审，也不写入画布节点。
+
+制作确认弹窗先以 `preflight: true` 调用同一个 canvas 交接接口：完整执行目标、选场、丢镜、时长、评审和参考准备检查，但不创建待建方案画布、不写节点、不记录交接派发。用户取消、关闭、按 ESC 或点外只结束预检。明确继续时以 `preflight: false` 再调用一次，服务端按当前版本重新复验后才创建待建画布；创建是幂等的，双击或重试不会重复建画布。确认接口的 `plan_acceptance` 与响应镜头仍是同一份交接结果；创建失败时停在原提示，可重试或关闭。
 
 ## 预览过期与重新打开
 

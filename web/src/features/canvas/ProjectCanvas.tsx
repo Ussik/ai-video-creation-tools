@@ -5676,6 +5676,12 @@ function ProjectCanvasInner({ workspace = 'canvas', projectHeader, shotHeaderCon
           if (productionRequestRef.current !== request) return
           requestScriptCanvas(detail.id, detail.ratio, result)
           setShotManagerOpen(false)
+          const acceptanceNotice = storyboardAcceptanceNotice(result.plan_acceptance, {
+            scene: sceneId => detail.script.scenes.find(item => item.id === sceneId)?.heading,
+            shot: shotId => detail.shots.find(item => item.id === shotId)?.title,
+          })
+          message = ['分镜方案已加入画布', acceptanceNotice].filter(Boolean).join('；')
+          setNotice(message)
         } else {
           const added = await addManagedShotsToCanvas(request.shotIds, request.targetCanvasId, result)
           if (productionRequestRef.current !== request) return

@@ -9,6 +9,12 @@ import { storyboardValueSignature } from './storyboard-review-scope.js'
 export const storyboardCredentialStatuses = ['not_reviewed', 'passed', 'warnings', 'needs_work',
   'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] as const
 export type StoryboardCredentialStatus = typeof storyboardCredentialStatuses[number]
+/** Statuses that may enter production after an explicit review pass or a
+ * rule-checked draft. `needs_work` never passes; save-only also allows a
+ * review that ended without a usable conclusion, without calling it passed. */
+export const storyboardAcceptedReviewStatuses: StoryboardCredentialStatus[] = ['not_reviewed', 'passed', 'warnings']
+export const storyboardSaveOnlyReviewStatuses: StoryboardCredentialStatus[] = [...storyboardAcceptedReviewStatuses,
+  'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive']
 export type StoryboardCredentialKind = 'draft' | 'independent'
 
 /** Server-owned planning target. It is captured from the project state at
@@ -58,6 +64,11 @@ export type StoryboardPlanAcceptance = {
   scene_durations: Record<string, number>
   /** Per-shot durations at save time. Empty for acceptances created before this field. */
   shot_durations: Record<string, number>
+  /** Design that owned each saved shot. A cross-design update is still bound
+   * per scene instead of becoming one ambiguous project-wide design. */
+  shot_designs: Record<string, string | null>
+  /** Review-relevant shot content at save time. Empty for older acceptances. */
+  shot_content_signatures: Record<string, string>
   original_target: StoryboardPlanTarget
   credential_id: string | null
   credential_status: StoryboardCredentialStatus | null
@@ -71,6 +82,18 @@ const problem = (message: string, code = 'storyboard_target_changed', statusCode
 }
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort()
 export const storyboardTargetSignature = (target: StoryboardPlanTarget) => storyboardValueSignature(target)
+type StoryboardShotContent = {
+  title: string; prompt: string; image_prompt: string; video_prompt: string
+  duration: number; start_state: string; end_state: string; cut_note: string
+  audio_plan?: unknown; continuity_plan?: unknown
+}
+/** Content an independent review would have looked at. Manual edits after the
+ * saved review make only the affected shots un-reviewed. */
+export const storyboardShotContentSignature = (shot: StoryboardShotContent) => storyboardValueSignature({
+  title: shot.title, prompt: shot.prompt, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt,
+  duration: shot.duration, start_state: shot.start_state, end_state: shot.end_state, cut_note: shot.cut_note,
+  audio_plan: shot.audio_plan ?? null, continuity_plan: shot.continuity_plan ?? null,
+})
 
 export function storyboardTargetFromState(input: {
   scenes: Array<{ id: string; duration: number }>
@@ -223,7 +246,7 @@ export function readStoryboardCredential(input: {
   }
   const difference = storyboardTargetDifference(credential.target, input.target)
   if (difference) problem(difference.message, difference.code)
-  const accepted = input.accepted || ['not_reviewed', 'passed', 'warnings']
+  const accepted = input.accepted || storyboardAcceptedReviewStatuses
   if (!accepted.includes(credential.status)) {
     problem(credential.status === 'needs_work'
       ? '复核发现待修复问题，不能保存或转制作；请先修复并复查当前草稿。'
@@ -341,38 +364,63 @@ export function assertStoryboardCandidateScope(projectId: string, sceneIds: stri
     'storyboard_candidate_scope_shrunk')
 }
 
-function savedShotDesigns(projectId: string, shotIds: string[]): Array<string | null> {
-  if (!shotIds.length) return []
+type SavedShotEvidence = { source_scene_id: string | null; design_id: string | null }
+function savedShotEvidence(projectId: string, shotIds: string[]): Map<string, SavedShotEvidence> {
+  if (!shotIds.length) return new Map()
   const placeholders = shotIds.map(() => '?').join(',')
-  return all<{ design_id: string | null }>(`SELECT design_id FROM shots WHERE project_id=? AND id IN (${placeholders})`, projectId, ...shotIds)
-    .map(row => row.design_id || null)
+  return new Map(all<{ id: string; source_scene_id: string | null; design_id: string | null }>(
+    `SELECT id,source_scene_id,design_id FROM shots WHERE project_id=? AND id IN (${placeholders})`, projectId, ...shotIds)
+    .map(row => [row.id, { source_scene_id: row.source_scene_id, design_id: row.design_id || null }]))
 }
 function designConflict(message: string): never {
   throw Object.assign(new Error(message), { statusCode: 409, code: 'storyboard_production_acceptance_ambiguous' })
 }
-/** The design a saved acceptance belongs to. Update-mode acceptances have a
- * null design_id but update shots that may belong to a design; the saved shot
- * identities carry that design. Conflicting evidence is an explicit conflict. */
-function acceptanceEffectiveDesign(projectId: string, acceptance: StoryboardPlanAcceptance): string | null {
-  const designs = new Set(savedShotDesigns(projectId, acceptance.shot_ids))
-  if (acceptance.design_id) {
-    if ([...designs].some(design => design && design !== acceptance.design_id)) {
-      designConflict('分镜验收记录的设计归属与保存镜头不一致，无法唯一确定原方案；请重新保存分镜后再加入画布。')
-    }
-    return acceptance.design_id
-  }
-  if (designs.size > 1) designConflict('分镜验收记录关联多个设计方案的镜头，无法唯一确定原方案；请重新保存分镜后再加入画布。')
-  return [...designs][0] ?? null
+function acceptanceSceneShots(acceptance: StoryboardPlanAcceptance, sceneId: string, evidence: Map<string, SavedShotEvidence>): string[] {
+  if (Object.keys(acceptance.shot_scenes || {}).length) return acceptance.shot_ids.filter(id => acceptance.shot_scenes[id] === sceneId)
+  return acceptance.shot_ids.filter(id => evidence.get(id)?.source_scene_id === sceneId)
 }
-function requestEffectiveDesign(projectId: string, requestId: string, shotIds: string[]): string | null {
-  const designs = new Set(savedShotDesigns(projectId, shotIds))
-  if (designs.size > 1) designConflict('分镜保存记录关联多个设计方案的镜头，无法唯一确定原方案；请重新保存分镜后再加入画布。')
-  if (designs.size === 1) return [...designs][0] ?? null
-  return one<{ id: string }>('SELECT id FROM storyboard_designs WHERE id=? AND project_id=?', requestId, projectId) ? requestId : null
+function knownShotDesign(acceptance: StoryboardPlanAcceptance, shotId: string, evidence: Map<string, SavedShotEvidence>): string | null | undefined {
+  if (Object.prototype.hasOwnProperty.call(acceptance.shot_designs, shotId)) return acceptance.shot_designs[shotId] ?? null
+  const saved = evidence.get(shotId)
+  return saved ? saved.design_id : undefined
+}
+/** Resolve the design for one scene of a saved acceptance. A cross-design
+ * update can cover several designs; its scenes remain independently bound.
+ * Only a scene whose own shots mix designs, or whose evidence is missing, is
+ * ambiguous, and only a handoff for that scene is rejected. */
+function acceptanceSceneDesign(projectId: string, acceptance: StoryboardPlanAcceptance, sceneId: string): { design: string | null; ambiguous: boolean } | undefined {
+  const evidence = savedShotEvidence(projectId, acceptance.shot_ids)
+  const ids = acceptanceSceneShots(acceptance, sceneId, evidence)
+  if (!ids.length) return acceptance.design_id ? { design: acceptance.design_id, ambiguous: false } : undefined
+  const designs = new Set<string | null>()
+  let unknown = false
+  for (const id of ids) {
+    const design = knownShotDesign(acceptance, id, evidence)
+    if (design === undefined) unknown = true
+    else designs.add(design)
+  }
+  if (acceptance.design_id) {
+    return { design: acceptance.design_id, ambiguous: [...designs].some(design => design && design !== acceptance.design_id) }
+  }
+  if (designs.size > 1) return { design: null, ambiguous: true }
+  if (designs.size === 1) return { design: [...designs][0]!, ambiguous: false }
+  return unknown ? undefined : { design: null, ambiguous: false }
+}
+function requestSceneDesign(projectId: string, requestId: string, sceneId: string, shotIds: string[], evidence: Map<string, SavedShotEvidence>): { design: string | null; ambiguous: boolean } | undefined {
+  const ids = shotIds.filter(id => evidence.get(id)?.source_scene_id === sceneId)
+  const designs = new Set(ids.map(id => evidence.get(id)!.design_id))
+  if (designs.size > 1) return { design: null, ambiguous: true }
+  if (designs.size === 1) return { design: [...designs][0]!, ambiguous: false }
+  return one<{ id: string }>('SELECT id FROM storyboard_designs WHERE id=? AND project_id=?', requestId, projectId)
+    ? { design: requestId, ambiguous: false } : undefined
+}
+function designAttributionProblem(sceneId: string): never {
+  designConflict(`场次 ${sceneId} 的已保存验收无法唯一确定设计归属；请重新保存该场次后再加入画布，其他场次不受影响。`)
 }
 
 /** Newest acceptance that covers each requested scene, independent of whether
- * one acceptance covers the whole selection. */
+ * one acceptance covers the whole selection. Design matching is per scene so a
+ * cross-design update is not treated as one project-wide conflict. */
 export function findStoryboardPlanAcceptancesByScene(input: {
   projectId: string; sceneIds: string[]; designId: string | null
 }): Map<string, StoryboardPlanAcceptance> {
@@ -384,13 +432,19 @@ export function findStoryboardPlanAcceptancesByScene(input: {
     try { parsed = JSON.parse(row.payload) } catch { continue }
     const acceptance = parseAcceptance(parsed)
     if (!acceptance || acceptance.project_id !== input.projectId) continue
-    if ((acceptanceEffectiveDesign(input.projectId, acceptance) ?? null) !== (input.designId ?? null)) continue
     acceptances.push(acceptance)
   }
   const byScene = new Map<string, StoryboardPlanAcceptance>()
+  const wantedDesign = input.designId ?? null
   for (const sceneId of input.sceneIds) {
-    const match = acceptances.find(acceptance => acceptance.scene_ids.includes(sceneId))
-    if (match) byScene.set(sceneId, match)
+    for (const acceptance of acceptances) {
+      if (!acceptance.scene_ids.includes(sceneId)) continue
+      const attribution = acceptanceSceneDesign(input.projectId, acceptance, sceneId)
+      if (!attribution || attribution.ambiguous) designAttributionProblem(sceneId)
+      if (attribution.design !== wantedDesign) continue
+      byScene.set(sceneId, acceptance)
+      break
+    }
   }
   return byScene
 }
@@ -399,7 +453,7 @@ export function findStoryboardPlanAcceptancesByScene(input: {
  * mixed historical/verified judgment instead of downgrading everything. */
 export function composeStoryboardProduction(input: {
   projectId: string; sceneIds: string[]; designId: string | null
-  shots: Array<{ id: string; source_scene_id: string | null; duration: number; prompt: string; image_prompt: string; video_prompt: string }>
+  shots: Array<StoryboardShotContent & { id: string; source_scene_id: string | null }>
   sceneDurations: Record<string, number>
 }): StoryboardProductionJudgment {
   initialize()
@@ -426,6 +480,18 @@ export function composeStoryboardProduction(input: {
   const credentialRequest = new Map(credentials.map(credential => [credential.id, credential.saved_request_id]))
   const wantedDesign = input.designId ?? null
   const acceptanceRows = db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 200').all(input.projectId) as Array<{ payload: string }>
+  const parsedAcceptances: StoryboardPlanAcceptance[] = []
+  for (const row of acceptanceRows) {
+    let parsed: unknown
+    try { parsed = JSON.parse(row.payload) } catch { continue }
+    const acceptance = parseAcceptance(parsed)
+    if (acceptance) parsedAcceptances.push(acceptance)
+  }
+  const acceptanceByRequest = new Map<string, StoryboardPlanAcceptance>()
+  for (const acceptance of parsedAcceptances) {
+    const requestId = acceptance.saved_request_id || (acceptance.credential_id ? credentialRequest.get(acceptance.credential_id) : '') || ''
+    if (requestId && !acceptanceByRequest.has(requestId)) acceptanceByRequest.set(requestId, acceptance)
+  }
   type Generation = { requestId: string; createdAt: string; sequence: number; sceneIds: Set<string>; acceptance?: StoryboardPlanAcceptance }
   const generations = new Map<string, Generation>()
   const generation = (requestId: string): Generation | undefined => {
@@ -437,27 +503,41 @@ export function composeStoryboardProduction(input: {
     generations.set(requestId, created)
     return created
   }
+  const selected = new Set(input.sceneIds)
   for (const credential of credentials) {
     let shotIds: string[] = []
     try { shotIds = JSON.parse(requestShots.get(credential.saved_request_id) || '[]') as string[] } catch { shotIds = [] }
-    if (requestEffectiveDesign(input.projectId, credential.saved_request_id, shotIds) !== wantedDesign) continue
     let target: { scene_ids?: unknown }
     try { target = JSON.parse(credential.target) as { scene_ids?: unknown } } catch { continue }
     if (!Array.isArray(target.scene_ids)) continue
+    const evidence = savedShotEvidence(input.projectId, shotIds)
+    const acceptance = acceptanceByRequest.get(credential.saved_request_id)
     const item = generation(credential.saved_request_id)
-    if (item) for (const sceneId of target.scene_ids as string[]) item.sceneIds.add(sceneId)
+    for (const sceneId of target.scene_ids as string[]) {
+      const attribution = acceptance
+        ? acceptanceSceneDesign(input.projectId, acceptance, sceneId)
+        : requestSceneDesign(input.projectId, credential.saved_request_id, sceneId, shotIds, evidence)
+      if (!attribution || attribution.ambiguous) {
+        if (selected.has(sceneId)) designAttributionProblem(sceneId)
+        continue
+      }
+      if (attribution.design !== wantedDesign) continue
+      if (item) item.sceneIds.add(sceneId)
+    }
   }
-  for (const row of acceptanceRows) {
-    let parsed: unknown
-    try { parsed = JSON.parse(row.payload) } catch { continue }
-    const acceptance = parseAcceptance(parsed)
-    if (!acceptance) continue
-    if ((acceptanceEffectiveDesign(input.projectId, acceptance) ?? null) !== wantedDesign) continue
+  for (const acceptance of parsedAcceptances) {
     const requestId = acceptance.saved_request_id || (acceptance.credential_id ? credentialRequest.get(acceptance.credential_id) : '') || ''
     if (!requestId) continue
     const item = generation(requestId)
     if (!item) continue
-    for (const sceneId of acceptance.scene_ids) item.sceneIds.add(sceneId)
+    for (const sceneId of acceptance.scene_ids) {
+      const attribution = acceptanceSceneDesign(input.projectId, acceptance, sceneId)
+      if (!attribution || attribution.ambiguous) {
+        if (selected.has(sceneId)) designAttributionProblem(sceneId)
+        continue
+      }
+      if (attribution.design === wantedDesign) item.sceneIds.add(sceneId)
+    }
     item.acceptance = acceptance
   }
   const activeScenes = new Map<string, Set<string>>()
@@ -519,19 +599,27 @@ export function composeStoryboardProduction(input: {
   for (const { acceptance, scenes } of chosen) {
     const placeholders = acceptance.shot_ids.map(() => '?').join(',')
     const designFilter = input.designId ? '' : ' AND superseded_by IS NULL'
-    const acceptanceShots = acceptance.shot_ids.length ? all<{ id: string; source_scene_id: string | null; duration: number;
-      prompt: string; image_prompt: string; video_prompt: string }>(`SELECT id,source_scene_id,duration,prompt,image_prompt,video_prompt
+    const acceptanceShots = acceptance.shot_ids.length ? all<StoryboardShotContent & { id: string; source_scene_id: string | null }>(`SELECT id,source_scene_id,title,prompt,image_prompt,video_prompt,duration,start_state,end_state,cut_note,audio_plan,continuity_plan
         FROM shots WHERE project_id=? AND deleted_at IS NULL${designFilter} AND id IN (${placeholders})`, input.projectId, ...acceptance.shot_ids) : []
     const judgment = assertStoryboardPlanAcceptance({ acceptance, sceneIds: scenes, shots: acceptanceShots,
       sceneDurations: input.sceneDurations, sourceDurations: acceptance.original_target.scene_durations })
     const mapped = Object.keys(acceptance.shot_scenes || {}).length > 0
+    const currentById = new Map(acceptanceShots.map(shot => [shot.id, shot]))
     for (const sceneId of scenes) {
       const extraShotIds = input.shots.filter(shot => shot.source_scene_id === sceneId && !acceptance.shot_ids.includes(shot.id)).map(shot => shot.id)
+      const changedShotIds = acceptance.shot_ids.filter(id => {
+        const saved = acceptance.shot_content_signatures[id]
+        const current = currentById.get(id)
+        if (!saved || !current) return false
+        const belongs = mapped ? acceptance.shot_scenes[id] === sceneId : current.source_scene_id === sceneId
+        return belongs && storyboardShotContentSignature(current) !== saved
+      })
+      const unreviewedShotIds = [...new Set([...extraShotIds, ...changedShotIds])]
       sceneJudgments.push({ scene_id: sceneId, status: 'verified', acceptance_id: acceptance.acceptance_id,
-        credential_id: judgment.credential_id, review_status: extraShotIds.length ? null : judgment.review_status,
+        credential_id: judgment.credential_id, review_status: unreviewedShotIds.length ? null : judgment.review_status,
         mode: judgment.mode, duration_mode: judgment.duration_mode, target_duration: judgment.target_duration,
         shot_ids: acceptance.shot_ids.filter(id => !mapped || acceptance.shot_scenes[id] === sceneId),
-        ...(extraShotIds.length ? { unreviewed_shot_ids: extraShotIds } : {}) })
+        ...(unreviewedShotIds.length ? { unreviewed_shot_ids: unreviewedShotIds } : {}) })
     }
   }
   for (const sceneId of legacyScenes) {
@@ -579,6 +667,7 @@ export function saveStoryboardPlanAcceptance(input: {
   mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetDuration: number | null
   sourceSignature: string; sourceFingerprints: Record<string, string>; sceneDurations: Record<string, number>
   shotDurations: Record<string, number>
+  shotDesigns: Record<string, string | null>; shotContentSignatures: Record<string, string>
   originalTarget: StoryboardPlanTarget; credentialId: string | null; credentialStatus: StoryboardCredentialStatus | null
   requestId: string
   saveOnly: boolean
@@ -589,7 +678,8 @@ export function saveStoryboardPlanAcceptance(input: {
   const createdAt = now(), value: StoryboardPlanAcceptance = { acceptance_id: randomUUID(), project_id: input.projectId,
     scene_ids: sceneIds, shot_ids: shotIds, shot_scenes: input.shotScenes, design_id: input.designId, mode: input.mode, duration_mode: input.durationMode,
     target_duration: input.targetDuration, source_signature: input.sourceSignature, source_fingerprints: input.sourceFingerprints,
-    scene_durations: input.sceneDurations, shot_durations: input.shotDurations, original_target: input.originalTarget, credential_id: input.credentialId,
+    scene_durations: input.sceneDurations, shot_durations: input.shotDurations, shot_designs: input.shotDesigns,
+    shot_content_signatures: input.shotContentSignatures, original_target: input.originalTarget, credential_id: input.credentialId,
     credential_status: input.credentialStatus, saved_request_id: input.requestId, save_only: input.saveOnly, created_at: createdAt }
   run(`INSERT INTO storyboard_plan_acceptances (acceptance_id, project_id, acceptance_key, design_id, payload, created_at)
     VALUES (?,?,?,?,?,?) ON CONFLICT(project_id, acceptance_key) DO UPDATE SET
@@ -604,6 +694,8 @@ function parseAcceptance(value: unknown): StoryboardPlanAcceptance | undefined {
     || !Array.isArray(item.shot_ids) || !item.original_target) return undefined
   return { ...item, shot_scenes: item.shot_scenes && typeof item.shot_scenes === 'object' ? item.shot_scenes : {},
     shot_durations: item.shot_durations && typeof item.shot_durations === 'object' ? item.shot_durations : {},
+    shot_designs: item.shot_designs && typeof item.shot_designs === 'object' ? item.shot_designs : {},
+    shot_content_signatures: item.shot_content_signatures && typeof item.shot_content_signatures === 'object' ? item.shot_content_signatures : {},
     saved_request_id: typeof item.saved_request_id === 'string' ? item.saved_request_id : '' } as StoryboardPlanAcceptance
 }
 
@@ -612,7 +704,7 @@ function parseAcceptance(value: unknown): StoryboardPlanAcceptance | undefined {
  * and an explicit total-duration target must still add up. */
 export function assertStoryboardPlanAcceptance(input: {
   acceptance: StoryboardPlanAcceptance; sceneIds: string[]
-  shots: Array<{ id: string; source_scene_id: string | null; duration: number }>
+  shots: Array<StoryboardShotContent & { id: string; source_scene_id: string | null }>
   sceneDurations: Record<string, number>; sourceDurations: Record<string, number>
 }): StoryboardProductionJudgment {
   const { acceptance } = input
@@ -622,10 +714,12 @@ export function assertStoryboardPlanAcceptance(input: {
   // shots must still exist, but an extra new shot is not a scope violation.
   const currentShots = new Map(input.shots.map(shot => [shot.id, shot]))
   const presentShots = new Set(currentShots.keys())
-  // Every accepted shot in the saved plan must still exist. Manual additions
-  // are allowed; a lost old shot is not. Lost-shot protection is not scoped to
-  // the selected subset, so a partial transfer cannot skip a damaged scene.
-  for (const sceneId of acceptance.scene_ids) {
+  // Every accepted shot in the checked scenes must still exist. Independent
+  // per-scene targets check only the selected scenes, so redesigning scene A
+  // does not make an untouched B look lost. A shared total target still checks
+  // the whole group, so a partial transfer cannot skip a damaged sibling.
+  const lostScenes = acceptance.target_duration !== null ? acceptance.scene_ids : input.sceneIds
+  for (const sceneId of lostScenes) {
     const expected = acceptance.shot_ids.filter(id => acceptance.shot_scenes?.[id] === sceneId)
     if (expected.some(id => !presentShots.has(id))) problem('已保存分镜的原有镜头已丢失，请从回收站恢复或重新保存分镜后再加入画布。', 'storyboard_production_shots_lost')
   }

@@ -110,7 +110,7 @@ async function check(label: string) {
   const node = document.querySelector<HTMLInputElement>(`input[type="checkbox"][aria-label="${label}"]`)
   assert.ok(node, label); await act(async () => node.click()); await settle()
 }
-function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string; batch?: boolean; reviewGap?: boolean }) {
+function mockApi(t: TestContext, historicalExisting = false, references?: { prepare?: boolean; target?: string; batch?: boolean; reviewGap?: boolean; pending?: boolean }) {
   let detail = fixture(), saved = false
   if (references?.batch) detail.shots = [oldShot, ...[1, 2].map(position => ({ ...oldShot, position, id: `shot-${position}`, title: `镜头 ${position + 1}` }))]
   if (historicalExisting) detail = { ...detail, shots: [newShot], historical_shots: [{ ...oldShot, superseded_by: 'new-design' }] }
@@ -123,8 +123,8 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
   const installReferences = () => { detail = { ...detail, visual_profiles: [profile], shot_visual_bindings: [binding] } as unknown as ProjectDetail }
   if (references && prepared) installReferences()
   const snapshot = (): ShotManagementSnapshot => ({ revision: saved ? 'saved-plan' : 'initial',
-    designs: [{ id: 'old-design', name: '旧方案', canvas_id: projectId }, ...(saved || historicalExisting ? [{ id: 'new-design', name: '分镜方案 2', canvas_id: null, canvas_pending: true }] : [])],
-    canvases: [{ id: projectId, name: '原始画布' }, ...(references?.target ? [{ id: references.target, name: '另一画布' }] : [])], scenes: [scene], trashed_assets: [],
+    designs: [{ id: 'old-design', name: '旧方案', canvas_id: references?.pending ? null : projectId, ...(references?.pending ? { canvas_pending: true } : {}) }, ...(saved || historicalExisting ? [{ id: 'new-design', name: '分镜方案 2', canvas_id: null, canvas_pending: true }] : [])],
+    canvases: references?.pending ? [] : [{ id: projectId, name: '原始画布' }, ...(references?.target ? [{ id: references.target, name: '另一画布' }] : [])], scenes: [scene], trashed_assets: [],
     shots: [...detail.shots, ...(detail.historical_shots || [])].map(shot => {
       const canvasRefs = graph.nodes.some(node => node.shot_id === shot.id) ? [{ id: projectId, name: '原始画布' }] : []
       return { shot, design_name: shot.design_id === 'new-design' ? '分镜方案 2' : '旧方案', canvas_refs: canvasRefs, asset_count: 0, deleted_at: null, delete_blockers: [] }
@@ -161,7 +161,8 @@ function mockApi(t: TestContext, historicalExisting = false, references?: { prep
     if (path.endsWith('/script/canvas/check')) return Response.json({ signature, scene_ids: [scene.id], needs_analysis: references ? (prepared ? [] : [scene.id]) : historicalExisting ? [scene.id] : [], profiles: [] })
     if (references && path.endsWith('/script/canvas/prepare')) return Response.json({ signature, scene_ids: [scene.id], profiles: [], reference_usage_version: 1 })
     if (references && path.endsWith('/script/canvas/commit')) { prepared = true; installReferences(); return Response.json({}) }
-    if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design', target_canvas_id: projectId,
+    if (path.endsWith('/script/storyboard/canvas')) return references ? Response.json({ scene_ids: [scene.id], design_id: 'old-design',
+      target_canvas_id: references.pending && body.preflight ? null : projectId,
       shots: detail.shots.filter(shot => body.shot_ids.includes(shot.id)), visual_profiles: [profile], shot_visual_bindings: [binding], created_shots: 0, created_profiles: 0,
       ...(references.reviewGap ? { plan_acceptance: { status: 'verified', reason: '按提交时的原始目标复验通过', mode: 'update', duration_mode: 'preserve',
         target_duration: 10, scene_ids: [scene.id], shot_ids: [oldShot.id], credential_id: 'credential', review_status: null,
@@ -253,7 +254,7 @@ test('a saved pending scheme enters explicit production preparation without writ
     assert.equal(server.requests.some(request => request.method === 'PUT'), false)
     await act(async () => { const primary=document.querySelector<HTMLButtonElement>('.storyboard-production-modal .storyboard-production-primary'); assert.ok(primary); assert.equal(primary.disabled,false); primary.click() }); await settle()
     const production = server.requests.find(request => request.path.endsWith('/script/storyboard/canvas'))
-    assert.deepEqual(production?.body, { scene_ids: [scene.id], shot_ids: [newShot.id], design_id: 'new-design', mode: 'existing' })
+    assert.deepEqual(production?.body, { scene_ids: [scene.id], shot_ids: [newShot.id], design_id: 'new-design', mode: 'existing', preflight: true })
     assert.match(document.querySelector('.storyboard-production-error')!.textContent!, /模拟画布准备暂时不可用/)
     assert.equal(server.requests.some(request => request.method === 'PUT'), false, 'a preparation failure cannot fall back to the original canvas')
     await click('关闭分镜制作准备')
@@ -302,6 +303,28 @@ test('direct canvas handoff names unreviewed scenes and manual shots from the pr
     assert.match(notice.textContent!, /manual-s/)
     assert.match(notice.textContent!, /未独立评审/)
     assert.doesNotMatch(notice.textContent!, /独立评审通过|导演复核通过/)
+  } finally { await view.destroy() }
+})
+
+test('a pending design preflight waits for confirmation and keeps the per-scene review notice', async t => {
+  const server = mockApi(t, false, { pending: true, reviewGap: true }), view = await mount(server)
+  try {
+    await check('选择镜头：旧方案回望'); await click('加入画布')
+    assert.ok(document.querySelector('.storyboard-production-modal'))
+    assert.equal(server.requests.some(request => request.path.endsWith('/script/storyboard/canvas')), false,
+      'opening the notice has no handoff or canvas side effect')
+    await act(async () => { const primary = document.querySelector<HTMLButtonElement>('.storyboard-production-primary'); assert.ok(primary); primary.click() }); await settle()
+    const first = server.requests.find(request => request.path.endsWith('/script/storyboard/canvas'))
+    assert.equal(first?.body.preflight, true)
+    assert.equal(server.requests.some(request => request.method === 'PUT'), false)
+    await click('仍然加入画布')
+    const handoffs = server.requests.filter(request => request.path.endsWith('/script/storyboard/canvas'))
+    assert.deepEqual(handoffs.map(request => request.body.preflight), [true, false])
+    const notice = document.querySelector('.pc-notice')!
+    assert.match(notice.textContent!, /分镜方案已加入画布/)
+    assert.match(notice.textContent!, /月台告别/)
+    assert.match(notice.textContent!, /manual-s/)
+    assert.match(notice.textContent!, /未独立评审/)
   } finally { await view.destroy() }
 })
 

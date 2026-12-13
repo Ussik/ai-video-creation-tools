@@ -40,7 +40,7 @@ async function mount(options: { models?: Model[]; complete?: (result: ScriptCanv
   return { render, destroy: async () => { await act(() => root.unmount()); container.remove() } }
 }
 type Request = { path: string; body?: any }
-function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysis?: boolean; project?: ProjectDetail; prepare?: (init?: RequestInit) => Promise<Response>; referenceCommit?: () => Response; management?: ShotManagementSnapshot; handoff?: () => Response } = {}) {
+function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysis?: boolean; project?: ProjectDetail; prepare?: (init?: RequestInit) => Promise<Response>; referenceCommit?: () => Response; management?: ShotManagementSnapshot; handoff?: (init?: RequestInit) => Response } = {}) {
   const requests: Request[] = []
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     const path = String(url), body = init?.body ? JSON.parse(String(init.body)) : undefined
@@ -51,7 +51,7 @@ function mockRequests(t: { mock: { method: Function } }, options: { needsAnalysi
     if (path.endsWith('/script/canvas/check')) return Response.json({ signature, scene_ids: body.scene_ids, needs_analysis: options.needsAnalysis ? body.scene_ids : [] })
     if (path.endsWith('/script/canvas/prepare')) return options.prepare ? options.prepare(init) : Response.json({ signature, scene_ids: body.scene_ids, profiles: [], reference_usage_version: 1 })
     if (path.endsWith('/script/canvas/commit')) return options.referenceCommit ? options.referenceCommit() : Response.json(result)
-    if (path.endsWith('/storyboard/canvas')) return options.handoff ? options.handoff() : Response.json(result)
+    if (path.endsWith('/storyboard/canvas')) return options.handoff ? options.handoff(init) : Response.json(result)
     throw new Error(`Unexpected ${path}`)
   })
   return requests
@@ -210,7 +210,7 @@ test('prepared references can go to production without any text model and preser
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.deepEqual(requests.map(request => request.path), ['/api/projects/project', '/api/projects/project/script/canvas/check', '/api/projects/project/script/storyboard/canvas'])
     assert.deepEqual(requests[1].body, { scene_ids: ['scene'], design_id: 'design' })
-    assert.deepEqual(requests[2].body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing' })
+    assert.deepEqual(requests[2].body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: true })
     assert.deepEqual(completed, [result])
   } finally { await view.destroy() }
 })
@@ -372,7 +372,7 @@ test('a verified historical pending design prepares its own references after ano
     await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.deepEqual(requests.map(request => request.path.split('/').slice(-2).join('/')), ['projects/project', 'project/shot-management', 'canvas/check', 'canvas/prepare', 'canvas/commit', 'storyboard/canvas'])
     for (const request of requests.filter(request => /\/script\/canvas\/(check|prepare|commit)$/.test(request.path))) assert.equal(request.body.design_id, 'design')
-    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing' })
+    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['scene'], shot_ids: ['shot'], design_id: 'design', mode: 'existing', preflight: true })
     assert.equal(document.querySelector('[role="alert"]'), null)
   } finally { await view.destroy() }
 })
@@ -396,7 +396,7 @@ test('a historical design with an existing canvas prepares a later scene using t
       assert.equal(request.body.design_id, 'design')
       assert.deepEqual(request.body.scene_ids, ['second-scene'])
     }
-    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['second-scene'], shot_ids: ['second-shot'], design_id: 'design', mode: 'existing' })
+    assert.deepEqual(requests.at(-1)!.body, { scene_ids: ['second-scene'], shot_ids: ['second-shot'], design_id: 'design', mode: 'existing', preflight: true })
     assert.equal(document.querySelector('[role="alert"]'), null)
   } finally { await view.destroy() }
 })
@@ -812,6 +812,46 @@ test('a verified handoff names the scenes and manual shots that lack independent
     await act(async () => { button('仍然加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.equal(completed, 1)
   } finally { await view.destroy() }
+})
+
+test('a pending design review preflight can be cancelled without creating, and confirms once', async t => {
+  let completed = 0, cancelled = 0
+  const judgment = { status: 'verified' as const, reason: '按保存时的原始目标复验通过', mode: 'update' as const, duration_mode: 'preserve' as const,
+    target_duration: 8, scene_ids: ['scene'], shot_ids: ['shot'], credential_id: 'credential', review_status: 'not_reviewed' as const }
+  const requests = mockRequests(t, { handoff: init => {
+    const body = JSON.parse(String(init?.body))
+    return body.preflight
+      ? Response.json({ ...result, target_canvas_id: null, plan_acceptance: judgment })
+      : Response.json({ ...result, target_canvas_id: 'confirmed-canvas', plan_acceptance: judgment })
+  } })
+  const view = await mount({ complete: () => { completed++ }, cancel: () => { cancelled++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(completed, 0)
+    assert.match(document.querySelector('[role="status"]')!.textContent!, /成稿独立评审未进行/)
+    const handoffs = () => requests.filter(request => request.path.endsWith('/storyboard/canvas'))
+    assert.deepEqual(handoffs().map(request => request.body.preflight), [true])
+    await act(() => button('关闭').click())
+    assert.equal(cancelled, 1)
+    assert.deepEqual(handoffs().map(request => request.body.preflight), [true], 'cancel does not confirm or create the canvas')
+  } finally { await view.destroy() }
+
+  const confirmRequests = mockRequests(t, { handoff: init => {
+    const body = JSON.parse(String(init?.body))
+    return body.preflight
+      ? Response.json({ ...result, target_canvas_id: null, plan_acceptance: judgment })
+      : Response.json({ ...result, target_canvas_id: 'confirmed-canvas', plan_acceptance: judgment })
+  } })
+  const confirmView = await mount({ complete: () => { completed++ } })
+  try {
+    await act(async () => { button('加入画布').click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    const confirm = button('仍然加入画布')
+    await act(async () => { confirm.click(); confirm.click(); await new Promise(resolve => setTimeout(resolve, 10)) })
+    const handoffs = confirmRequests.filter(request => request.path.endsWith('/storyboard/canvas'))
+    assert.deepEqual(handoffs.map(request => request.body.preflight), [true, false])
+    assert.equal(completed, 1)
+    assert.equal(button('已加入画布').disabled, true)
+  } finally { await confirmView.destroy() }
 })
 
 test('an incomplete manual addition blocks handoff with the baseline business code', async t => {

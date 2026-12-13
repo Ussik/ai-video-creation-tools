@@ -31,7 +31,7 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   const { projectId, sceneIds, shotIds, designId, models } = props
   const eligibleModels = useMemo(() => models.filter(model => model.modality === 'text' && model.enabled), [models])
   const [phase, setPhase] = useState<Phase>(null), [error, setError] = useState(''), [completed, setCompleted] = useState(false)
-  const [paused, setPaused] = useState<{ result: ScriptCanvasResult; message: string; unverified: boolean } | null>(null)
+  const [paused, setPaused] = useState<{ result: ScriptCanvasResult; message: string; unverified: boolean; pendingCanvas: boolean } | null>(null)
   const scopeKey = JSON.stringify([projectId, sceneIds, shotIds, designId])
   const latest = useRef(props); latest.current = props
   const liveScope = useRef(scopeKey); liveScope.current = scopeKey
@@ -135,18 +135,25 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
         }
         transition('committing')
         const result = await api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
-          scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing',
+          scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: true,
         }), signal: abort.signal })
         if (!active()) return
-        imported.current = result
         if (storyboardAcceptanceReviewGap(result.plan_acceptance)) {
           setPaused({ result, unverified: result.plan_acceptance?.status === 'legacy_unverified',
+            pendingCanvas: !!result.design_id && !result.target_canvas_id,
             message: storyboardAcceptanceNotice(result.plan_acceptance, {
               scene: sceneId => detail.script.scenes.find(scene => scene.id === sceneId)?.heading,
               shot: shotId => detail.shots.find(shot => shot.id === shotId)?.title,
             }) })
           return
         }
+        if (result.design_id && !result.target_canvas_id) {
+          const confirmed = await api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
+            scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: false,
+          }), signal: abort.signal })
+          if (!active()) return
+          imported.current = confirmed
+        } else imported.current = result
       }
       transition('handoff')
       await latest.current.onComplete(imported.current)
@@ -171,10 +178,23 @@ export default function StoryboardProductionDialog(props: StoryboardProductionDi
   }
   async function completePaused() {
     if (!paused || operation.current) return
-    const { result, unverified } = paused
-    operation.current = true; transition('handoff'); setError('')
+    const { result, unverified, pendingCanvas } = paused
+    operation.current = true; transition('committing'); setError('')
+    const abort = new AbortController(); controller.current = abort
     try {
-      await latest.current.onComplete(result)
+      // The first call was a read-only preflight. Confirmation revalidates the
+      // current saved version before creating a pending design canvas and hands
+      // the returned result to the caller. A double click is blocked by
+      // operation.current, and the server creates at most one canvas.
+      const confirmed = pendingCanvas
+        ? await api<ScriptCanvasResult>(`/projects/${projectId}/script/storyboard/canvas`, { ...json('POST', {
+          scene_ids: sceneIds, shot_ids: shotIds, design_id: designId, mode: 'existing', preflight: false,
+        }), signal: abort.signal })
+        : result
+      if (!mounted.current || abort.signal.aborted) return
+      imported.current = confirmed
+      transition('handoff')
+      await latest.current.onComplete(confirmed)
       if (mounted.current) { setCompleted(true); setPaused(null) }
     } catch (issue) {
       if (mounted.current) setError(`${unverified ? '分镜目标未核验' : '分镜仍有未独立评审的内容'}，打开画布失败：${issue instanceof Error ? issue.message : String(issue)}`)
