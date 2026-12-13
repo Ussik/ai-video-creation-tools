@@ -100,14 +100,15 @@ const fixedDurationRejection = result => {
   return result.statusCode === 422 && typeof body?.code === 'string' && !!body.code && body.code !== 'ai_source_conflict'
     && /保留原时长/.test(detail) && !/时长方式/.test(detail)
 }
-function credentialEvidence(projectValue, contextValue, candidate) {
+function credentialEvidence(projectValue, contextValue, candidate, targetDuration) {
   if (!hasCredentialContract) {
     return { reviewId: retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate,
       source: contextValue.signature, modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } }).review_id,
       contract: 'legacy-review-evidence' }
   }
   const target = credentialApi.storyboardTargetFromState({ scenes: contextValue.scenes.map(sceneValue => ({ id: sceneValue.id, duration: sceneValue.duration })),
-    shots: [], sourceFingerprints: new Map(), signature: contextValue.signature, mode: 'update', durationMode: 'preserve' })
+    shots: [], sourceFingerprints: new Map(), signature: contextValue.signature, mode: 'update', durationMode: 'preserve',
+    ...(targetDuration === undefined ? {} : { targetDuration }) })
   const credential = credentialApi.retainStoryboardCredential({ projectId: projectValue.id, candidate, target, kind: 'draft',
     status: 'not_reviewed', report: { issues: [] }, modelId: model.id })
   return { reviewId: credential.credential_id, contract: 'credential-v1', target }
@@ -270,6 +271,73 @@ try {
     return { expected: 'changing a scene changes the snapshot', actual: { stateStable: JSON.stringify(before) === JSON.stringify(after) },
       pass: JSON.stringify(before) !== JSON.stringify(after), details: { sceneId: sceneValue.id } }
   })
+
+  if (hasCredentialContract) {
+    await scenario('target-duration-credential-40', '携原 40 秒规划凭据时正常保存并保留目标', async () => {
+      const projectValue = await project('目标时长凭据')
+      const sceneValue = await scene(projectValue.id, '三十秒源场', 30)
+      const contextValue = await context(projectValue.id, [sceneValue.id])
+      const candidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 40 }])
+      const evidence = credentialEvidence(projectValue, contextValue, candidate, 40)
+      const review = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/review`, { signature: contextValue.signature,
+        model_id: model.id, mode: 'update', instructions: '', duration_mode: 'preserve', document_ids: [], scenes: candidate,
+        plan_credential_id: evidence.reviewId })
+      const result = await commit(projectValue.id, contextValue, candidate, { review_id: review.statusCode === 200 ? review.json().review_id : evidence.reviewId })
+      const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
+      const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
+      const sceneRow = one('SELECT duration FROM script_scenes WHERE id=?', sceneValue.id)
+      const shots = all('SELECT duration FROM shots WHERE project_id=? ORDER BY position', projectValue.id)
+      return { expected: 'review/commit 200 and accept target_duration=40', actual: { reviewStatus: review.statusCode, commitStatus: result.statusCode,
+        targetDuration: parsed?.target_duration, acceptanceSceneIds: parsed?.scene_ids, sourceSceneDuration: sceneRow?.duration, shotDurations: shots.map(item => item.duration) },
+        pass: review.statusCode === 200 && result.statusCode === 200 && parsed?.target_duration === 40 && sceneRow?.duration === 40
+          && JSON.stringify(shots.map(item => item.duration)) === JSON.stringify([20, 20]),
+        details: { sceneId: sceneValue.id, contract: evidence.contract } }
+    })
+
+    await scenario('target-duration-credential-omitted-red', '省略 plan_credential_id 与 15+15 秒不得实写 30 秒并丢失 40 秒目标', async () => {
+      const projectValue = await project('目标时长缺凭据')
+      const sceneValue = await scene(projectValue.id, '三十秒源场', 30)
+      const contextValue = await context(projectValue.id, [sceneValue.id])
+      const candidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 30 }])
+      // Seed legacy review evidence to isolate the commit fallback, no plan credential is passed.
+      const evidence = retainCandidateReview({ projectId: projectValue.id, family: 'storyboard', candidate, source: contextValue.signature,
+        modelId: model.id, status: 'passed', report: { report: { issues: [] }, repair_history: { attempted: [] } } })
+      const before = stateSnapshot(projectValue.id)
+      const result = await commit(projectValue.id, contextValue, candidate, { review_id: evidence.review_id })
+      const after = stateSnapshot(projectValue.id)
+      const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
+      const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
+      const shots = all('SELECT duration FROM shots WHERE project_id=? ORDER BY position', projectValue.id)
+      return { expected: '409/422 with explicit missing original target, no 30-second write', actual: { status: result.statusCode,
+        stateStable: JSON.stringify(before) === JSON.stringify(after), targetDuration: parsed?.target_duration, shotDurations: shots.map(item => item.duration),
+        body: summarizeBody(result) },
+        pass: [409, 422].includes(result.statusCode) && JSON.stringify(before) === JSON.stringify(after) && shots.length === 0,
+        details: { sceneId: sceneValue.id, sourceSeconds: 30, attemptedSeconds: 30, originalTarget: 40 } }
+    })
+
+    await scenario('target-duration-preview-only-keeps-saved', '仅预览新稿不保存不得影响旧 40 秒已存方案', async () => {
+      const projectValue = await project('目标时长预览隔离')
+      const sceneValue = await scene(projectValue.id, '三十秒源场', 30)
+      const contextValue = await context(projectValue.id, [sceneValue.id])
+      const saved = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 40 }])
+      const savedEvidence = credentialEvidence(projectValue, contextValue, saved, 40)
+      const savedResult = await commit(projectValue.id, contextValue, saved, { review_id: savedEvidence.reviewId })
+      if (savedResult.statusCode !== 200) return { expected: 'saved 40s plan', actual: { status: savedResult.statusCode }, pass: false, details: {} }
+      const before = stateSnapshot(projectValue.id)
+      const previewCandidate = workflowReplayStoryboardCandidate([{ ...contextValue.scenes[0], duration: 30 }])
+      const preview = await inject('POST', `/api/projects/${projectValue.id}/script/storyboard/review`, { signature: contextValue.signature,
+        model_id: model.id, mode: 'update', instructions: '', duration_mode: 'reestimate', document_ids: [], scenes: previewCandidate })
+      const after = stateSnapshot(projectValue.id)
+      const acceptance = one('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=?', projectValue.id)
+      const parsed = acceptance ? JSON.parse(acceptance.payload) : undefined
+      return { expected: 'preview/review may add evidence but saved shots and 40s acceptance remain unchanged', actual: { previewStatus: preview.statusCode,
+        savedTarget: parsed?.target_duration, shotsStable: JSON.stringify(before.shots) === JSON.stringify(after.shots),
+        acceptanceStable: JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances) },
+        pass: preview.statusCode === 200 && parsed?.target_duration === 40
+          && JSON.stringify(before.shots) === JSON.stringify(after.shots) && JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances),
+        details: { sceneId: sceneValue.id } }
+    })
+  }
 
   await scenario('two-scenes-subset-old-signature', '两场原请求的子集不能借旧签名写入', async () => {
     const projectValue = await project('两场子集旧签名')

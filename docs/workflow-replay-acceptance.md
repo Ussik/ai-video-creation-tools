@@ -72,7 +72,10 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 用户真正发起单场新请求 | 用单场重算签名可正常写入 2 镜，另一场无镜头；PR #29 下凭据/验收仅含该单场 | 对照脚本 |
 | 逆序 ID | 候选逆序仍按 `scene_id` 对齐，镜头顺序跟随场景身份 | 新测试与对照脚本 |
 | 固定时长（基线） | **已知缺项**：原 8 秒被改成 5+4 后，显式 review 与独立 commit/仅保存均仍返回 200 并写入；commit 使用候选自身合计，未独立核对原目标 | 对照脚本 3 个 fail，`--strict` 退出 1 |
-| 固定时长（PR #29 副本） | 通过：显式 review 和两种 commit 均 422，detail 明确为“保留原时长”，写前写后快照不变、无新增派发 | 本地一次性副本组合 `4484f04d`；19/19 pass |
+| 固定时长（PR #29 副本） | 显式 review 和两种 commit 均 422，detail 明确“保留原时长”，写前写后快照不变、零派发；固定时长红项消失 | 本地副本 `4484f04d`；22 项中 20 pass、2 个明确红项 |
+| 指定总时长携原凭据 | 源 30 秒按 40 秒目标规划，带原凭据 review/commit 200，验收 `target_duration=40`、镜头 20+20，源场次更新为 40 | 对照脚本 `target-duration-credential-40` |
+| 指定总时长省略凭据 | 省略 `plan_credential_id` 并把候选改成 15+15 时仍 200 实写 30，验收 `target_duration=null`；这是 4484f04 的明确红项，不放宽 | 对照脚本 `target-duration-credential-omitted-red` |
+| 新稿仅预览 | 旧 40 秒已存方案的 shots/验收不变；当前新稿 review 返回 409 签名冲突，预览不可用，列为明确红项 | 对照脚本 `target-duration-preview-only-keeps-saved` |
 | 错误来源控制 | “时长方式”无关 409、无关 422、仅新增评审证据、内容改写均被对应判定识别为失败/变更 | 4 个 executable negative controls |
 | 参考已齐 | 复查 `needs_analysis=[]`，文本/图片/视频请求计数不增，PR #29 下返回 `plan_acceptance.status=verified` | 新贯通测试 |
 | 非空视觉档案 | 首次写：1 档案/1 场景关联/1 镜头用途/1 回执；触发器失败后以上全部回滚为 0；重复提交后实际行、内容和关联仍为 1 份。注意响应 `created_profiles` 仍报 1，虽未新增行，属计数偏差，单独实报 | 新视觉档案用例与对照脚本 |
@@ -96,7 +99,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 固定时长 | review/commit 应 422 且 detail 明确保留原时长；零写入、零新增派发 | 基线实际 200 且写入；PR #29 副本实际 422，二者均被记录 |
 | 未知结果 | 同进程重建/独立进程重启后均 409，独立进程派发 0、总派发仍为 1 | 再发一次、独立进程新增派发或新增分析运行都会失败 |
 
-`--strict` 在基线因固定时长三项真实偏差退出 1；在本地组合 PR #29 后 19/19 pass、退出 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过。
+`--strict` 在基线因固定时长三项真实偏差退出 1；在本地组合 PR #29 后 22 项中 20 pass、2 个明确红项，strict 退出 1。这样既证明错误行为能判错，也证明新合同不是被默默跳过；红项未被隐藏或降级。
 
 ## 固定时长与单场边界
 
@@ -106,7 +109,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入可用复核凭据（基线为旧 review evidence，PR #29 为 target-bound credential），分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、凭据/验收、转制作均为零。
 3. 直接验库：镜头、方案、准备缓存、请求回执、`storyboard_plan_credentials`/`storyboard_plan_acceptances`（存在时）的写前写后快照均从 SQLite 读取，不以接口返回代替持久化事实。
 
-对照脚本当前结果：基线 19 个场景中 16 个 pass、3 个 fail，失败项正是上述 review、仅保存 commit、转制作 commit；`--strict` 退出码为 1。基线固定时长错误是 200（并非 422），PR #29 副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
+对照脚本当前结果：基线 19 个场景中 16 个 pass、3 个 fail；叠加 4484f04 后 22 个场景中 20 个 pass、2 个明确红项（省略目标凭据、预览签名冲突）；`--strict` 基线/4484 均退出 1。基线固定时长错误是 200（并非 422），PR #29 副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
 
 单场边界同时保留正反例：
 
@@ -163,8 +166,9 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 隔离回放顺序：
 
 1. 在固定基线 `7a9d735` 上运行本 PR #27 的测试和对照脚本：新增测试 12/12；脚本 19 项中 16 pass、3 fail（固定时长），strict 退出 1。
+   叠加分镜 `4484f04`（不含追踪）后：默认 12/12；脚本 22 项中 20 pass、2 个明确红项，strict 退出 1。
 2. 在一次性副本 `$TMPDIR/workflow-replay-plus29` 中执行 `git archive HEAD | tar -x`，再用 `git apply` 应用 PR #29 的 `4484f04dc3a382e548b39d87e4168cf18524d24b` 差异；仅本地，不修改/推送 `Ussik/board-revalidation`。
-3. 副本执行 `npm ci && npm rebuild better-sqlite3 && npm run build:shared`，再运行同一测试与脚本：新增测试 12/12；对照脚本 19/19 pass，strict 退出 0。
+3. 副本执行 `npm ci && npm rebuild better-sqlite3 && npm run build:shared`，再运行同一测试与脚本：新增测试 12/12；叠加 4484f04 后脚本 20/22、strict 1；再叠加追踪后同一脚本结果一致，correlation 5/5、strict 0。
 4. 差异原因：PR #29 把 `duration_mode=preserve` 传入 review/commit，并用服务端 target-bound credential 恢复原目标，不再使用候选自身合计；基线两处都缺少该复核。不是跳过场景，也不是放宽断言。
 5. 新合同能力按明确版本边界识别：凭据模块文件不存在才视为已知旧基线；文件存在但加载失败直接报错，不降级成旧合同。表存在时核对凭据和验收 target 仅含所选单场；基线不存在时记录 `contract=legacy`，不伪造凭据。
 
@@ -234,7 +238,7 @@ Web 实际节点未就绪，仍列为待验证。
 | 阶段文档 | 只核对类型集合，存在 `?.length || 0` 掩盖缺失 | 必须存在并逐项核对标题、正文、状态 |
 | 画布写入失败 | 写前 422 被当作写入失败 | 触发器强制真实事务失败并验回滚 |
 | 回执丢失 | 仅重复提交 | 重复提交 + 持久化回执/准备/镜头计数 |
-| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 19 场景单次报告；strict 对偏差非零；PR #29 副本 19/19 |
+| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 19 场景基线；叠加 4484 后 22 场景、20 pass/2 明确红项；strict 对偏差非零 |
 | 未知重启 | 仅同进程重试 | 同进程重建 + 独立进程复用同库、台账、尝试、派发数 |
 
 基线新增严格场景有 3 项 fail：固定时长 review、仅保存 commit、转制作 commit，均与当时生产实现不符；没有把失败改成功，也没有删除既有断言。组合 PR #29 后这 3 项转为 pass。既有基线旧失败仍为 `script-source-analysis.test.ts` 的 13 项整合/恢复场景，与本次新增文件无关。
