@@ -208,7 +208,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 差异原因：
 
 - 旧分镜两红：保存后 4+4→5+4 的生产入口仍 200 `verified`；新式两场方案删验收后只选一场仍 200 `legacy_unverified`（不是 409 `storyboard_production_acceptance_missing`）。
-- 新分镜 `0a9cc75` 在 `assertStoryboardPlanAcceptance` 中加入 `shot_durations`、丢镜头/时长专用错误，并让缺验收按“相关已保存凭据”判定，因此四项恢复为 pass。
+- 新分镜 `0a9cc75` 在 `backend/src/modules/storyboard/storyboard-plan-credential.ts` 的 `assertStoryboardPlanAcceptance` 中加入 `shot_durations`、丢镜头/时长专用错误，并让 `hasSavedStoryboardCredentialForSceneScope` 按“相关已保存凭据”判定；`backend/src/modules/storyboard/storyboard-planning.ts` 的画布入口传入逐镜时长与来源。因此四项恢复为 pass。
 - 基线三个固定时长红项来自 review/commit 仍用候选自身合计；`2dcadd7` 起改为 target-bound 复核，三个转绿。
 - 追踪 11 项只在 `9865b81` 通过；同一脚本在旧 `3b8c286` 上 `recovery-child-terminal`、`parent-success-commit-409`、`candidate-not-dispatch` 三项失败，说明新断言有判错力，不是随版本自动全绿。
 
@@ -244,7 +244,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | 控制/候选不冒充派发与节点写入 | visual analyze 与 node proposal 均为 `succeeded` 且 `confirmation/persistence=not_requested`、`model_dispatch=0`；proposal 只记 `candidate_proposal`、`proposal_not_written`，`canvas_nodes=0` |
 | 假绿负向控制 | 双空、单空、串单操作、列表外 unknown 都判定失败；缺能力 strict 非零；普通报告保留 `supported=false` 与原因 |
 
-版本差异：同一脚本在旧追踪 `3b8c286` 上 `recovery-child-terminal`、`parent-success-commit-409`、`candidate-not-dispatch` 三项失败，`9865b81` 全部通过。这说明新断言确实能判错，不是缺少能力也算绿。
+版本差异：同一脚本在旧追踪 `3b8c286` 上 `recovery-child-terminal`、`parent-success-commit-409`、`candidate-not-dispatch` 三项失败，`9865b81` 全部通过。这说明新断言确实能判错，不是缺少能力也算绿。对应责任模块为 `backend/src/modules/observability/operation-correlation.ts`（业务身份/导出/候选语义）与 `backend/src/infrastructure/observability/operation-correlation-store.ts`（子轮与 commit 回执持久化）。
 
 脱敏最小复现：执行上面的 strict 命令；查看 `checks[]`。成功回执仍有 `storyboard_snapshot_unknown` 等 expected unknown，缺少 planning snapshot 与版本/环境关联；这是追踪链缺口，不是验收脚本放宽。
 

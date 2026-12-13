@@ -448,7 +448,9 @@ try {
       const exactNewError = handoff.statusCode === 422 && code === 'storyboard_production_shot_duration_changed'
         && /5 秒/.test(detail) && /4 秒|恢复原时长|明确的新目标/.test(detail)
       const firstBlocked = hasShotDurations && exactNewError
-      const blockedWrites = JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances)
+      const blockedWrites = JSON.stringify(before.shots) === JSON.stringify(after.shots)
+        && JSON.stringify(before.acceptances) === JSON.stringify(after.acceptances)
+        && JSON.stringify(before.preparations) === JSON.stringify(after.preparations)
         && JSON.stringify(before.canvasNodes) === JSON.stringify(after.canvasNodes)
         && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter)
       await ok('PATCH', `/api/shots/${savedShots[0].id}`, { duration: 4 })
@@ -548,17 +550,19 @@ try {
         && /已有镜头已变化|丢失/.test(updateBody?.detail || '')
       const exactProduction = production.statusCode === 409 && productionBody?.code === 'storyboard_production_shots_lost'
         && /原有镜头已丢失|回收站/.test(productionBody?.detail || '')
+      const keptActive = rowsAfterUpdate.find(row => row.id === savedShots[0].id)?.deleted_at === null
+      const lostRowKept = rowsAfterUpdate.find(row => row.id === savedShots[1].id)?.deleted_at != null
       return { expected: 'update 409 storyboard_target_shots_changed; production 409 storyboard_production_shots_lost; no new acceptance, no dispatch, both rows kept',
         actual: { reviewStatus: review.statusCode, reviewBody: summarizeBody(review), updateStatus: update.statusCode, updateCode: updateBody?.code, updateDetail: updateBody?.detail,
           exactUpdate, productionStatus: production.statusCode, productionCode: productionBody?.code, productionDetail: productionBody?.detail,
           exactProduction, acceptancesBefore, acceptancesMid, acceptancesAfter, dispatchedBefore, dispatchedMid, dispatchedAfter,
-          rowsAfterUpdate },
+          rowsAfterUpdate, keptActive, lostRowKept },
         pass: exactUpdate && exactProduction
           && JSON.stringify(acceptancesBefore) === JSON.stringify(acceptancesMid)
           && JSON.stringify(acceptancesBefore) === JSON.stringify(acceptancesAfter)
           && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedMid)
           && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter)
-          && rowsAfterUpdate.length === savedShots.length,
+          && rowsAfterUpdate.length === savedShots.length && keptActive && lostRowKept,
         details: { sceneId: sceneValue.id, lostShotId: savedShots[1].id, keptShotId: savedShots[0].id } }
     })
 
