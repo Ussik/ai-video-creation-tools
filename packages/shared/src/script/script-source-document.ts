@@ -166,7 +166,9 @@ export type ScriptSourceAnalysis = {
   synthesis?: { level: number; cursor: number; inputs: unknown[]; outputs: unknown[] }
   /** Private durable synthesis tasks; omitted from public responses. */
   story_scope_transfers?: Array<{ id: string; from: string; to: string; field: string; item: unknown }>
-  story_work?: { policy?: 'source-story-v5' | 'source-story-v6' | 'source-story-v7' | 'source-story-v8'; plan_version?: 1 | 2 | 3 | 4 | 5; evidence_pack_version?: 1 | 2; input_hash: string; tasks: Array<{ key: string; result?: unknown; execution?: { status: 'running' | 'completed' | 'failed' | 'blocked'; depends_on?: string[]; message?: string; started_at?: number; ended_at?: number };
+  story_work?: { policy?: 'source-story-v5' | 'source-story-v6' | 'source-story-v7' | 'source-story-v8'; plan_version?: 1 | 2 | 3 | 4 | 5; evidence_pack_version?: 1 | 2; input_hash: string;
+    /** A dynamic character merge was deferred; later merges need their own explicit confirmation. */
+    merge_confirmation_required?: true; tasks: Array<{ key: string; result?: unknown; execution?: { status: 'running' | 'completed' | 'failed' | 'blocked'; depends_on?: string[]; message?: string; started_at?: number; ended_at?: number };
     event_batches?: string[][]
     event_projection?: true
     overview_progress?: {
@@ -230,7 +232,11 @@ export type ScriptSourceAnalysis = {
   story_progress?: { completed: number; total: number; can_retry?: boolean; retryable_keys?: string[]; protected_keys?: string[]; pending: Array<{ key: string; label: string;
     status: 'saved_response' | 'unknown_response' | 'correction_exhausted' | 'pending' | 'truncated'; scope_label?: string; message?: string;
     /** A visible dynamic work unit (e.g. character merge) requiring confirmation. */
-    confirmation?: { token: string; round: number; attempted?: boolean };
+    confirmation?: { token: string; round: number; attempted?: boolean;
+      /** Bounded estimate for this work unit after allowed corrections. */
+      expected_requests?: { min: number; max: number }
+      /** Upper bound still owed after this round's hard step budget; absent when no fixed cap applies. */
+      remaining_requests?: number };
     truncation?: { reason?: SourceTruncation['reason']; body: SourceTruncation['body']; retained_count: number; gaps: string[];
       /** Whether a continuation can still fill the recorded gap automatically. */
       recovery?: 'available' | 'confirm' | 'blocked'

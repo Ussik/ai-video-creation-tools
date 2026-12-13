@@ -245,7 +245,7 @@ test('a confirmed gap round displays the real next-scope budget before execution
   const preview = await app.inject({ method: 'GET', url: path })
   const previewOverview = preview.json().story_progress.pending.find((item: { key: string }) => item.key === 'overview')
   assert.deepEqual(previewOverview.truncation.expected_requests, { min: 4, max: 4 }, 'display the actual next round, not the synthetic 3-step view')
-  assert.equal(previewOverview.truncation.remaining_requests, 0)
+  assert.equal(previewOverview.truncation.remaining_requests, undefined, 'an unbounded confirmed round does not claim zero remaining')
   calls = []
   provider = defaultProvider
   const started = await app.inject({ method: 'POST', url: path, payload: {

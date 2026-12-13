@@ -1589,13 +1589,30 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
       const task: Task = { key, kind: 'characters_merge', target_names: [...new Map(unique.flatMap(item => [item.name, ...item.aliases]).map(name => [nameKey(name), name])).values()], merge_candidates: unique }
       mergeTasks.push(task)
     }
-    if (state.story_run_scope && mergeTasks.some(task => !state.story_run_scope!.keys.includes(task.key))) {
-      // Dynamic merge is a new paid work unit; persist a visible todo instead
-      // of attaching it to an unrelated gap round.
+    // A dynamic merge is a new paid work unit. It executes only inside its own
+    // explicit author confirmation: a scoped round, a deferred todo or an
+    // earlier merge marker never widens into a fresh purchase through ordinary
+    // continuation, retry or automatic checkpoint recovery.
+    const mergeAuthorized = (task: Task) => {
+      const authorization = checkpoint.tasks.find(item => item.key === task.key)?.gap_authorization
+      return authorization !== undefined && authorization.round === state.automatic_recovery_round
+    }
+    const mergeNeedsConfirmation = (task: Task) => {
+      const saved = checkpoint.tasks.find(item => item.key === task.key)
+      // An unknown delivery stays on the request-reconciliation path; it must
+      // never be re-labelled as a confirmable blocked todo.
+      if (saved && sourceStoryTaskResponseFact(saved).response === 'unknown_response') return false
+      return saved?.execution?.status === 'blocked' || !!checkpoint.merge_confirmation_required || !!state.story_run_scope
+    }
+    if (mergeTasks.some(task => mergeNeedsConfirmation(task) && !mergeAuthorized(task))) {
+      // Persist a visible todo instead of attaching it to an unrelated round.
+      checkpoint.merge_confirmation_required = true
       for (const task of mergeTasks) {
         let saved = checkpoint.tasks.find(item => item.key === task.key)
         if (!saved) { saved = { key: task.key }; checkpoint.tasks.push(saved) }
-        if (saved.result === undefined) saved.execution = { status: 'blocked', message: '人物归并未包含在本次确认范围，需刷新后单独确认。' }
+        if (saved.result !== undefined || mergeAuthorized(task) ||
+          sourceStoryTaskResponseFact(saved).response === 'unknown_response') continue
+        saved.execution = { status: 'blocked', message: '人物归并未包含在本次确认范围，需刷新后单独确认。' }
       }
       persist()
       throw Object.assign(new Error('人物归并未包含在本次确认范围，已保留人物结果供后续处理。'), {

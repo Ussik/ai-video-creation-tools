@@ -258,7 +258,7 @@ test('explicit partial and empty limits expose body, gaps, recovery and bounded 
   state.analysis_mode = 'extract'
   const productionGaps = sourceStoryProgress(state)!.pending.find(item => item.key === 'overview')!
   assert.deepEqual(productionGaps.truncation?.expected_requests, { min: 4, max: 4 })
-  assert.equal(productionGaps.truncation?.remaining_requests, 0)
+  assert.equal(productionGaps.truncation?.remaining_requests, undefined, 'an unbounded extract round does not claim zero remaining')
   const timeline = pending.find(item => item.key === 'timeline:0')!
   assert.equal(timeline.status, 'truncated')
   assert.deepEqual(timeline.truncation, { reason: 'length', body: 'partial', retained_count: 1,

@@ -81,8 +81,10 @@ export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAn
         tasks.some(parent => ['overview', 'characters:0'].includes(parent.key) && parent.result === undefined)
       const dependencyMessage = task.execution?.status === 'blocked' ? task.execution.message : dependencyBlocked
         ? '前置人物发现尚未完成，本批尚未派发；前置结果可用后继续处理' : undefined
-      const pendingConfirmation = task.result === undefined && task.execution?.status === 'blocked' &&
-        task.key.startsWith('characters_merge:') && !task.failure ? sourceGapConfirmation(state, task) : undefined
+      const pendingConfirmation = task.result === undefined && task.key.startsWith('characters_merge:') &&
+        task.execution?.status !== 'running' && !(task.gap_authorization && task.gap_authorization.round === state.automatic_recovery_round) &&
+        fact.response !== 'unknown_response' && (task.execution?.status === 'blocked' ||
+          !!state.story_work?.merge_confirmation_required || !!state.story_run_scope) ? sourceGapConfirmation(state, task) : undefined
       return { key: task.key, label: labels[task.key.split(':')[0]!] || '全剧整合', status,
         ...(fact.truncated ? { truncation: truncationDetail(state, task) } : {}),
         ...(pendingConfirmation ? { confirmation: pendingConfirmation } : {}),
@@ -101,7 +103,9 @@ export function retryableSourceStoryKeys(state: ScriptSourceAnalysis): string[] 
   const pending = sourceStoryProgress(state)?.pending || []
   if (pending.some(item => item.status === 'unknown_response')) return []
   const rejected = new Set(state.story_work?.tasks.filter(task => task.failure?.rejected_response).map(task => task.key))
-  return pending.filter(item => item.execution === 'failed' && item.status !== 'truncated' &&
+  // Dynamic merge is its own paid work unit: only a fresh explicit gap
+  // confirmation may dispatch it, never an ordinary or automatic retry.
+  return pending.filter(item => !item.key.startsWith('characters_merge:') && item.execution === 'failed' && item.status !== 'truncated' &&
     (item.status === 'correction_exhausted' || isCharacterCoverageRetry(item) ||
       item.status === 'saved_response' && rejected.has(item.key) ||
       ['source_auto_recovery_exhausted', 'structured_correction_exhausted', 'model_json_syntax',
@@ -158,7 +162,13 @@ export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTa
     retries: (task.retry_history || []).map(item => [item.code, item.message, item.candidate?.input_hash]),
   }
   return { token: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), round: evidence.next_round,
-    attempted: !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt }
+    attempted: !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt,
+    // One merge work unit may use the shared step cap across its allowed
+    // corrections. Only a real step budget produces a remaining count; an
+    // unbounded confirmed round must not claim "0 remaining".
+    expected_requests: { min: 1, max: maxModelStepAttempts },
+    ...(state.execution_scope === 'restricted-step' || !state.execution_scope && state.analysis_mode !== 'extract'
+      ? { remaining_requests: 0 } : {}) }
 }
 
 /** Derive the public truncation summary from the checkpoint that actually
@@ -195,7 +205,7 @@ function truncationDetail(state: ScriptSourceAnalysis, task: StoryTask) {
   const expected_requests = recovery === 'blocked' ? { min: 0, max: 0 } : planned ? {
     min: Math.min(planned.min, requestBudget), max: Math.min(planned.max, requestBudget),
   } : undefined
-  const remaining_requests = planned ? Math.max(0, planned.max - requestBudget) : undefined
+  const remaining_requests = planned && Number.isFinite(requestBudget) ? Math.max(0, planned.max - requestBudget) : undefined
   return { reason: limit?.truncation?.reason, body, retained_count, gaps,
     recovery,
     ...(expected_requests ? { expected_requests } : {}),

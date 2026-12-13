@@ -1415,7 +1415,13 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         total_chunks: compatiblePrevious?.total_chunks || 0,
         sections: compatiblePrevious?.sections || [], error: null, failure: undefined, updated_at: now() }
     delete state.execution_scope
-    if (!request.resetExtractionRecovery && !request.checkpointRetryId) delete state.story_run_scope
+    if (!request.resetExtractionRecovery && !request.checkpointRetryId) {
+      // Clearing a confirmed round's scope opens ordinary continuation again,
+      // but it must not widen the author's confirmation into new dynamic work:
+      // later character merges keep needing their own explicit round.
+      if (state.story_run_scope && state.story_work) state.story_work.merge_confirmation_required = true
+      delete state.story_run_scope
+    }
     state.analysis_generation = analysisGeneration
     if (selection) state.text_generation_options = selection
     else delete state.text_generation_options

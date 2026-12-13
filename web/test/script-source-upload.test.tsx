@@ -839,6 +839,33 @@ test('attempted gaps do not starve later un-attempted confirmations', async () =
   } finally { await act(() => root.unmount()); container.remove() }
 })
 
+test('the confirmation dialog uses the server plan for merge work units and sums each item range', async () => {
+  const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
+  const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
+  let payload: any
+  const pending = Array.from({ length: 49 }, (_, index) => index < 3
+    ? { key: `characters_merge:${index}`, label: '人物归并', status: 'pending' as const,
+      confirmation: { token: `${index}`.padStart(64, 'b'), round: 2, expected_requests: { min: 1, max: 2 }, remaining_requests: 0 } }
+    : { key: `timeline:${index}`, label: '事件与因果', status: 'truncated' as const,
+      truncation: { reason: 'max_output_tokens' as const, body: 'partial' as const, retained_count: 0, gaps: [`第 ${index + 1} 节`],
+        recovery: 'confirm' as const, expected_requests: { min: 1, max: 1 }, confirmation: { token: `${index}`.padStart(64, 'a'), round: 2 } } })
+  const state: ScriptSourceAnalysis = { ...analysis, status: 'failed', phase: 'synthesis',
+    resume: { available: false, action: 'blocked', message: '待确认补缺。' }, story_progress: { completed: 0, total: 49, pending } }
+  try {
+    await act(() => root.render(<MantineProvider env="test"><ScriptSourceAnalysisStatus source={{ ...source, analysis: state }} extractionOnly
+      starting={false} unavailable={false} pollError={false} onStart={value => { payload = value }} /></MantineProvider>))
+    await act(() => button('继续未完成项').click())
+    const shown = container.textContent!
+    assert.match(shown, /人物归并，预计 1–2 次，余 0 次/, 'merge range and true zero remaining come from the server plan')
+    assert.match(shown, /本批共 32 个工作项，合计预计新增 32–35 次请求；工作项数不等于请求数。/)
+    assert.match(shown, /本批后仍待确认：17 项/)
+    await act(() => button('确认并继续').click())
+    assert.equal(payload.gap_confirmations.length, 32)
+    assert.deepEqual(payload.gap_confirmations.slice(0, 3).map((item: { task_key: string }) => item.task_key),
+      ['characters_merge:0', 'characters_merge:1', 'characters_merge:2'])
+  } finally { await act(() => root.unmount()); container.remove() }
+})
+
 test('a mixed retryable lane and pending gap shows and sends the same combined scope', async () => {
   const { ScriptSourceAnalysisStatus } = await import('../src/features/script/ScriptSourceAnalysisView')
   const container = document.createElement('div'); document.body.append(container); const root = createRoot(container)
