@@ -2024,7 +2024,37 @@ test('saved storyboard handoff tells the author when the original target was not
   const view = await mount({ project, initialSceneIds: ['saved-scene'], models: [], notice: message => notices.push(message) })
   try {
     await act(async () => button('加入画布').click())
-    assert.ok(notices.some(message => /历史分镜没有原始目标验收记录/.test(message)))
+    assert.ok(notices.some(message => /历史分镜没有原始目标凭据|历史分镜没有原始目标验收记录/.test(message)))
     assert.ok(notices.every(message => !/已通过独立评审|独立评审已通过|导演复核通过/.test(message)))
+  } finally { await view.destroy() }
+})
+
+test('an expired credential restores the editable draft and requires explicit review without auto-planning', async t => {
+  const requests: string[] = [], notices: string[] = []
+  const issue = { code: 'action_mismatch', scene_id: 'scene', shot_index: 0, related_scene_id: null, related_shot_index: null,
+    severity: 'error', message: '待修复问题', evidence: '人物转身', repair: '调整动作' }
+  const stale = { ...draft, plan_credential_id: 'stale-credential', directing_review: { status: 'edited', review_id: undefined,
+    repaired: false, issues: [issue], content_signature: 'b'.repeat(64), rules_passed: true, outline_reviewed: true,
+    independent_review: 'invalidated', error: { code: 'storyboard_credential_expired', message: '模型配置已变更' } } }
+  t.mock.method(globalThis, 'fetch', async (url: unknown) => {
+    const path = String(url); requests.push(path)
+    if (path.endsWith('/canvas/recovery')) return Response.json({ signature, scene_ids: ['scene'] })
+    if (path.endsWith('/context')) return Response.json(context)
+    if (path.endsWith('/preview')) return Response.json({ preview: stale })
+    throw new Error(`Unexpected ${path}`)
+  })
+  const view = await mount({ intent: 'plan', notice: message => notices.push(message) })
+  try {
+    await act(async () => button('开始规划').click())
+    assert.equal(requests.some(path => path.endsWith('/plan')), false, 'an expired preview never starts paid planning')
+    assert.ok(requests.some(path => path.endsWith('/preview')))
+    assert.match(document.body.textContent!, /复核凭据已过期/)
+    assert.match(document.body.textContent!, /待修复问题/)
+    assert.match(document.body.textContent!, /当前草稿尚未完成复核，请先复查后保存/)
+    const field = document.querySelector<HTMLTextAreaElement>('.storyboard-planner-preview textarea')!
+    assert.equal(field.readOnly, false)
+    assert.equal(button('保存分镜方案').disabled, true)
+    assert.equal(button('复查当前草稿').disabled, false)
+    assert.ok(notices.some(message => /复核凭据已过期/.test(message)))
   } finally { await view.destroy() }
 })

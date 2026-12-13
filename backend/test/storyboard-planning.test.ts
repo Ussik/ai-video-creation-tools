@@ -533,9 +533,14 @@ test('completed storyboard previews recover matching inputs without model calls 
   assert.deepEqual((await f.invoke('preview', input)).preview, planned)
   assert.equal(f.outlineCalls(), 1)
   for (const change of [{ instructions: '改用新的调度' }, { target_duration: 31 }, { duration_mode: 'reestimate' },
-    { mode: 'redesign' }, { shots_per_scene: 3 }, { model_id: 'another-model' }, { document_ids: [] }]) {
+    { mode: 'redesign' }, { shots_per_scene: 3 }, { document_ids: [] }]) {
     assert.equal((await f.invoke('preview', { ...input, ...change })).preview, null)
   }
+  // Switching the planning model restores the editable draft for explicit
+  // review instead of silently starting a new paid plan.
+  const switched = await f.invoke('preview', { ...input, model_id: 'another-model' })
+  assert.ok(switched.preview)
+  assert.equal(switched.preview.directing_review.status, 'not_reviewed')
   assert.equal(f.outlineCalls(), 1, 'cache lookups never invoke generation')
   assert.equal(f.calls(), 2, 'the cached outline and its single expansion are both reused')
   assert.deepEqual(storyboardFormalState(f.project.id), before)
@@ -579,11 +584,17 @@ test('changing the selected text model or provider configuration invalidates a c
   assert.ok((await lookup()).preview)
   const model = one<any>('SELECT * FROM models WHERE id=?', f.model.id)!
   run('UPDATE models SET remote_id=? WHERE id=?', 'another-remote-model', model.id)
-  assert.equal((await lookup()).preview, null)
+  const staleModel = (await lookup()).preview
+  assert.ok(staleModel)
+  assert.equal(staleModel.directing_review.status, 'edited')
+  assert.equal(staleModel.directing_review.error.code, 'storyboard_credential_expired')
   run('UPDATE models SET remote_id=? WHERE id=?', model.remote_id, model.id)
-  assert.ok((await lookup()).preview)
+  assert.equal((await lookup()).preview.directing_review.status, 'not_reviewed')
   run('UPDATE providers SET base_url=? WHERE id=?', 'https://changed.example.invalid/v1', model.provider_id)
-  assert.equal((await lookup()).preview, null)
+  const staleProvider = (await lookup()).preview
+  assert.ok(staleProvider)
+  assert.equal(staleProvider.directing_review.status, 'edited')
+  assert.equal(staleProvider.directing_review.error.code, 'storyboard_credential_expired')
 })
 
 test('formal storyboard generation and both director reviews share scoped active creative context', async t => {

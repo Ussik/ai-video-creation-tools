@@ -34,7 +34,8 @@ type DirectingReview = NonNullable<PlanningResult['directing_review']>
 function reviewBasis(review: DirectingReview) {
   const outline = review.outline_reviewed === true ? '大纲已独立审查' : review.outline_reviewed === false ? '大纲审查未记录' : '大纲审查状态未知'
   const independent = review.independent_review === 'not_performed' || review.status === 'not_reviewed' ? '成稿独立评审未进行'
-    : review.independent_review === 'invalidated' || review.status === 'edited' ? '手改后成稿复核失效'
+    : review.independent_review === 'invalidated' || review.status === 'edited'
+      ? review.error?.code === 'storyboard_credential_expired' ? '复核凭据已过期' : '手改后成稿复核失效'
       : review.independent_review === 'inconclusive' || review.status === 'inconclusive'
         || review.status === 'review_inconclusive_no_action' || review.status === 'review_inconclusive_needs_user' ? '成稿独立评审无结论'
         : review.independent_review === 'needs_work' || review.status === 'needs_work' ? '成稿独立评审需修改'
@@ -460,7 +461,9 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
       if ((value.duration_mode || 'preserve') !== (durationChoice === 'reestimate' ? 'reestimate' : 'preserve')) throw new Error('返回的时长方式不匹配，请重新规划')
       if (effectivePlanningMode === 'redesign' && value.scenes.some(scene => scene.shots.some(shot => !!shot.shot_id))) throw new Error('新方案包含旧镜头，请重新规划')
       requestId.current = crypto.randomUUID(); setResultModelId(modelId); setResult({ ...value, mode: value.mode || effectivePlanningMode, duration_mode: value.duration_mode || 'preserve', instructions: value.instructions ?? instructions }); setFocusedSceneId(value.scenes[0]?.scene_id || ''); setView('preview')
-      if (restored) onNotice('已恢复上次完成的分镜预览，可继续修改和保存')
+      if (restored) onNotice(restored.directing_review?.error?.code === 'storyboard_credential_expired'
+        ? '已恢复上次草稿；复核凭据已过期，可继续编辑并显式复查'
+        : '已恢复上次完成的分镜预览，可继续修改和保存')
     } catch (issue) {
       if (turn === serial.current && !abort.signal.aborted) {
         if ((issue as ApiError).status === 409) forgetPlanningTask(detail.id)
@@ -636,7 +639,7 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
       const missing = canvas.shot_visual_bindings.some(binding => binding.usage !== 'none' && binding.required && !binding.board_asset_id && !binding.reference_assets?.length)
       const acceptance = canvas.plan_acceptance
       const acceptanceNotice = acceptance?.status === 'legacy_unverified'
-        ? '历史分镜没有原始目标验收记录，已按当前有效镜头加入；这不表示独立评审通过。'
+        ? `${acceptance.reason || '历史分镜没有原始目标验收记录'}；已按当前有效镜头加入，这不表示独立评审通过。`
         : acceptance?.status === 'verified'
           ? acceptance.review_status === 'not_reviewed' ? '分镜已按原始目标复验；成稿独立评审未进行。' : '分镜已按原始目标复验。'
           : ''
@@ -861,7 +864,8 @@ export default function StoryboardPlanner({ opened, onClose, detail, models, ini
                 {reviewBasis(result.directing_review).map((label, index) => <span key={label}>{index > 0 && <i aria-hidden="true"> · </i>}{label}</span>)}
               </p>
               {result.directing_review.status === 'pending_review' ? '分镜生成已完成，导演复核仍在进行；草稿已保留。'
-                : result.directing_review.status === 'edited' ? '分镜已修改，当前版本尚未复核运镜与接镜；以下保留上次问题供修改参考。'
+                : result.directing_review.status === 'edited' ? '分镜已修改，当前版本尚未复核运镜与接镜；以下保留上次问题供修改参考。' +
+                  (result.directing_review.error?.code === 'storyboard_credential_expired' ? `复核凭据已过期：${result.directing_review.error.message}` : '')
                 : result.directing_review.status === 'not_reviewed' ? `分镜生成已完成，成稿规则通过；${result.directing_review.outline_reviewed ? '大纲已完成独立审查' : '大纲审查记录缺失'}，成稿的独立导演评审尚未进行。可以直接保存，也可先复查当前草稿。`
                 : result.directing_review.status === 'review_inconclusive_no_action' ? `分镜生成已完成，独立评审未得出结论（无结论），且没有待处理问题；可以保存草稿。${result.directing_review.error?.message || ''}`
                 : result.directing_review.status === 'review_inconclusive_needs_user' || result.directing_review.status === 'inconclusive' ? `分镜生成已完成，独立评审未得出结论（无结论），存在待确认问题；草稿已保留，可以保存草稿或稍后复核。${result.directing_review.error?.message || ''}`

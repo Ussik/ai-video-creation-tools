@@ -816,3 +816,262 @@ test('a new two-scene plan with lost acceptance rejects partial selection withou
   assert.equal(all<{ id: string }>('SELECT id FROM shots WHERE project_id=?', f.project.id).length, beforeShots,
     'rejected transfers do not write shots')
 })
+
+test('separately saved scenes compose their own acceptances in one transfer', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const aPlan = await f.plan({ scene_ids: [f.scene.id] })
+  const aSaved = await f.invoke('commit', { signature: aPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: aPlan.plan_credential_id, mode: aPlan.mode, instructions: aPlan.instructions, scenes: draftScenes(aPlan) })
+  f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] }] })
+  const bPlan = await f.plan({ scene_ids: [f.other.id] })
+  await f.invoke('commit', { signature: bPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: bPlan.plan_credential_id, mode: bPlan.mode, instructions: bPlan.instructions, scenes: draftScenes(bPlan) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const both = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' })
+  assert.equal(both.plan_acceptance.status, 'verified')
+  assert.deepEqual([...both.plan_acceptance.scene_ids].sort(), [f.scene.id, f.other.id].sort())
+  assert.equal(both.plan_acceptance.shot_ids.length, 4)
+  assert.equal(both.plan_acceptance.credential_id, null, 'two saved plans are not presented as one credential')
+  assert.equal(both.plan_acceptance.review_status, 'not_reviewed')
+  assert.equal(both.plan_acceptance.scene_judgments?.length, 2)
+
+  const aShots = aSaved.shots.map((item: { id: string }) => item.id)
+  run('UPDATE shots SET deleted_at=? WHERE id=?', new Date().toISOString(), aShots[1]!)
+  const lost = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
+  assert.equal(lost.code, 'storyboard_production_shots_lost')
+  run('UPDATE shots SET deleted_at=NULL WHERE id=?', aShots[1]!)
+
+  for (const [first, second] of [[5, 4], [3, 5]] as const) {
+    run('UPDATE shots SET duration=? WHERE id=?', first, aShots[0]!)
+    run('UPDATE shots SET duration=? WHERE id=?', second, aShots[1]!)
+    const changed = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 422)
+    assert.equal(changed.code, 'storyboard_production_shot_duration_changed')
+    run('UPDATE shots SET duration=4 WHERE id IN (?,?)', aShots[0], aShots[1])
+  }
+
+  // Re-saving only A creates a new acceptance; the composed transfer still works.
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8,
+    shots: [{ ...shot(4), shot_id: aShots[0] }, { ...shot(4, 'A收束'), shot_id: aShots[1] }] }] })
+  const aAgain = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: aAgain.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: aAgain.plan_credential_id, mode: aAgain.mode, instructions: aAgain.instructions, scenes: draftScenes(aAgain) })
+  const recomposed = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' })
+  assert.equal(recomposed.plan_acceptance.status, 'verified')
+
+  // Losing B's acceptance rejects the combined transfer, but A alone still works.
+  for (const row of all<{ acceptance_id: string; payload: string }>('SELECT acceptance_id,payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)) {
+    const payload = JSON.parse(row.payload) as { scene_ids: string[] }
+    if (payload.scene_ids.includes(f.other.id)) run('DELETE FROM storyboard_plan_acceptances WHERE acceptance_id=?', row.acceptance_id)
+  }
+  const missing = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
+  assert.equal(missing.code, 'storyboard_production_acceptance_missing')
+  const onlyA = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(onlyA.plan_acceptance.status, 'verified')
+  const onlyB = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' }, 409)
+  assert.equal(onlyB.code, 'storyboard_production_acceptance_missing')
+})
+
+test('a new saved scene and a historical scene are reported as mixed, not fully verified', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const aPlan = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: aPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: aPlan.plan_credential_id, mode: aPlan.mode, instructions: aPlan.instructions, scenes: draftScenes(aPlan) })
+  f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] }] })
+  const bPlan = await f.plan({ scene_ids: [f.other.id] })
+  await f.invoke('commit', { signature: bPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: bPlan.plan_credential_id, mode: bPlan.mode, instructions: bPlan.instructions, scenes: draftScenes(bPlan) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  for (const row of all<{ acceptance_id: string; payload: string }>('SELECT acceptance_id,payload FROM storyboard_plan_acceptances WHERE project_id=?', f.project.id)) {
+    const payload = JSON.parse(row.payload) as { scene_ids: string[] }
+    if (payload.scene_ids.includes(f.other.id)) run('DELETE FROM storyboard_plan_acceptances WHERE acceptance_id=?', row.acceptance_id)
+  }
+  run('DELETE FROM storyboard_plan_credentials WHERE id=?', bPlan.plan_credential_id)
+  const mixed = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' })
+  assert.equal(mixed.plan_acceptance.status, 'legacy_unverified')
+  assert.deepEqual(mixed.plan_acceptance.verified_scene_ids, [f.scene.id])
+  assert.deepEqual(mixed.plan_acceptance.legacy_scene_ids, [f.other.id])
+  assert.match(mixed.plan_acceptance.reason, /部分场次已按原目标复验/)
+  assert.equal(mixed.plan_acceptance.review_status, null, 'mixed state is not a single review status')
+  assert.equal((await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })).plan_acceptance.status, 'verified')
+  assert.equal((await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' })).plan_acceptance.status, 'legacy_unverified')
+})
+
+test('an unselected independent scene duration change does not block the selected scene', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=20 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=20 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 20, shots: [shot(10), shot(10, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 20, shots: [shot(10), shot(10, 'B收束')] },
+  ] })
+  const planned = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const changed = await app.inject({ method: 'PATCH', url: `/api/script-scenes/${f.other.id}`, payload: { duration: 21 } })
+  assert.equal(changed.statusCode, 200, changed.body)
+  const onlyA = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' })
+  assert.equal(onlyA.plan_acceptance.status, 'verified')
+  const onlyB = await f.invoke('canvas', { scene_ids: [f.other.id], mode: 'existing' }, 409)
+  assert.equal(onlyB.code, 'storyboard_production_target_changed')
+  const both = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
+  assert.equal(both.code, 'storyboard_production_target_changed')
+})
+
+test('a shared total target still validates unselected scenes on partial transfer', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=30 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=20 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 25, shots: [shot(12), shot(13, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 15, shots: [shot(8), shot(7, 'B收束')] },
+  ] })
+  const planned = await f.plan({ scene_ids: [f.scene.id, f.other.id], target_duration: 40 })
+  await f.invoke('commit', { signature: planned.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: planned.plan_credential_id, mode: planned.mode, instructions: planned.instructions, scenes: draftScenes(planned) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const changed = await app.inject({ method: 'PATCH', url: `/api/script-scenes/${f.other.id}`, payload: { duration: 16 } })
+  assert.equal(changed.statusCode, 200, changed.body)
+  const onlyA = await f.invoke('canvas', { scene_ids: [f.scene.id], mode: 'existing' }, 409)
+  assert.equal(onlyA.code, 'storyboard_production_target_changed')
+  const both = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
+  assert.equal(both.code, 'storyboard_production_target_changed')
+})
+
+test('overlapping saved acceptances are rejected as ambiguous instead of guessed', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [
+    { scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] },
+    { scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] },
+  ] })
+  const shared = await f.plan({ scene_ids: [f.scene.id, f.other.id] })
+  const sharedSaved = await f.invoke('commit', { signature: shared.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: shared.plan_credential_id, mode: shared.mode, instructions: shared.instructions, scenes: draftScenes(shared) })
+  const bShots = all<{ id: string }>('SELECT id FROM shots WHERE project_id=? AND source_scene_id=? ORDER BY position', f.project.id, f.other.id)
+  f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8,
+    shots: [{ ...shot(4), shot_id: bShots[0]!.id }, { ...shot(4, 'B收束'), shot_id: bShots[1]!.id }] }] })
+  const bOnly = await f.plan({ scene_ids: [f.other.id] })
+  await f.invoke('commit', { signature: bOnly.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: bOnly.plan_credential_id, mode: bOnly.mode, instructions: bOnly.instructions, scenes: draftScenes(bOnly) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const ambiguous = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 409)
+  assert.equal(ambiguous.code, 'storyboard_production_acceptance_ambiguous')
+  assert.match(ambiguous.message, /无法唯一确定原目标|分别转制作/)
+  assert.equal(sharedSaved.created_shots, 4)
+})
+
+test('a new service instance composes separately saved scenes after restart', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const aPlan = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: aPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: aPlan.plan_credential_id, mode: aPlan.mode, instructions: aPlan.instructions, scenes: draftScenes(aPlan) })
+  f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] }] })
+  const bPlan = await f.plan({ scene_ids: [f.other.id] })
+  await f.invoke('commit', { signature: bPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: bPlan.plan_credential_id, mode: bPlan.mode, instructions: bPlan.instructions, scenes: draftScenes(bPlan) })
+  await f.prepareReferences([f.scene.id, f.other.id])
+  const restarted = Fastify(); t.after(() => restarted.close())
+  registerStoryboardPlanningRoutes(restarted, f.context)
+  const handoff = await restarted.inject({ method: 'POST', url: `/api/projects/${f.project.id}/script/storyboard/canvas`,
+    payload: { scene_ids: [f.scene.id, f.other.id], mode: 'existing' } })
+  assert.equal(handoff.statusCode, 200, handoff.body)
+  assert.equal(handoff.json().plan_acceptance.status, 'verified')
+  assert.equal(handoff.json().plan_acceptance.scene_judgments.length, 2)
+})
+
+test('update and redesign schemes in one selection are rejected as different designs', async t => {
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.other.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, 'A收束')] }] })
+  const aPlan = await f.plan({ scene_ids: [f.scene.id] })
+  await f.invoke('commit', { signature: aPlan.signature, request_id: crypto.randomUUID(), save_only: true,
+    review_id: aPlan.plan_credential_id, mode: aPlan.mode, instructions: aPlan.instructions, scenes: draftScenes(aPlan) })
+  f.setPlan({ scenes: [{ scene_id: f.other.id, scene_duration: 8, shots: [shot(4), shot(4, 'B收束')] }] })
+  const bPlan = await f.plan({ scene_ids: [f.other.id], mode: 'redesign' })
+  const bRequest = crypto.randomUUID()
+  await f.invoke('commit', { signature: bPlan.signature, request_id: bRequest, save_only: true,
+    review_id: bPlan.plan_credential_id, mode: 'redesign', instructions: bPlan.instructions, scenes: draftScenes(bPlan) })
+  await f.prepareReferences([f.scene.id])
+  const mixed = await f.invoke('canvas', { scene_ids: [f.scene.id, f.other.id], mode: 'existing' }, 422)
+  assert.match(mixed.message, /属于不同方案|分批/)
+  assert.ok(bRequest)
+})
+
+test('reopening a needs_work draft restores the reviewed candidate and issues, and only expires on model change', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  const planned = await f.plan()
+  const issue = { code: 'action_mismatch', scene_id: f.scene.id, shot_index: 1, related_scene_id: f.scene.id, related_shot_index: 0,
+    severity: 'error', message: '后一镜不能再次走到门口', evidence: '走到门口', repair: '后一镜从已经停住的状态开始',
+    evidence_refs: [{ scene_id: f.scene.id, shot_index: 0, field: 'end_state', quote: '走到门口' },
+      { scene_id: f.scene.id, shot_index: 1, field: 'start_state', quote: '在通道左侧' }],
+    repair_scope: [{ scene_id: f.scene.id, shot_index: 0, operation: 'replace', fields: ['end_state'] },
+      { scene_id: f.scene.id, shot_index: 1, operation: 'replace', fields: ['start_state'] }] }
+  f.setReview({ issues: [issue] })
+  const reviewed = await f.invoke('review', { signature: planned.signature, model_id: 'mock-text', mode: planned.mode,
+    instructions: planned.instructions, plan_credential_id: planned.plan_credential_id, scenes: draftScenes(planned) })
+  assert.equal(reviewed.status, 'needs_work')
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+  const callsBefore = f.calls.length
+  const reopened = await f.invoke('preview', input)
+  assert.ok(reopened.preview, 'a reviewed draft must remain recoverable')
+  assert.equal(reopened.preview.directing_review.status, 'needs_work')
+  assert.equal(reopened.preview.directing_review.issues.length, 1)
+  assert.equal(reopened.preview.directing_review.review_id, reviewed.review_id)
+  assert.equal(f.calls.length, callsBefore, 'reopening does not dispatch a model request')
+
+  run("UPDATE models SET settings=? WHERE id='mock-text'", JSON.stringify({ temperature: 0.8 }))
+  const expired = await f.invoke('preview', input)
+  assert.ok(expired.preview, 'an expired credential still restores the editable draft')
+  assert.equal(expired.preview.directing_review.status, 'edited')
+  assert.equal(expired.preview.directing_review.review_id, undefined)
+  assert.equal(expired.preview.directing_review.independent_review, 'invalidated')
+  assert.equal(expired.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.equal(expired.preview.directing_review.issues.length, 1, 'old review issues remain visible as reference')
+  assert.ok(expired.preview.plan_credential_id)
+  assert.equal(f.calls.length, callsBefore, 'expired preview recovery does not auto-replan')
+})
+
+test('an unreviewed draft whose model configuration changed still reopens for editing and explicit review', async t => {
+  seedTextModel()
+  t.after(() => {
+    run("DELETE FROM models WHERE id='mock-text'")
+    run("DELETE FROM providers WHERE id='provider-model'")
+  })
+  const f = await setup(); t.after(() => f.close())
+  run('UPDATE script_scenes SET duration=8 WHERE id=?', f.scene.id)
+  f.setPlan({ scenes: [{ scene_id: f.scene.id, scene_duration: 8, shots: [shot(4), shot(4, '收束')] }] })
+  await f.plan()
+  const ctx = await f.invoke('context', { scene_ids: [f.scene.id] })
+  const input = { signature: ctx.signature, scene_ids: [f.scene.id], document_ids: [], model_id: 'mock-text', skill_ids: [],
+    mode: 'update', duration_mode: 'preserve', instructions: '' }
+  const callsBefore = f.calls.length
+  run("UPDATE models SET settings=? WHERE id='mock-text'", JSON.stringify({ temperature: 0.6 }))
+  const preview = await f.invoke('preview', input)
+  assert.ok(preview.preview)
+  assert.equal(preview.preview.directing_review.status, 'edited')
+  assert.equal(preview.preview.directing_review.review_id, undefined)
+  assert.equal(preview.preview.directing_review.error.code, 'storyboard_credential_expired')
+  assert.ok(preview.preview.plan_credential_id)
+  assert.equal(f.calls.length, callsBefore)
+})

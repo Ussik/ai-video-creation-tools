@@ -44,7 +44,7 @@ import { currentModelRequestContext, modelTaskPolicies, withModelRequestContext 
 import { storyboardDialogueSources, storyboardDialogueInstructions, storyboardAudioInputSchema, resolveStoryboardAudio } from './storyboard-dialogue-sources.js'
 import { isStoryboardPlanningBudgetError } from './storyboard-planning-budget.js'
 import { allocateTimingWithinOneSecond, throwTimingMismatch } from './storyboard-timing-repair.js'
-import { assertStoryboardCandidateScope, assertStoryboardPlanAcceptance, findStoryboardCredential, findStoryboardPlanAcceptance, hasSavedStoryboardCredentialForSceneScope, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
+import { assertStoryboardCandidateScope, composeStoryboardProduction, findLatestStoryboardReviewCredential, findStoryboardCredential, markStoryboardCredentialsSaved, normalizeLegacyStoryboardReview, resolveStoryboardPlanningTarget,
   readStoryboardCredential, retainStoryboardCredential, saveStoryboardPlanAcceptance, storyboardCredentialStatuses,
   storyboardTargetFromState, type StoryboardCredentialStatus } from './storyboard-plan-credential.js'
 
@@ -167,6 +167,53 @@ function planningTarget(state: ReturnType<typeof snapshot>, input: { mode: Desig
   return storyboardTargetFromState({ scenes: state.scenes, shots: state.shots, sourceFingerprints: state.sourceFingerprints,
     signature: planSignature(state.signature, input.mode, input.instructions, targetSignature, input.duration_mode),
     mode: input.mode, durationMode: input.duration_mode, targetDuration: input.target_duration, targetVideoModel: targetSignature })
+}
+function independentReviewFromStatus(status: string) {
+  return status === 'passed' ? 'passed' as const : status === 'warnings' ? 'warnings' as const
+    : status === 'needs_work' ? 'needs_work' as const
+      : ['review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'].includes(status) ? 'inconclusive' as const
+        : 'invalidated' as const
+}
+function reviewIssues(report: unknown): z.infer<typeof storyboardDirectingReviewSchema>['issues'] {
+  const value = (report as { report?: { issues?: unknown } } | null)?.report?.issues
+  return storyboardDirectingReviewSchema.shape.issues.safeParse(value).data || []
+}
+const previewLifetimeMs = 24 * 60 * 60_000
+/** When the model/provider key changed, the exact preview cache key no longer
+ * matches. Recover the same planning draft by plan identity so the creator can
+ * keep editing and explicitly re-review instead of auto-starting paid work. */
+function findPreviewByPlanIdentity(id: string, input: z.infer<typeof planning>, target: ReturnType<typeof storyboardTargetModel>) {
+  const rows = all<{ payload: string; updated_at: string }>(`SELECT payload,updated_at FROM script_step_checkpoints
+    WHERE project_id=? AND namespace='storyboard-planning-preview' ORDER BY updated_at DESC LIMIT 80`, id)
+  const wantedScenes = [...input.scene_ids].sort().join(',')
+  const wantedDocuments = [...input.document_ids].sort().join(',')
+  const signature = planSignature(input.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
+  for (const row of rows) {
+    if (!Number.isFinite(Date.parse(row.updated_at)) || Date.now() - Date.parse(row.updated_at) > previewLifetimeMs) continue
+    let value: unknown
+    try { value = JSON.parse(row.payload) } catch { continue }
+    const parsed = preview.safeParse(value)
+    if (!parsed.success) continue
+    const data = parsed.data
+    if (data.signature !== signature || data.mode !== input.mode || data.instructions !== input.instructions) continue
+    if ((data.duration_mode || 'preserve') !== input.duration_mode || data.target_video_model_id !== input.target_video_model_id) continue
+    if ([...data.scenes.map(scene => scene.scene_id)].sort().join(',') !== wantedScenes) continue
+    if ([...data.source_documents.map(document => document.id)].sort().join(',') !== wantedDocuments) continue
+    if ((data.text_generation_options?.reasoning || '') !== (input.text_generation_options?.reasoning || '')) continue
+    // Only a changed planning model/provider may bypass the model-specific
+    // cache key. Other changed settings (skills, shot count, etc.) keep the
+    // existing invalidation behavior.
+    const reviewId = data.directing_review.review_id
+    const credential = reviewId ? findStoryboardCredential(id, reviewId) : undefined
+    if (!credential) continue
+    const modelChanged = credential.model_id !== input.model_id
+      || (credential.model_signature !== '' && credential.model_signature !== reviewModelSignature(credential.model_id))
+    if (!modelChanged) continue
+    if (input.skill_ids?.length && !input.skill_ids.every(skillId => data.used_skills.some(skill => skill.id === skillId))) continue
+    if (input.target_duration !== undefined && data.scenes.reduce((sum, scene) => sum + scene.scene_duration, 0) !== input.target_duration) continue
+    return data
+  }
+  return undefined
 }
 function outlineReviewFromSteps(steps: Record<string, unknown>) {
   const value = steps[storyboardOutlineReviewStatusKey] as { reviewed?: boolean; status?: string; issue_count?: number } | undefined
@@ -383,29 +430,74 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
     if (state.signature !== input.signature) fail('资料、镜头或技能配置已更新，请刷新规划资料', 409)
     requireAvailableCanvas(state, input.mode)
     const defaults = state.policy.primary_id ? [state.policy.primary_id, ...state.policy.auxiliary_ids] : []
-    const stored = preview.safeParse(readStoryboardPlanningPreview(id, storyboardPlanningPreviewKey(input, defaults, target?.signature,id)))
-    if (!stored.success || stored.data.signature !== planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
-      || stored.data.mode !== input.mode || stored.data.instructions !== input.instructions
-      || (stored.data.duration_mode || 'preserve') !== input.duration_mode
-      || stored.data.target_video_model_id !== input.target_video_model_id) return { preview: null }
+    const exactStored = preview.safeParse(readStoryboardPlanningPreview(id, storyboardPlanningPreviewKey(input, defaults, target?.signature,id)))
+    const exactMatches = exactStored.success
+      && exactStored.data.signature === planSignature(state.signature, input.mode, input.instructions, target?.signature, input.duration_mode)
+      && exactStored.data.mode === input.mode && exactStored.data.instructions === input.instructions
+      && (exactStored.data.duration_mode || 'preserve') === input.duration_mode
+      && exactStored.data.target_video_model_id === input.target_video_model_id
+    const fallback = exactMatches ? undefined : findPreviewByPlanIdentity(id, input, target)
+    if (!exactMatches && !fallback) return { preview: null }
+    const stored = exactMatches && exactStored.success ? exactStored : { success: true as const, data: fallback! }
     const reviewedScenes = stored.data.scenes.map(({ scene_heading: _heading, ...scene }) => scene)
-    if (stored.data.directing_review.content_signature !== hash(reviewedScenes)
+    const candidateSignature = hash(reviewedScenes)
+    if (stored.data.directing_review.content_signature !== candidateSignature
       || stored.data.directing_review.issues.some(issue => issue.severity === 'error')) return { preview: null }
     const expectedTarget = planningTarget(state, input, target?.signature)
-    let credential
-    try {
-      credential = readStoryboardCredential({ projectId: id, credentialId: stored.data.directing_review.review_id,
-        candidate: reviewedScenes, target: expectedTarget, accepted: ['not_reviewed', 'passed', 'warnings',
-          'review_inconclusive_no_action', 'review_inconclusive_needs_user', 'inconclusive'] })
-    } catch { return { preview: null } }
-    // A legacy preview may only carry the old rule-pass evidence. Never present
-    // that as an independent model review; the credential is issued on commit.
-    const directingReview = credential ? stored.data.directing_review
-      : normalizeLegacyStoryboardReview(stored.data).directing_review!
-    try { validatePlan(stored.data, state, credential?.target.target_duration ?? input.target_duration,
-      input.mode, input.instructions, input.duration_mode) }
+    let directingReview = stored.data.directing_review
+    let planCredentialId: string | undefined = stored.data.directing_review.review_id
+    let targetDuration = input.target_duration
+    const latestReview = findLatestStoryboardReviewCredential(id, candidateSignature, stored.data.signature)
+    if (latestReview) {
+      try {
+        readStoryboardCredential({ projectId: id, credentialId: latestReview.credential_id, candidate: reviewedScenes,
+          target: expectedTarget, accepted: [...storyboardCredentialStatuses] })
+        const envelope = latestReview.report as { error?: { code: string; message: string; retryable?: boolean } } | null
+        directingReview = { ...stored.data.directing_review, status: latestReview.status, review_id: latestReview.credential_id,
+          source_signature: latestReview.source_signature, reviewed_at: latestReview.created_at, rules_passed: true,
+          independent_review: independentReviewFromStatus(latestReview.status), issues: reviewIssues(latestReview.report),
+          ...(envelope?.error ? { error: envelope.error } : {}) }
+        planCredentialId = latestReview.credential_id
+        targetDuration = latestReview.target.target_duration ?? input.target_duration
+      } catch (error) {
+        // The review is real but its model/target binding expired. Keep the
+        // draft and old issues editable; do not report a pass or auto-replan.
+        directingReview = { ...stored.data.directing_review, status: 'edited', review_id: undefined,
+          independent_review: 'invalidated', rules_passed: true, issues: reviewIssues(latestReview.report),
+          error: { code: 'storyboard_credential_expired',
+            message: `${(error as Error).message} 草稿仍可编辑；保存前请显式复查当前草稿。` } }
+        planCredentialId = latestReview.credential_id
+      }
+    } else {
+      let credential
+      try {
+        credential = readStoryboardCredential({ projectId: id, credentialId: stored.data.directing_review.review_id,
+          candidate: reviewedScenes, target: expectedTarget, accepted: [...storyboardCredentialStatuses] })
+      } catch (error) {
+        if (stored.data.directing_review.review_id) {
+          directingReview = { ...stored.data.directing_review, status: 'edited', review_id: undefined,
+            independent_review: 'invalidated',
+            error: { code: 'storyboard_credential_expired',
+              message: `${(error as Error).message} 草稿仍可编辑；保存前请显式复查当前草稿。` } }
+        } else {
+          directingReview = normalizeLegacyStoryboardReview(stored.data).directing_review!
+          planCredentialId = undefined
+        }
+      }
+      if (credential) {
+        directingReview = stored.data.directing_review
+        planCredentialId = credential.credential_id
+        targetDuration = credential.target.target_duration ?? input.target_duration
+      } else if (directingReview === stored.data.directing_review) {
+        // An old preview may carry only legacy rule evidence. Never present
+        // that as an independent model review or as a stale new credential.
+        directingReview = normalizeLegacyStoryboardReview(stored.data).directing_review!
+        planCredentialId = undefined
+      }
+    }
+    try { validatePlan(stored.data, state, targetDuration, input.mode, input.instructions, input.duration_mode) }
     catch { return { preview: null } }
-    return { preview: { ...stored.data, directing_review: directingReview, ...(credential ? { plan_credential_id: credential.credential_id } : {}) } }
+    return { preview: { ...stored.data, directing_review: directingReview, ...(planCredentialId ? { plan_credential_id: planCredentialId } : {}) } }
   })
   function planningIdentity(id: string, raw: unknown) {
     const input = planning.parse(raw), state = snapshot(id, input.scene_ids, context), target = storyboardTargetModel(input.target_video_model_id)
@@ -1147,42 +1239,22 @@ export function registerStoryboardPlanningRoutes(app: FastifyInstance, context: 
       }
       requireAvailableCanvas(state, 'update')
       // Revalidate the saved plan against the target captured at commit before
-      // reference preparation changes anything. A missing acceptance is an
-      // explicit legacy state, never a fresh pass.
+      // reference preparation changes anything. Each selected scene may belong
+      // to a separate saved plan; compose their original targets instead of
+      // downgrading the whole selection to legacy.
       const shotIds = state.shots.map(shot => shot.id)
-      const acceptance = findStoryboardPlanAcceptance({ projectId: id, sceneIds: input.scene_ids, shotIds, designId: input.design_id ?? null })
-      if (!acceptance && hasSavedStoryboardCredentialForSceneScope(id, input.scene_ids, new Set(shotIds))) {
-        throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
-          { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
+      const production: StoryboardProductionJudgment = composeStoryboardProduction({
+        projectId: id, sceneIds: input.scene_ids, designId: input.design_id ?? null,
+        shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, duration: shot.duration,
+          prompt: shot.prompt, image_prompt: shot.image_prompt, video_prompt: shot.video_prompt })),
+        sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
+      })
+      const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
+      if (outdated && !state.replanReasons.get(outdated.id)!.startsWith('已有分镜内容不完整')) {
+        throw Object.assign(new Error(state.replanReasons.get(outdated.id)!), { statusCode: 422, code: 'storyboard_production_source_changed' })
       }
-      let production: StoryboardProductionJudgment
-      if (acceptance) {
-        // Missing original shots are a target failure (409). After that, the
-        // remaining original shots still need complete content; a new manual
-        // shot with empty prompts must not make the whole plan incomplete.
-        production = assertStoryboardPlanAcceptance({ acceptance, sceneIds: input.scene_ids,
-          shots: state.shots.map(shot => ({ id: shot.id, source_scene_id: shot.source_scene_id, duration: shot.duration })),
-          sceneDurations: Object.fromEntries(context.script(id).scenes.map(scene => [scene.id, scene.duration])),
-          sourceDurations: acceptance.original_target.scene_durations })
-        const mapped = Object.keys(acceptance.shot_scenes).length > 0
-        const acceptedIds = new Set(acceptance.shot_ids.filter(shotId => !mapped || input.scene_ids.includes(acceptance.shot_scenes[shotId] || '')))
-        const rows = all<{ id: string; prompt: string; image_prompt: string; video_prompt: string }>(
-          'SELECT id,prompt,image_prompt,video_prompt FROM shots WHERE project_id=? AND deleted_at IS NULL', id)
-        const accepted = rows.filter(shot => acceptedIds.has(shot.id))
-        if (accepted.some(shot => !shot.prompt.trim() || !shot.image_prompt.trim() || !shot.video_prompt.trim())) {
-          fail('原分镜内容不完整，请重新规划并保存后再加入画布', 422)
-        }
-        const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
-        if (outdated && !state.replanReasons.get(outdated.id)!.startsWith('已有分镜内容不完整')) {
-          throw Object.assign(new Error(state.replanReasons.get(outdated.id)!), { statusCode: 422, code: 'storyboard_production_source_changed' })
-        }
-      } else {
-        const outdated = state.scenes.find(scene => state.replanReasons.has(scene.id))
-        if (outdated) throw Object.assign(new Error(state.replanReasons.get(outdated.id)!), { statusCode: 422, code: 'storyboard_production_source_changed' })
-        if (state.scenes.some(scene => !state.plannedScenes.has(scene.id))) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
-        production = { status: 'legacy_unverified', reason: '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
-          mode: null, duration_mode: null, target_duration: null, scene_ids: input.scene_ids, shot_ids: shotIds, credential_id: null, review_status: null }
-      }
+      const unplannedLegacy = (production.legacy_scene_ids || []).find(sceneId => !state.plannedScenes.has(sceneId))
+      if (unplannedLegacy) fail('所选场次尚未完成分镜规划，请先规划并确认后加入画布')
       if (checkScriptCanvasPreparation(id, input.scene_ids, context, input.design_id).needs_analysis.length) {
         fail('所选场次的分镜参考设定尚未整理，请先整理人物、场景与道具引用后加入画布')
       }

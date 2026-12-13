@@ -104,6 +104,21 @@ export interface StoryboardProductionJudgment {
   /** Server-recorded review status of the accepted draft, if any. */
   review_status: 'not_reviewed' | 'passed' | 'warnings' | 'needs_work' | 'review_inconclusive_no_action'
     | 'review_inconclusive_needs_user' | 'inconclusive' | null
+  /** Per-scene composition when a transfer spans multiple saved plans. */
+  verified_scene_ids?: string[]
+  legacy_scene_ids?: string[]
+  scene_judgments?: Array<{
+    scene_id: string
+    status: 'verified' | 'legacy_unverified'
+    acceptance_id?: string
+    credential_id: string | null
+    review_status: 'not_reviewed' | 'passed' | 'warnings' | 'needs_work' | 'review_inconclusive_no_action'
+      | 'review_inconclusive_needs_user' | 'inconclusive' | null
+    mode: 'update' | 'redesign' | null
+    duration_mode: 'preserve' | 'reestimate' | null
+    target_duration: number | null
+    shot_ids: string[]
+  }>
 }
 
 export type StoryboardPlanningStage = 'preparing' | 'generating' | 'reviewing' | 'repairing' | 'rechecking' | 'completed'

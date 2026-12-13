@@ -260,6 +260,16 @@ export function resolveStoryboardPlanningTarget(input: {
   return [...intents.values()][0]
 }
 
+/** Latest independent review for this exact candidate/source, used to restore
+ * review status and issues when the preview checkpoint is reopened. */
+export function findLatestStoryboardReviewCredential(projectId: string, candidateSignature: string, sourceSignature: string): StoryboardCredentialRecord | undefined {
+  initialize()
+  const row = one<{ id: string }>(`SELECT id FROM storyboard_plan_credentials
+    WHERE project_id=? AND candidate_signature=? AND source_signature=? AND kind='independent'
+    ORDER BY created_at DESC LIMIT 1`, projectId, candidateSignature, sourceSignature)
+  return row ? findStoryboardCredential(projectId, row.id) : undefined
+}
+
 /** Mark the credentials that actually produced a saved plan. Unsaved previews
  * keep an empty request id so an unrelated preview never blocks real history. */
 export function markStoryboardCredentialsSaved(projectId: string, credentialIds: string[], requestId: string): void {
@@ -344,6 +354,133 @@ export function assertStoryboardCandidateScope(projectId: string, sceneIds: stri
     'storyboard_candidate_scope_shrunk')
 }
 
+/** Newest acceptance that covers each requested scene, independent of whether
+ * one acceptance covers the whole selection. */
+export function findStoryboardPlanAcceptancesByScene(input: {
+  projectId: string; sceneIds: string[]; designId: string | null
+}): Map<string, StoryboardPlanAcceptance> {
+  initialize()
+  const rows = (input.designId === null
+    ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(input.projectId)
+    : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
+  const acceptances: StoryboardPlanAcceptance[] = []
+  for (const row of rows) {
+    let parsed: unknown
+    try { parsed = JSON.parse(row.payload) } catch { continue }
+    const acceptance = parseAcceptance(parsed)
+    if (!acceptance || acceptance.project_id !== input.projectId
+      || (input.designId !== null && (acceptance.design_id || null) !== input.designId)) continue
+    acceptances.push(acceptance)
+  }
+  const byScene = new Map<string, StoryboardPlanAcceptance>()
+  for (const sceneId of input.sceneIds) {
+    const match = acceptances.find(acceptance => acceptance.scene_ids.includes(sceneId))
+    if (match) byScene.set(sceneId, match)
+  }
+  return byScene
+}
+
+/** Validate each scene against its applicable saved acceptance and compose a
+ * mixed historical/verified judgment instead of downgrading everything. */
+export function composeStoryboardProduction(input: {
+  projectId: string; sceneIds: string[]; designId: string | null
+  shots: Array<{ id: string; source_scene_id: string | null; duration: number; prompt: string; image_prompt: string; video_prompt: string }>
+  sceneDurations: Record<string, number>
+}): StoryboardProductionJudgment {
+  initialize()
+  const byScene = findStoryboardPlanAcceptancesByScene({ projectId: input.projectId, sceneIds: input.sceneIds, designId: input.designId })
+  const activeShotIds = new Set(input.shots.map(shot => shot.id))
+  const legacyScenes: string[] = []
+  const groups = new Map<string, { acceptance: StoryboardPlanAcceptance; scenes: string[] }>()
+  for (const sceneId of input.sceneIds) {
+    const acceptance = byScene.get(sceneId)
+    if (!acceptance) {
+      if (hasSavedStoryboardCredentialForSceneScope(input.projectId, [sceneId], activeShotIds)) {
+        throw Object.assign(new Error('已保存分镜缺少原始目标验收记录，不能按历史数据绕过；请重新保存分镜后再加入画布。'),
+          { statusCode: 409, code: 'storyboard_production_acceptance_missing' })
+      }
+      legacyScenes.push(sceneId)
+      continue
+    }
+    const group = groups.get(acceptance.acceptance_id) || { acceptance, scenes: [] }
+    group.scenes.push(sceneId)
+    groups.set(acceptance.acceptance_id, group)
+  }
+  // Two different saved plans cannot both claim the same scene in one transfer.
+  const chosen = [...groups.values()]
+  for (let left = 0; left < chosen.length; left++) for (let right = left + 1; right < chosen.length; right++) {
+    const overlap = chosen[left]!.acceptance.scene_ids.filter(id => chosen[right]!.acceptance.scene_ids.includes(id))
+    if (overlap.length) {
+      throw Object.assign(new Error(`所选场次可归属多个重叠的已保存验收（场次：${overlap.join('、')}），无法唯一确定原目标；请按方案分别转制作，或重新保存为同一方案。`),
+        { statusCode: 409, code: 'storyboard_production_acceptance_ambiguous' })
+    }
+  }
+  const sceneJudgments: NonNullable<StoryboardProductionJudgment['scene_judgments']> = []
+  for (const { acceptance, scenes } of chosen) {
+    // Presence is checked against every saved shot, including scenes outside a
+    // partial selection, so a subset cannot hide a lost old shot. Design-bound
+    // transfers may include that design's superseded shots, matching snapshot.
+    const placeholders = acceptance.shot_ids.map(() => '?').join(',')
+    const designFilter = input.designId ? '' : ' AND superseded_by IS NULL'
+    const acceptanceShots = acceptance.shot_ids.length ? all<{ id: string; source_scene_id: string | null; duration: number;
+      prompt: string; image_prompt: string; video_prompt: string }>(`SELECT id,source_scene_id,duration,prompt,image_prompt,video_prompt
+        FROM shots WHERE project_id=? AND deleted_at IS NULL${designFilter} AND id IN (${placeholders})`, input.projectId, ...acceptance.shot_ids) : []
+    const judgment = assertStoryboardPlanAcceptance({ acceptance, sceneIds: scenes, shots: acceptanceShots,
+      sceneDurations: input.sceneDurations, sourceDurations: acceptance.original_target.scene_durations })
+    const mapped = Object.keys(acceptance.shot_scenes || {}).length > 0
+    const acceptedIds = new Set(acceptance.shot_ids.filter(id => !mapped || scenes.includes(acceptance.shot_scenes[id] || '')))
+    const rows = acceptanceShots.filter(shot => acceptedIds.has(shot.id))
+    if (rows.some(shot => !shot.prompt.trim() || !shot.image_prompt.trim() || !shot.video_prompt.trim())) {
+      problem('原分镜内容不完整，请重新规划并保存后再加入画布', 'storyboard_production_incomplete', 422)
+    }
+    for (const sceneId of acceptance.scene_ids) {
+      sceneJudgments.push({ scene_id: sceneId, status: 'verified', acceptance_id: acceptance.acceptance_id,
+        credential_id: judgment.credential_id, review_status: judgment.review_status, mode: judgment.mode,
+        duration_mode: judgment.duration_mode, target_duration: judgment.target_duration,
+        shot_ids: acceptance.shot_ids.filter(id => !mapped || acceptance.shot_scenes[id] === sceneId) })
+    }
+  }
+  for (const sceneId of legacyScenes) {
+    sceneJudgments.push({ scene_id: sceneId, status: 'legacy_unverified', credential_id: null, review_status: null,
+      mode: null, duration_mode: null, target_duration: null,
+      shot_ids: input.shots.filter(shot => shot.source_scene_id === sceneId).map(shot => shot.id) })
+  }
+  const verifiedSceneIds = [...new Set(sceneJudgments.filter(judgment => judgment.status === 'verified').map(judgment => judgment.scene_id))].sort()
+  const legacySceneIds = [...new Set(legacyScenes)].sort()
+  const common = <T>(values: T[]): T | null => {
+    const unique = [...new Set(values)]
+    return unique.length === 1 ? unique[0]! : null
+  }
+  const verified = verifiedSceneIds.length
+  const allVerified = legacySceneIds.length === 0
+  const groupJudgments = sceneJudgments.filter(judgment => judgment.status === 'verified')
+  const sceneIds = [...new Set([
+    ...chosen.flatMap(({ acceptance }) => acceptance.scene_ids),
+    ...legacySceneIds,
+  ])].sort()
+  const shotIds = [...new Set([
+    ...chosen.flatMap(({ acceptance }) => acceptance.shot_ids),
+    ...input.shots.filter(shot => shot.source_scene_id && legacySceneIds.includes(shot.source_scene_id)).map(shot => shot.id),
+  ])].sort()
+  return {
+    status: allVerified ? 'verified' : 'legacy_unverified',
+    reason: allVerified
+      ? (chosen.length > 1 ? '按各场保存时的原始目标逐场复验通过' : (chosen[0]?.acceptance.save_only ? '按保存时的原始目标复验通过' : '按提交时的原始目标复验通过'))
+      : verified ? `部分场次已按原目标复验（${verified} 场），部分场次为历史未核验（${legacySceneIds.length} 场）；不能视为全体已复验。`
+        : '历史分镜没有原始目标凭据，按当前已保存镜头继续制作。',
+    mode: common(groupJudgments.map(judgment => judgment.mode)),
+    duration_mode: common(groupJudgments.map(judgment => judgment.duration_mode)),
+    target_duration: common(groupJudgments.map(judgment => judgment.target_duration)),
+    scene_ids: sceneIds,
+    shot_ids: shotIds,
+    credential_id: common(groupJudgments.map(judgment => judgment.credential_id)),
+    review_status: allVerified ? common(groupJudgments.map(judgment => judgment.review_status)) : null,
+    verified_scene_ids: verifiedSceneIds,
+    legacy_scene_ids: legacySceneIds,
+    scene_judgments: sceneJudgments,
+  }
+}
+
 export function saveStoryboardPlanAcceptance(input: {
   projectId: string; sceneIds: string[]; shotIds: string[]; shotScenes: Record<string, string>; designId: string | null
   mode: 'update' | 'redesign'; durationMode: 'preserve' | 'reestimate'; targetDuration: number | null
@@ -375,33 +512,6 @@ function parseAcceptance(value: unknown): StoryboardPlanAcceptance | undefined {
     shot_durations: item.shot_durations && typeof item.shot_durations === 'object' ? item.shot_durations : {} } as StoryboardPlanAcceptance
 }
 
-/** Find the newest accepted plan that covers this production request. Partial
- * scene selection is allowed; the stored plan remains the full target. */
-export function findStoryboardPlanAcceptance(input: {
-  projectId: string; sceneIds: string[]; shotIds: string[]; designId: string | null
-}): StoryboardPlanAcceptance | undefined {
-  initialize()
-  const sceneIds = new Set(input.sceneIds), shotIds = new Set(input.shotIds)
-  // Without an explicit design the active shots are the saved plan. Accept a
-  // design-bound acceptance only when it covers these exact active shots.
-  const rows = (input.designId === null
-    ? db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? ORDER BY created_at DESC LIMIT 200').all(input.projectId)
-    : db.prepare('SELECT payload FROM storyboard_plan_acceptances WHERE project_id=? AND design_id IS ? ORDER BY created_at DESC LIMIT 200').all(input.projectId, input.designId)) as Array<{ payload: string }>
-  const candidates: StoryboardPlanAcceptance[] = []
-  for (const row of rows) {
-    let parsed: unknown
-    try { parsed = JSON.parse(row.payload) } catch { continue }
-    const acceptance = parseAcceptance(parsed)
-    if (!acceptance || acceptance.project_id !== input.projectId
-      || (input.designId !== null && (acceptance.design_id || null) !== input.designId)) continue
-    if (![...sceneIds].every(id => acceptance.scene_ids.includes(id))) continue
-    candidates.push(acceptance)
-  }
-  // Extra manual shots are legitimate; prefer the newest acceptance whose
-  // original shots all still exist, otherwise let the newest fail loudly.
-  return candidates.find(acceptance => acceptance.shot_ids.every(id => shotIds.has(id))) || candidates[0]
-}
-
 /** Revalidate a saved plan against its original target before production. The
  * requested shots must still exist, scene durations must be the accepted ones,
  * and an explicit total-duration target must still add up. */
@@ -417,9 +527,10 @@ export function assertStoryboardPlanAcceptance(input: {
   // shots must still exist, but an extra new shot is not a scope violation.
   const currentShots = new Map(input.shots.map(shot => [shot.id, shot]))
   const presentShots = new Set(currentShots.keys())
-  // Every accepted shot in the requested scenes must still exist. Manual
-  // additions are allowed; a lost old shot is not.
-  for (const sceneId of input.sceneIds) {
+  // Every accepted shot in the saved plan must still exist. Manual additions
+  // are allowed; a lost old shot is not. Lost-shot protection is not scoped to
+  // the selected subset, so a partial transfer cannot skip a damaged scene.
+  for (const sceneId of acceptance.scene_ids) {
     const expected = acceptance.shot_ids.filter(id => acceptance.shot_scenes?.[id] === sceneId)
     if (expected.some(id => !presentShots.has(id))) problem('已保存分镜的原有镜头已丢失，请从回收站恢复或重新保存分镜后再加入画布。', 'storyboard_production_shots_lost')
   }
@@ -453,7 +564,11 @@ export function assertStoryboardPlanAcceptance(input: {
     const target = acceptance.scene_ids.reduce((total, id) => total + (acceptance.scene_durations[id] || 0), 0)
     if (sum !== target) durationProblem(`旧验收缺少镜头分场信息；当前已验收镜头合计 ${sum} 秒，与目标 ${target} 秒不一致。请重新保存分镜后再加入画布。`)
   }
-  for (const sceneId of acceptance.scene_ids) {
+  // A shared total target spans every scene in the acceptance, so partial
+  // selection cannot bypass a changed sibling. Independent per-scene targets
+  // only check the scenes actually being produced.
+  const durationScenes = acceptance.target_duration !== null ? acceptance.scene_ids : input.sceneIds
+  for (const sceneId of durationScenes) {
     const expected = acceptance.scene_durations[sceneId]
     const actual = input.sceneDurations[sceneId]
     if (expected === undefined || actual === undefined) continue
