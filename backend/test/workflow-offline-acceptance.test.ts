@@ -367,6 +367,48 @@ test('a real canvas transaction failure rolls back, and a lost success receipt r
   assert.equal((await call('GET', `/api/projects/${project.id}/asset-tasks`)).tasks.length, 0)
 })
 
+test('a non-empty visual profile first write rolls back completely on transaction failure', async () => {
+  const project = await newProject('视觉档案首写与回滚')
+  const scene = await newScene(project.id, '视觉场次')
+  const shot = await call('POST', `/api/projects/${project.id}/shots`, { title: '视觉镜头', prompt: '林晚站在站台左侧', image_prompt: '林晚正面开镜',
+    video_prompt: '林晚向前走', duration: 8, source_scene_id: scene.id })
+  const checked = await canvasCheck(project.id, [scene.id])
+  const profile = { kind: 'character', name: '林晚', variant: '默认', definition: '日漫风格，黑色短发，蓝色夹克。',
+    view_requirements: '正面、侧面与背面', scene_ids: [scene.id],
+    shot_usage: [{ shot_id: shot.id, usage: 'both', reference_view: null }] }
+  const coverage = [{ scene_id: scene.id, shot_id: shot.id, source_excerpt: shot.prompt,
+    objects: [{ kind: 'character', name: '林晚', variant: '默认', usage: 'both', requires_profile: true, reason: '主角在本镜出镜，需要稳定外观' }],
+    no_reference_reason: '' }]
+  const payload = { signature: checked.signature, profiles: [profile], coverage_version: 1, visual_coverage: coverage, reference_usage_version: 1 }
+  const trigger = 'offline_profile_fail_' + randomUUID().replaceAll('-', '')
+  run(`CREATE TRIGGER ${trigger} BEFORE INSERT ON script_canvas_preparations
+    BEGIN SELECT RAISE(ABORT, 'offline replay forced visual profile failure'); END`)
+  let failed
+  try {
+    failed = await raw('POST', `/api/projects/${project.id}/script/canvas/commit`, { scene_ids: [scene.id], ...payload })
+  } finally {
+    run(`DROP TRIGGER ${trigger}`)
+  }
+  assert.ok(failed.statusCode >= 500, failed.body)
+  assert.equal(all('SELECT * FROM visual_profiles WHERE project_id=?', project.id).length, 0)
+  assert.equal(all('SELECT * FROM scene_visual_bindings WHERE scene_id=?', scene.id).length, 0)
+  assert.equal(all('SELECT * FROM shot_visual_bindings WHERE shot_id=?', shot.id).length, 0)
+  assert.equal(all('SELECT * FROM script_canvas_preparations WHERE scene_id=?', scene.id).length, 0)
+  assert.equal(all('SELECT * FROM shots WHERE project_id=?', project.id).length, 1)
+
+  const committed = await canvasCommit(project.id, [scene.id], payload)
+  assert.equal(committed.created_profiles, 1)
+  assert.equal(committed.visual_profiles.length, 1)
+  assert.equal(committed.visual_profiles[0].definition, profile.definition)
+  assert.equal(committed.visual_profiles[0].view_requirements, profile.view_requirements)
+  assert.equal(all('SELECT * FROM scene_visual_bindings WHERE scene_id=?', scene.id).length, 1)
+  assert.equal(one<{ usage: string }>('SELECT usage FROM shot_visual_bindings WHERE shot_id=?', shot.id)!.usage, 'both')
+  assert.equal(all('SELECT * FROM script_canvas_preparations WHERE scene_id=?', scene.id).length, 1)
+  assert.equal((one<{ total: number }>('SELECT COUNT(*) AS total FROM model_unit_checkpoints WHERE project_id=? AND namespace=?',
+    project.id, 'canvas-reference-commits')!).total, 1)
+
+})
+
 test('an unknown upload-analysis dispatch survives a same-process app rebuild and cannot be repeated by a fresh request', async t => {
   const project = await newProject('真实未知派发')
   let calls = 0

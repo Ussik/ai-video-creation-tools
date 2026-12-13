@@ -54,7 +54,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 | 场景 | 基线现况 | 证据 |
 | --- | --- | --- |
-| 合法小稿贯通 | 11/11 新测试通过（acceptance 10 + 独立进程 1） | 新贯通测试、独立进程测试 |
+| 合法小稿贯通 | 12/12 新测试通过（acceptance 11 + 独立进程 1） | 新贯通测试、独立进程测试 |
 | 分析任务并发与依赖 | 按集合和数量校验；统一稿早于目录，目录早于全剧任务 | 新贯通测试 |
 | 阶段文档实际存在 | 19 份逐项核对标题、正文、状态；模型阶段不再落入“人物”默认分支 | 新贯通测试 |
 | 长稿跨段 / 同名人物 | 既有专门用例通过 | 既有测试 |
@@ -72,9 +72,10 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 用户真正发起单场新请求 | 用单场重算签名可正常写入 2 镜，另一场无镜头；PR #29 下凭据/验收仅含该单场 | 对照脚本 |
 | 逆序 ID | 候选逆序仍按 `scene_id` 对齐，镜头顺序跟随场景身份 | 新测试与对照脚本 |
 | 固定时长（基线） | **已知缺项**：原 8 秒被改成 5+4 后，显式 review 与独立 commit/仅保存均仍返回 200 并写入；commit 使用候选自身合计，未独立核对原目标 | 对照脚本 3 个 fail，`--strict` 退出 1 |
-| 固定时长（PR #29 副本） | 通过：显式 review 和两种 commit 均 422，detail 明确为“保留原时长”，写前写后快照不变、无新增派发 | 本地一次性副本组合 `20ac4efe`；18/18 pass |
+| 固定时长（PR #29 副本） | 通过：显式 review 和两种 commit 均 422，detail 明确为“保留原时长”，写前写后快照不变、无新增派发 | 本地一次性副本组合 `4484f04d`；19/19 pass |
 | 错误来源控制 | “时长方式”无关 409、无关 422、仅新增评审证据、内容改写均被对应判定识别为失败/变更 | 4 个 executable negative controls |
 | 参考已齐 | 复查 `needs_analysis=[]`，文本/图片/视频请求计数不增，PR #29 下返回 `plan_acceptance.status=verified` | 新贯通测试 |
+| 非空视觉档案 | 首次写：1 档案/1 场景关联/1 镜头用途/1 回执；触发器失败后以上全部回滚为 0；重复提交后实际行、内容和关联仍为 1 份。注意响应 `created_profiles` 仍报 1，虽未新增行，属计数偏差，单独实报 | 新视觉档案用例与对照脚本 |
 | 真实画布事务失败 | 通过临时库触发器强制事务失败：接口 500，档案、镜头、准备缓存、请求回执全部回滚，写前写后快照一致 | 新画布用例与对照脚本 |
 | 画布回执丢失 | 成功后模拟客户端丢失回执并重试：返回原镜头，持久化快照不变，准备缓存/回执各 1 份，不重复写 | 新画布用例与对照脚本 |
 | 图片/视频派发 | 加入画布和参考复查均不派发媒体任务 | 新贯通测试 |
@@ -95,7 +96,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 | 固定时长 | review/commit 应 422 且 detail 明确保留原时长；零写入、零新增派发 | 基线实际 200 且写入；PR #29 副本实际 422，二者均被记录 |
 | 未知结果 | 同进程重建/独立进程重启后均 409，独立进程派发 0、总派发仍为 1 | 再发一次、独立进程新增派发或新增分析运行都会失败 |
 
-`--strict` 在基线因固定时长三项真实偏差退出 1；在本地组合 PR #29 后 18/18 pass、退出 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过。
+`--strict` 在基线因固定时长三项真实偏差退出 1；在本地组合 PR #29 后 19/19 pass、退出 0。这样既证明错误行为能判错，也证明新合同不是被默默跳过。
 
 ## 固定时长与单场边界
 
@@ -105,7 +106,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 2. 独立 `commit`：不依赖 review 的当前返回，直接为同一候选写入可用复核凭据（基线为旧 review evidence，PR #29 为 target-bound credential），分别验证 `save_only=false` 与 `save_only=true`；两者都必须拒绝，且镜头、`shot_plan_requests`、凭据/验收、转制作均为零。
 3. 直接验库：镜头、方案、准备缓存、请求回执、`storyboard_plan_credentials`/`storyboard_plan_acceptances`（存在时）的写前写后快照均从 SQLite 读取，不以接口返回代替持久化事实。
 
-对照脚本当前结果：基线 18 个场景中 15 个 pass、3 个 fail，失败项正是上述 review、仅保存 commit、转制作 commit；`--strict` 退出码为 1。基线固定时长错误是 200（并非 422），PR #29 副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
+对照脚本当前结果：基线 19 个场景中 16 个 pass、3 个 fail，失败项正是上述 review、仅保存 commit、转制作 commit；`--strict` 退出码为 1。基线固定时长错误是 200（并非 422），PR #29 副本则三项均为 422。判定要求 detail 明确包含“保留原时长”，同时拒绝“时长方式”等无关错误；不能只看状态码或任意 422。默认测试未对错误行为写通过断言。
 
 单场边界同时保留正反例：
 
@@ -138,7 +139,7 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 实际合同观察：
 
-| 场景 | 基线 7a9d735 | PR #29 副本 `20ac4efe` |
+| 场景 | 基线 7a9d735 | PR #29 副本 `4484f04d` |
 | --- | --- | --- |
 | 固定时长 review | 200 `passed`，新增 1 条 `candidate_review_evidence`、模型派发 +1；旧文档“无写入”已修正为 `stateStable=false` | 422 `ai_output_contract`，detail “保留原时长”，评审证据/镜头/方案/准备/回执快照不变，零派发 |
 | 固定时长 save-only commit | 200，写入 2 镜和方案请求 | 422 同上，零写入 |
@@ -161,9 +162,9 @@ TSX_TSCONFIG_PATH=web/tsconfig.json node --import tsx --test web/test/canvas-sto
 
 隔离回放顺序：
 
-1. 在固定基线 `7a9d735` 上运行本 PR #27 的测试和对照脚本：新增测试 11/11；脚本 18 项中 15 pass、3 fail（固定时长），strict 退出 1。
-2. 在一次性副本 `$TMPDIR/workflow-replay-plus29` 中执行 `git archive HEAD | tar -x`，再用 `git apply` 应用 PR #29 的 `20ac4efe65fcd54637c71dbf51e82faa65250641` 差异；仅本地，不修改/推送 `Ussik/board-revalidation`。
-3. 副本执行 `npm ci && npm rebuild better-sqlite3 && npm run build:shared`，再运行同一测试与脚本：新增测试 11/11；对照脚本 18/18 pass，strict 退出 0。
+1. 在固定基线 `7a9d735` 上运行本 PR #27 的测试和对照脚本：新增测试 12/12；脚本 19 项中 16 pass、3 fail（固定时长），strict 退出 1。
+2. 在一次性副本 `$TMPDIR/workflow-replay-plus29` 中执行 `git archive HEAD | tar -x`，再用 `git apply` 应用 PR #29 的 `4484f04dc3a382e548b39d87e4168cf18524d24b` 差异；仅本地，不修改/推送 `Ussik/board-revalidation`。
+3. 副本执行 `npm ci && npm rebuild better-sqlite3 && npm run build:shared`，再运行同一测试与脚本：新增测试 12/12；对照脚本 19/19 pass，strict 退出 0。
 4. 差异原因：PR #29 把 `duration_mode=preserve` 传入 review/commit，并用服务端 target-bound credential 恢复原目标，不再使用候选自身合计；基线两处都缺少该复核。不是跳过场景，也不是放宽断言。
 5. 新合同能力按明确版本边界识别：凭据模块文件不存在才视为已知旧基线；文件存在但加载失败直接报错，不降级成旧合同。表存在时核对凭据和验收 target 仅含所选单场；基线不存在时记录 `contract=legacy`，不伪造凭据。
 
@@ -178,7 +179,7 @@ node --import tsx scripts/workflow-replay-correlation.mjs
 node --import tsx scripts/workflow-replay-correlation.mjs --strict
 ```
 
-临时组合：本 PR #27 验收文件 + PR #29 `20ac4efe65fcd54637c71dbf51e82faa65250641` + 追踪 `5d32e7e9efbc547193fd95875933d725bd94a6d7`，仅本地、未改任何对方文件或分支。
+临时组合：本 PR #27 验收文件 + PR #29 `4484f04dc3a382e548b39d87e4168cf18524d24b` + 追踪 `dabde14937465303cfd5a7bd26fc25ccaec9c14d`，仅本地、未改任何对方文件或分支。
 
 结果：
 
@@ -186,12 +187,15 @@ node --import tsx scripts/workflow-replay-correlation.mjs --strict
 | --- | --- |
 | 基线 7a9d735（无追踪模块） | `supported=false`，明确标为未支持，不是通过 |
 | 成功写入回执 | 200；correlation `terminal=succeeded`、`confirmation=confirmed`、`persistence=saved`、`model_dispatch=0` |
-| 同操作重试 | 两次 200，第二次 `replayed=true`；同一 correlation/alias，`shot_plan_requests=1`、`shots=2`，无重复建档 |
-| 失败回执 | 409；correlation `terminal=failed`、`confirmation=failed`、`persistence=failed`，alias 仍归属同一 correlation，`model_dispatch=0` |
-| 缺失链条 | 成功与失败均带 `storyboard_snapshot_unknown`、`contract_version_unknown`、`validation_version_unknown`、`environment_unknown`、`build_version_unknown`；成功另带 `zero_dispatch_success`。这些按 unknown 实报，不伪装成完整结算 |
-| 严格模式 | 追踪组合 3/3 检查通过，退出 0 |
+| 同操作重试 | 两次 200，第二次 `replayed=true`；同一非空 correlation/alias，`shot_plan_requests=1`、`shots=2`，无重复建档 |
+| 失败回执 | 409；correlation `terminal=failed`、`confirmation=unknown`、`persistence=unknown`，unknown 明确含 `request_rejected`、`ai_source_conflict`、`write_not_committed`；alias 仍归属同一 correlation，`model_dispatch=0`，零镜头写入 |
+| 画布交接 | 200，`links` 含 `canvas_handoff_commit`，回执 `succeeded/confirmed/saved`，验收 `verified`，交接回执可追到原 commit |
+| 缺失链条 | 成功带 `storyboard_snapshot_unknown`、`contract_version_unknown`、`validation_version_unknown`、`environment_unknown`、`build_version_unknown`、`zero_dispatch_success`；失败另有 rejected 链。按 expected unknown 校验，出现列表外 unknown 即失败 |
+| 严格模式 | 追踪组合 5/5 检查通过，退出 0；缺能力/无检查的 strict 非零 |
+| 假绿负向控制 | 双空、单空、串单操作、列表外 unknown 都判定失败；缺能力 strict 非零；普通报告保留 `supported=false` 与原因 |
+| 未覆盖 | 规划候选链接（本最小链路未走 plan 接口）、取消任务、真实 Web 节点落盘仍未覆盖 |
 
-脱敏最小复现：执行上面的 strict 命令；查看输出中 `checks[].actual.unknown`。成功回执已经有 confirmed/saved 和 0 派发，但仍缺 planning snapshot 与版本/环境关联；这是追踪链的缺口，不是验收脚本放宽。
+脱敏最小复现：执行上面的 strict 命令；查看 `checks[]`。成功回执已有 confirmed/saved、0 派发和 `canvas_handoff_commit` 链接，但仍缺 planning snapshot 与版本/环境关联；这是追踪链缺口，不是验收脚本放宽。
 
 Web 实际节点未就绪，仍列为待验证。
 
@@ -212,7 +216,8 @@ Web 实际节点未就绪，仍列为待验证。
 ## 局限与未核实范围
 
 - **画布节点写入回执**：基线没有后端“写入节点并返回回执”的接口，`storyboard/canvas` 只返回镜头与可选目标画布；节点由前端 `importStoryboardGraph`/`addScriptCanvasNodes` 生成。本次不伪造未来接口，只验证后端交接和 `canvas_nodes=0`，节点复用由既有 web 测试覆盖；真实 Web 节点写入回执需联调后再测。
-- **画布写入失败**：本次触发的是准备缓存写入阶段的真实 SQLite 事务失败；前端节点图提交失败/远端写入失败尚未接入，不能称为完整画布写入失败。
+- **画布写入失败**：本次触发的是准备缓存写入阶段的真实 SQLite 事务失败；非空视觉档案也验证了档案/关联回滚。前端节点图提交失败/远端写入失败尚未接入，不能称为完整画布写入失败。
+- **视觉档案重放计数**：重复提交未新增视觉档案/关联，但响应 `created_profiles` 仍为 1；已作为业务计数偏差实报，不改生产实现。
 - **阶段模型派发**：大纲与人物走阶段合同和模拟供应商；场景、道具与分集正文使用同一确认/文档接口写入合成夹具，未为每一项再模拟提取/设计子任务，不证明真实生成质量。
 - **原稿分析**：统一稿、目录和全剧整合为确定性夹具；长稿、同名人物和截断恢复引用既有专门回归，不把合成结果当作真实语义质量或账单证据。
 - **固定时长**：基线生产实现仍使用候选自身的场次合计；review 与 commit 都缺少原目标校验。PR #29 副本已改为按凭据目标复核，三项场景通过；本次未修改生产代码，也未合并该副本。
@@ -224,16 +229,16 @@ Web 实际节点未就绪，仍列为待验证。
 
 | 项目 | 返修前（`32f2cf3`） | 本次返修后 |
 | --- | --- | --- |
-| 贯通测试 | 7/7 | 11/11（含独立进程） |
+| 贯通测试 | 7/7 | 12/12（含独立进程） |
 | 分析调用校验 | 固定顺序精确数组 | 集合、数量和依赖；允许独立任务并发 |
 | 阶段文档 | 只核对类型集合，存在 `?.length || 0` 掩盖缺失 | 必须存在并逐项核对标题、正文、状态 |
 | 画布写入失败 | 写前 422 被当作写入失败 | 触发器强制真实事务失败并验回滚 |
 | 回执丢失 | 仅重复提交 | 重复提交 + 持久化回执/准备/镜头计数 |
-| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 18 场景单次报告；strict 对偏差非零；PR #29 副本 18/18 |
+| 固定时长 / 子集 / 逆序 | 未覆盖或只覆盖单一检查 | 19 场景单次报告；strict 对偏差非零；PR #29 副本 19/19 |
 | 未知重启 | 仅同进程重试 | 同进程重建 + 独立进程复用同库、台账、尝试、派发数 |
 
 基线新增严格场景有 3 项 fail：固定时长 review、仅保存 commit、转制作 commit，均与当时生产实现不符；没有把失败改成功，也没有删除既有断言。组合 PR #29 后这 3 项转为 pass。既有基线旧失败仍为 `script-source-analysis.test.ts` 的 13 项整合/恢复场景，与本次新增文件无关。
 
-基线对照前提：在 main `7a9d735` 的独立临时副本执行 `npm ci && npm run build:shared`，不带本 PR 新增测试，再运行上面“相关既有覆盖”的同一组命令；基线该组为 141 项中 128 通过、13 失败，失败项均在 `script-source-analysis.test.ts`。本分支同组多出的项是新增测试，新增测试本身 11/11 通过（acceptance 10 + 独立进程 1）。该副本只用于只读核对，未修改主工作区或其他分支。
+基线对照前提：在 main `7a9d735` 的独立临时副本执行 `npm ci && npm run build:shared`，不带本 PR 新增测试，再运行上面“相关既有覆盖”的同一组命令；基线该组为 141 项中 128 通过、13 失败，失败项均在 `script-source-analysis.test.ts`。本分支同组多出的项是新增测试，新增测试本身 12/12 通过（acceptance 11 + 独立进程 1）。该副本只用于只读核对，未修改主工作区或其他分支。
 
 `npm run build` 在基线和本分支同样失败于既有业务类型错误（`script-source-analysis.ts`、`script-source-map.ts`、`visual-profiles.ts`），不是本次测试改动造成。`npm run check` 通过。以上是测试观测，不是生产修复或真实模型验收。

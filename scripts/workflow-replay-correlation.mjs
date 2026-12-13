@@ -24,24 +24,26 @@ process.env.VIDEO_STUDIO_DATA_DIR = dataDir
 const { buildApp } = await import('../backend/src/app.js')
 const { db, one } = await import('../backend/src/infrastructure/database/db.js')
 const { retainCandidateReview } = await import('../backend/src/modules/generation/candidate-review-evidence.js')
-const { workflowReplayStoryboardCandidate } = await import('../backend/test/fixtures/workflow-replay.js')
+const { workflowReplayCoverage, workflowReplayStoryboardCandidate } = await import('../backend/test/fixtures/workflow-replay.js')
 
 const app = buildApp()
 if (!available) {
   console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: false,
     reason: 'operation correlation module absent in the known baseline', checks: [] }, null, 2))
+  await app.close()
   db.close()
   await rm(dataDir, { recursive: true, force: true })
-  process.exit(0)
+  process.exit(strict ? 1 : 0)
 }
 
 const correlation = await import('../backend/src/modules/observability/operation-correlation.js')
 if (!one("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='operation_correlations'")) {
   console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: false,
     reason: 'operation correlation table unavailable', checks: [] }, null, 2))
+  await app.close()
   db.close()
   await rm(dataDir, { recursive: true, force: true })
-  process.exit(0)
+  process.exit(strict ? 1 : 0)
 }
 
 const inject = (method, url, payload, headers) => app.inject({ method, url, ...(payload === undefined ? {} : { payload }), ...(headers ? { headers } : {}) })
@@ -52,6 +54,10 @@ const ok = async (method, url, payload, headers, label) => {
 }
 const checks = []
 const record = (id, expected, actual) => checks.push({ id, expected, actual, verdict: actual.ok ? 'pass' : 'fail' })
+const sameOperation = (left, right) => typeof left === 'string' && left.length > 0 && left === right
+const expectedUnknown = new Set(['storyboard_snapshot_unknown', 'contract_version_unknown', 'validation_version_unknown',
+  'environment_unknown', 'build_version_unknown', 'zero_dispatch_success', 'request_rejected', 'write_not_committed', 'ai_source_conflict'])
+const unexpectedUnknown = value => (Array.isArray(value) ? value : []).filter(item => !expectedUnknown.has(item))
 
 async function project(name) {
   return ok('POST', '/api/projects', { name })
@@ -85,8 +91,31 @@ try {
   record('success-receipt', { ok: successResponse.replayed === false || successResponse.replayed === undefined || successResponse.replayed === true,
     terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved', modelDispatch: 0 },
   { ok: successView.reconciled?.terminal?.state === 'succeeded' && successView.reconciled?.confirmation === 'confirmed'
-      && successView.reconciled?.persistence === 'saved' && successView.reconciled?.model?.dispatch_count === 0,
-    ...receipt(successView), operation_id: successView.resolved?.operation_id, responseShots: successResponse.shots?.length })
+      && successView.reconciled?.persistence === 'saved' && successView.reconciled?.model?.dispatch_count === 0
+      && sameOperation(successView.resolved?.operation_id, successOp)
+      && unexpectedUnknown(successView.reconciled?.unknown_facts).length === 0,
+    ...receipt(successView), operation_id: successView.resolved?.operation_id, expectedOperationId: successOp,
+    unexpectedUnknown: unexpectedUnknown(successView.reconciled?.unknown_facts), responseShots: successResponse.shots?.length })
+
+  const handoffOp = `page-canvas-handoff-${randomUUID()}`
+  const shots = successResponse.shots || []
+  const check = await ok('POST', `/api/projects/${success.project.id}/script/canvas/check`, { scene_ids: [success.scene.id] })
+  const prepared = await ok('POST', `/api/projects/${success.project.id}/script/canvas/commit`, { scene_ids: [success.scene.id], signature: check.signature,
+    profiles: [], coverage_version: 1, visual_coverage: workflowReplayCoverage(shots), reference_usage_version: 1 })
+  const handoffResponse = await inject('POST', `/api/projects/${success.project.id}/script/storyboard/canvas`, { scene_ids: [success.scene.id], shot_ids: shots.map(shot => shot.id), mode: 'existing' },
+    { 'x-ai-operation-id': handoffOp })
+  const handoff = handoffResponse.statusCode === 200 ? handoffResponse.json() : {}
+  const handoffView = view(handoffOp)
+  const links = Array.isArray(handoffView.reconciled?.links) ? handoffView.reconciled.links : null
+  const handoffLink = links?.find(link => link.kind === 'canvas_handoff_commit') || null
+  record('canvas-handoff-link', { status: 200, link: 'canvas_handoff_commit', terminal: 'succeeded', confirmation: 'confirmed', persistence: 'saved' },
+  { status: handoffResponse.statusCode, links: links?.map(link => link.kind) || null, handoffLink, ...receipt(handoffView),
+    preparedShots: prepared.shots?.length, handoffShots: handoff.shots?.length,
+    acceptance: handoff.plan_acceptance ? { status: handoff.plan_acceptance.status, mode: handoff.plan_acceptance.mode,
+      duration_mode: handoff.plan_acceptance.duration_mode } : null,
+    ok: handoffResponse.statusCode === 200 && !!handoffLink && handoffView.reconciled?.terminal?.state === 'succeeded'
+      && handoffView.reconciled?.confirmation === 'confirmed' && handoffView.reconciled?.persistence === 'saved'
+      && prepared.shots?.length === 2 && handoff.shots?.length === 2 })
 
   const retryProject = await setup()
   const retryOp = `page-commit-retry-${randomUUID()}`
@@ -101,7 +130,8 @@ try {
     shots: one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total,
     terminal: retryView2.reconciled?.terminal?.state, confirmation: retryView2.reconciled?.confirmation, persistence: retryView2.reconciled?.persistence,
     ok: retryResponse.statusCode === 200 && retryResponse2.statusCode === 200 && retryResponse2.json().replayed === true
-      && retryView.resolved?.id === retryView2.resolved?.id && retryView.resolved?.operation_id === retryView2.resolved?.operation_id
+      && sameOperation(retryView.resolved?.id, retryView2.resolved?.id)
+      && sameOperation(retryView.resolved?.operation_id, retryOp) && sameOperation(retryView2.resolved?.operation_id, retryOp)
       && one('SELECT COUNT(*) AS total FROM shot_plan_requests WHERE project_id=?', retryProject.project.id).total === 1
       && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', retryProject.project.id).total === 2 })
 
@@ -109,14 +139,31 @@ try {
   const failedOp = `page-commit-fail-${randomUUID()}`
   const failedResponse = await inject('POST', `/api/projects/${failed.project.id}/script/storyboard/commit`, { ...failed.body, signature: 'f'.repeat(64) }, { 'x-ai-operation-id': failedOp })
   const failedView = view(failedOp)
-  record('failed-receipt', { status: 409, terminal: 'failed', confirmation: 'failed', persistence: 'failed', sameAlias: true },
+  const failedUnknown = failedView.reconciled?.unknown_facts || []
+  const rejected = failedUnknown.includes('request_rejected')
+  record('failed-receipt', { status: [409, 422], terminal: 'failed or unknown without business success', confirmation: 'not confirmed', persistence: 'not saved', sameAlias: true, unexpectedUnknown: [] },
   { status: failedResponse.statusCode, ...receipt(failedView), alias: failedView.resolved?.operation_id,
-    sameAlias: !!failedView.resolved,
-    ok: [409, 422].includes(failedResponse.statusCode) && failedView.reconciled?.terminal?.state === 'failed'
-      && failedView.reconciled?.confirmation === 'failed' && failedView.reconciled?.persistence === 'failed' && !!failedView.resolved })
+    sameAlias: sameOperation(failedView.resolved?.operation_id, failedOp), rejected, unexpectedUnknown: unexpectedUnknown(failedUnknown),
+    shots: one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total,
+    ok: [409, 422].includes(failedResponse.statusCode) && sameOperation(failedView.resolved?.operation_id, failedOp)
+      && failedView.reconciled?.terminal?.business_success !== true
+      && failedView.reconciled?.confirmation !== 'confirmed' && failedView.reconciled?.persistence !== 'saved'
+      && (failedView.reconciled?.terminal?.state === 'failed' || rejected)
+      && unexpectedUnknown(failedUnknown).length === 0
+      && one('SELECT COUNT(*) AS total FROM shots WHERE project_id=?', failed.project.id).total === 0 })
+
+  const negative = {
+    doubleNull: sameOperation(undefined, undefined) === false,
+    singleNull: sameOperation('op-one', undefined) === false && sameOperation(undefined, 'op-one') === false,
+    mismatch: sameOperation('op-one', 'op-two') === false,
+    unexpectedUnknown: unexpectedUnknown(['storyboard_snapshot_unknown', 'unexpected_trace_fact']).includes('unexpected_trace_fact')
+      && unexpectedUnknown(['request_rejected']).length === 0,
+  }
+  record('negative-controls', { doubleNull: true, singleNull: true, mismatch: true, unexpectedUnknown: true }, { ...negative, ok: Object.values(negative).every(Boolean) })
 
   console.log(JSON.stringify({ mode: strict ? 'strict' : 'report', supported: true, checks }, null, 2))
-  process.exitCode = strict && checks.some(check => check.verdict === 'fail') ? 1 : 0
+  if (strict && (!checks.length || checks.some(check => check.verdict === 'fail'))) process.exitCode = 1
+  else process.exitCode = 0
 } finally {
   await app.close()
   db.close()

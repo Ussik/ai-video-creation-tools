@@ -140,6 +140,15 @@ async function canvasCommit(projectId, sceneIds, payload) {
 function canvasPayload(check, shots) {
   return { signature: check.signature, profiles: [], coverage_version: 1, visual_coverage: workflowReplayCoverage(shots), reference_usage_version: 1 }
 }
+function visualProfilePayload(check, sceneValue, shot) {
+  return { signature: check.signature, coverage_version: 1, reference_usage_version: 1,
+    profiles: [{ kind: 'character', name: '林晚', variant: '默认', definition: '日漫风格，黑色短发，蓝色夹克。',
+      view_requirements: '正面、侧面与背面', scene_ids: [sceneValue.id],
+      shot_usage: [{ shot_id: shot.id, usage: 'both', reference_view: null }] }],
+    visual_coverage: [{ scene_id: sceneValue.id, shot_id: shot.id, source_excerpt: shot.prompt,
+      objects: [{ kind: 'character', name: '林晚', variant: '默认', usage: 'both', requires_profile: true, reason: '主角在本镜出镜，需要稳定外观' }],
+      no_reference_reason: '' }] }
+}
 function record(id, title, expected, actual, pass, details = {}) {
   records.push({ id, title, expected, actual, verdict: pass ? 'pass' : 'fail', details })
 }
@@ -471,6 +480,44 @@ try {
       pass: result.statusCode >= 500 && JSON.stringify(before) === JSON.stringify(after) && profiles === 0
         && JSON.stringify(dispatchedBefore) === JSON.stringify(dispatchedAfter),
       details: { trigger, originalShotId: shot.id } }
+  })
+
+  await scenario('visual-profile-first-write-rollback-replay', '非空视觉档案首写成功、事务失败回滚，重复重放不新增或改写', async () => {
+    const projectValue = await project('视觉档案首写回滚')
+    const sceneValue = await scene(projectValue.id, '视觉场次', 8)
+    const shot = await ok('POST', `/api/projects/${projectValue.id}/shots`, { title: '视觉镜头', prompt: '林晚站在站台左侧',
+      image_prompt: '林晚正面开镜', video_prompt: '林晚向前走', duration: 8, source_scene_id: sceneValue.id })
+    const check = await canvasCheck(projectValue.id, [sceneValue.id])
+    const payload = visualProfilePayload(check, sceneValue, shot)
+    const trigger = 'offline_profile_fail_' + randomUUID().replaceAll('-', '')
+    run(`CREATE TRIGGER ${trigger} BEFORE INSERT ON script_canvas_preparations BEGIN SELECT RAISE(ABORT, 'offline replay forced visual profile failure'); END`)
+    let failed
+    try { failed = await canvasCommit(projectValue.id, [sceneValue.id], payload) } finally { run(`DROP TRIGGER ${trigger}`) }
+    const afterFailure = stateSnapshot(projectValue.id)
+    const first = await canvasCommit(projectValue.id, [sceneValue.id], payload)
+    const firstBody = first.statusCode === 200 ? first.json() : {}
+    const afterFirst = stateSnapshot(projectValue.id)
+    const replay = await canvasCommit(projectValue.id, [sceneValue.id], payload)
+    const replayBody = replay.statusCode === 200 ? replay.json() : {}
+    const afterReplay = stateSnapshot(projectValue.id)
+    const profileRows = all('SELECT id, definition, view_requirements FROM visual_profiles WHERE project_id=?', projectValue.id)
+    const sceneBindings = all('SELECT profile_id FROM scene_visual_bindings WHERE scene_id=?', sceneValue.id)
+    const shotBindings = all('SELECT profile_id, usage FROM shot_visual_bindings WHERE shot_id=?', shot.id)
+    const receipt = receiptCount(projectValue.id)
+    return { expected: 'transaction failure rolls back everything; first write creates one profile/binding/receipt; replay keeps exact rows',
+      actual: { failureStatus: failed.statusCode, failedProfiles: afterFailure.visualProfiles.length, firstStatus: first.statusCode,
+        firstCreatedProfiles: firstBody.created_profiles, firstProfiles: afterFirst.visualProfiles.length, replayStatus: replay.statusCode,
+        replayCreatedProfiles: replayBody.created_profiles, replayProfiles: afterReplay.visualProfiles.length, receipt,
+        replayCounterMismatch: replayBody.created_profiles !== 0,
+        profileRows, sceneBindings, shotBindings },
+      pass: failed.statusCode >= 500 && afterFailure.visualProfiles.length === 0 && afterFailure.shotBindings.length === 0
+        && first.statusCode === 200 && firstBody.created_profiles === 1 && afterFirst.visualProfiles.length === 1
+        && replay.statusCode === 200 && afterReplay.visualProfiles.length === 1
+        && JSON.stringify(afterFirst.visualProfiles) === JSON.stringify(afterReplay.visualProfiles)
+        && JSON.stringify(afterFirst.sceneBindings) === JSON.stringify(afterReplay.sceneBindings)
+        && JSON.stringify(afterFirst.shotBindings) === JSON.stringify(afterReplay.shotBindings)
+        && JSON.stringify(afterFirst.preparations) === JSON.stringify(afterReplay.preparations) && receipt === 1,
+      details: { sceneId: sceneValue.id, shotId: shot.id } }
   })
 
   await scenario('canvas-receipt-loss-replay', '成功后回执丢失的重试必须返回原结果且不重复写', async () => {
