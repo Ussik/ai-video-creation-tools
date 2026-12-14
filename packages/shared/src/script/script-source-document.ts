@@ -196,8 +196,9 @@ export type ScriptSourceAnalysis = {
     recovery?: 'character-coverage-v1'
     context?: { strategy: 'whole-source-v1' | 'character-evidence-v1'; input_hash: string; fallback_from_hash?: string; reason?: string }
     failure?: { message: string; code?: string; evidence?: ScriptSourceCharacterEvidenceIssue; rejected_response?: true }
-    /** One explicit confirmation authorizes only this task's blocked gap round. */
-    gap_authorization?: { round: number } }> }
+    /** One explicit confirmation authorizes only this task's blocked gap round,
+     * and only for the exact target and input evidence it was issued for. */
+    gap_authorization?: { round: number; task_key?: string; input_hash?: string } }> }
   /** Private short-source candidate and bounded character repair; never published as story. */
   story_candidate?: { input_hash: string; result?: { covered_section_ids: number[]; story: ScriptSourceStory };
     output_checkpoint?: ScriptSourcePartOutputCheckpoint;

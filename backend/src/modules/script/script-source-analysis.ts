@@ -30,7 +30,7 @@ import { canonicalAiValue } from '@video-studio/shared/api/ai-operations'
 import { runIsolatedModelGraph } from '../generation/isolated-model-graph.js'
 import { createHash } from 'node:crypto'
 import { SourceEventVerificationPending } from './script-source-facts.js'
-import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry, sourceStoryProgress, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
+import { retryableSourceStoryKeys, sourceEvidenceSelectionRetry, sourceGapTaskBinding, sourceStoryProgress, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { all, db, newId, now, one, run, type Model, type Provider } from '../../infrastructure/database/db.js'
 import { CompletedOutputReplayMiss, initialStructuredOutputRequest, isStructuredOutputError, type StructuredGenerator, type OutputContract } from '../generation/model-output.js'
 import { withLocalModelReplayOnly } from '../generation/model-request-admission.js'
@@ -1190,6 +1190,13 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         }
         if (failureCode === 'source_story_partial') state.completion = 'partial'
         const unknown = !!state.controlled_recovery && controlledUnknown(projectId, state)
+        // A cancelled run never carries its purchase permission into the next
+        // one. Any still needed merge becomes visible for a fresh confirmation.
+        if (stopped || controller.signal.aborted) {
+          for (const task of state.story_work?.tasks || []) delete task.gap_authorization
+          if (state.story_work?.tasks.some(task => task.key.startsWith('characters_merge:') && task.result === undefined))
+            state.story_work.merge_confirmation_required = true
+        }
         state.status = stopped && !unknown ? 'queued' : state.controlled_recovery ? 'paused' : 'failed'
         if (state.controlled_recovery && (!stopped || unknown)) {
           state.controlled_recovery.closed_at = now(); state.controlled_recovery.outcome = 'stopped'
@@ -1415,6 +1422,18 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         total_chunks: compatiblePrevious?.total_chunks || 0,
         sections: compatiblePrevious?.sections || [], error: null, failure: undefined, updated_at: now() }
     delete state.execution_scope
+    // Only the request that carries the exact displayed confirmation may
+    // inherit a gap authorization. Ordinary continuation, retry, checkpoint
+    // recovery and a restarted process all begin without purchase permission.
+    if (!request.gapConfirmations?.length) {
+      let spentMerge = false
+      for (const task of state.story_work?.tasks || []) {
+        if (!task.gap_authorization) continue
+        if (task.key.startsWith('characters_merge:') && task.result === undefined) spentMerge = true
+        delete task.gap_authorization
+      }
+      if (spentMerge && state.story_work) state.story_work.merge_confirmation_required = true
+    }
     if (!request.resetExtractionRecovery && !request.checkpointRetryId) {
       // Clearing a confirmed round's scope opens ordinary continuation again,
       // but it must not widen the author's confirmation into new dynamic work:
@@ -1487,8 +1506,7 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         const gapOnly = gapKeys.length > 0 && !selectedKeys
         if (selectedKeys || gapKeys.length) state.story_retry_by_task = true
         for (const task of state.story_work?.tasks || []) {
-          if (task.result !== undefined || !gapKeys.includes(task.key)) { delete task.gap_authorization; continue }
-          task.gap_authorization = { round: state.automatic_recovery_round }
+          if (task.result !== undefined || !gapKeys.includes(task.key)) delete task.gap_authorization
         }
         // A failed correction checkpoint contains the same invalid candidate.
         // A fresh recovery round must clear that candidate so the failed task
@@ -1522,6 +1540,13 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         }
         if (scopedSelection) state.story_run_scope = { keys: [...new Set([...(selectedKeys || []), ...gapKeys])], round: state.automatic_recovery_round }
         else delete state.story_run_scope
+        // Bind each authorization to this round, its exact task and the input
+        // evidence after cleanup, so a later attempt cannot reuse it by round.
+        for (const task of state.story_work?.tasks || []) {
+          if (!gapKeys.includes(task.key) || task.result !== undefined) continue
+          task.gap_authorization = { round: state.automatic_recovery_round, task_key: task.key,
+            input_hash: sourceGapTaskBinding(state, task, state.automatic_recovery_round) }
+        }
       } else state.automatic_recovery = structuredClone(previous.automatic_recovery)
     }
     if (request.extractionOnly) { state.analysis_mode = 'extract'; state.position_index = sourcePositionIndex(document.content)
@@ -1792,6 +1817,11 @@ export function createScriptSourceAnalyzer(generate: SourceAnalyzer, limits: Sou
         state.pause_reason = 'service_restart'
         state.error = '原稿分析在服务重启后暂停，已保存资料和请求保护保留；不影响制作。继续前先核对未完成请求，不自动重发。'
         delete state.started_at
+        // A restart is not the confirmed request. Drop its purchase permission
+        // and let the exact gap confirmation be shown again.
+        for (const task of state.story_work?.tasks || []) delete task.gap_authorization
+        if (state.story_work?.tasks.some(task => task.key.startsWith('characters_merge:') && task.result === undefined))
+          state.story_work.merge_confirmation_required = true
         replaceSnapshot(row.project_id, row, state)
       }
     },

@@ -27,7 +27,7 @@ import { buildScriptCharacterSourceContext, type ScriptCharacterSourceContext } 
 import { groups, sourceStoryTasks, type SourceStoryTask } from './script-source-story-plan.js'
 import { settleBounded } from './script-bounded-parallel.js'
 import { normalizeSourceUncertainties } from './script-source-uncertainty-output.js'
-import { rejectedSourceStoryResponse, sourceStoryPageResponsePrefix, sourceStoryReplayVersion, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
+import { rejectedSourceStoryResponse, sourceGapAuthorizationActive, sourceStoryPageResponsePrefix, sourceStoryReplayVersion, sourceStoryTaskResponseFact } from './script-source-story-progress.js'
 import { isStoryListKind, readClosedStoryItems, shrinkStoryWindow, storyListCursor, type StoryListKind } from './script-source-story-list-cursor.js'
 import { continueSourceOverview } from './script-source-overview-recovery.js'
 import { hasSourceStoryCorrectionContinuation, isUnstartedSourceStoryTask } from './script-source-ordinary-dispatch.js'
@@ -994,8 +994,7 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
             // normally claims this step's allowance. Replays are free.
             claimModelAttempt()
           }
-          const gapAuthorization = saved.gap_authorization
-          const authorizedRound = gapAuthorization && gapAuthorization.round === state.automatic_recovery_round ? gapAuthorization.round : undefined
+          const authorizedRound = sourceGapAuthorizationActive(state, saved) ? saved.gap_authorization!.round : undefined
           const continueOverview = async () => {
             const candidate = saved.output_candidate!
             const result = overviewSchema.parse(await continueSourceOverview({
@@ -1594,8 +1593,8 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     // earlier merge marker never widens into a fresh purchase through ordinary
     // continuation, retry or automatic checkpoint recovery.
     const mergeAuthorized = (task: Task) => {
-      const authorization = checkpoint.tasks.find(item => item.key === task.key)?.gap_authorization
-      return authorization !== undefined && authorization.round === state.automatic_recovery_round
+      const saved = checkpoint.tasks.find(item => item.key === task.key)
+      return !!saved && sourceGapAuthorizationActive(state, saved)
     }
     const mergeNeedsConfirmation = (task: Task) => {
       const saved = checkpoint.tasks.find(item => item.key === task.key)
@@ -1621,6 +1620,16 @@ export async function synthesizeSourceStoryParts(state: ScriptSourceAnalysis, ge
     }
     const mergedResults = await settleBounded(mergeTasks, concurrency, signal,
       (task, index) => completeTask(task, tasks.length + index))
+    // A merge work unit spends its confirmation when it settles: a saved
+    // answer is reused from now on, while a failure or unknown delivery needs
+    // a newly visible confirmation instead of inheriting this one.
+    for (const task of mergeTasks) {
+      const saved = checkpoint.tasks.find(item => item.key === task.key)
+      if (!saved?.gap_authorization) continue
+      delete saved.gap_authorization
+      if (saved.result === undefined) checkpoint.merge_confirmation_required = true
+    }
+    persist()
     const mergeFailed = mergedResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (mergeFailed) throw mergeFailed.reason
     for (const result of mergedResults) if (result.status === 'fulfilled') characters.push(...(result.value as z.infer<typeof charactersSchema>).characters)

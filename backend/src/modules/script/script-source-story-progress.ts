@@ -82,7 +82,7 @@ export function sourceStoryProgress(state: ScriptSourceAnalysis): ScriptSourceAn
       const dependencyMessage = task.execution?.status === 'blocked' ? task.execution.message : dependencyBlocked
         ? '前置人物发现尚未完成，本批尚未派发；前置结果可用后继续处理' : undefined
       const pendingConfirmation = task.result === undefined && task.key.startsWith('characters_merge:') &&
-        task.execution?.status !== 'running' && !(task.gap_authorization && task.gap_authorization.round === state.automatic_recovery_round) &&
+        task.execution?.status !== 'running' && !sourceGapAuthorizationActive(state, task) &&
         fact.response !== 'unknown_response' && (task.execution?.status === 'blocked' ||
           !!state.story_work?.merge_confirmation_required || !!state.story_run_scope) ? sourceGapConfirmation(state, task) : undefined
       return { key: task.key, label: labels[task.key.split(':')[0]!] || '全剧整合', status,
@@ -149,10 +149,10 @@ function truncationRetainedItems(task: StoryTask) {
   return capped
 }
 
-/** A confirmation only authorizes the exact blocked state the author saw. */
-export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTask) {
-  const evidence = {
-    analysis_id: state.id, task_key: task.key, next_round: (state.automatic_recovery_round || 1) + 1,
+/** The exact target and input evidence a confirmation round covers. */
+function gapEvidence(state: ScriptSourceAnalysis, task: StoryTask, round: number) {
+  return {
+    analysis_id: state.id, task_key: task.key, next_round: round,
     checkpoints: sourceStoryTaskCheckpoints(task).map(item => [item.checkpoint?.input_hash, item.checkpoint?.output_limit === true,
       item.checkpoint?.truncation?.reason, item.checkpoint?.truncation?.body, item.checkpoint?.raw?.length,
       item.checkpoint?.initial_started?.intent_id]),
@@ -161,7 +161,29 @@ export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTa
     list_items: task.list_progress?.items || null, cursor: task.list_progress?.cursor ?? null,
     retries: (task.retry_history || []).map(item => [item.code, item.message, item.candidate?.input_hash]),
   }
-  return { token: createHash('sha256').update(JSON.stringify(evidence)).digest('hex'), round: evidence.next_round,
+}
+export function sourceGapTaskBinding(state: ScriptSourceAnalysis, task: StoryTask, round: number) {
+  return createHash('sha256').update(JSON.stringify(gapEvidence(state, task, round))).digest('hex')
+}
+/** A gap authorization is valid only for its own round, target and input,
+ * and only until that work unit settles or its delivery becomes unknown. */
+export function sourceGapAuthorizationActive(state: ScriptSourceAnalysis, task: StoryTask) {
+  const authorization = task.gap_authorization
+  if (!authorization || authorization.round !== state.automatic_recovery_round) return false
+  // Legacy snapshots predate the exact binding. They keep their old
+  // round-only meaning, but start() never carries them into a new run.
+  if (!authorization.task_key || !authorization.input_hash) return true
+  if (authorization.task_key !== task.key) return false
+  if (task.key.startsWith('characters_merge:')) {
+    if (task.result !== undefined || task.failure || task.execution?.status === 'failed') return false
+    if (sourceStoryTaskResponseFact(task).response === 'unknown_response') return false
+  }
+  return authorization.input_hash === sourceGapTaskBinding(state, task, authorization.round)
+}
+/** A confirmation only authorizes the exact blocked state the author saw. */
+export function sourceGapConfirmation(state: ScriptSourceAnalysis, task: StoryTask) {
+  const nextRound = (state.automatic_recovery_round || 1) + 1
+  return { token: sourceGapTaskBinding(state, task, nextRound), round: nextRound,
     attempted: !!task.overview_progress?.new_attempt || !!task.list_progress?.new_attempt,
     // One merge work unit may use the shared step cap across its allowed
     // corrections. Only a real step budget produces a remaining count; an

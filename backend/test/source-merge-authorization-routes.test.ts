@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import Fastify from 'fastify'
 import type { ScriptSourceAnalysis, ScriptSourceSection } from '@video-studio/shared/script/script-source-document'
 import { synthesizeSourceStory } from '../src/modules/script/script-source-story.js'
+import { TextProviderError } from '../src/infrastructure/providers/text-errors.js'
 
 const directory = await mkdtemp(join(tmpdir(), 'source-merge-authorization-'))
 process.env.VIDEO_STUDIO_DATA_DIR = directory
@@ -326,6 +327,99 @@ test('an ordinary reset without a confirmable gap stays available and buys no me
   assert.deepEqual(mergeCalls(), [], 'a saved merge is reused, not purchased again')
 })
 
+test('a rejected merge stays spent: ordinary continuation neither dispatches nor hides its confirmation', async () => {
+  const { state, source } = await pausedState()
+  const f = install(state, source)
+  const exact = await confirmation(f)
+  calls = []; mergeRounds = 0
+  provider = async prompt => {
+    const input = inputFrom(prompt)
+    calls.push(input.part.key)
+    if (input.part.kind === 'characters_merge') {
+      mergeRounds++
+      // The provider rejects the request: the merge settles without a
+      // replayable answer, so only the confirmation itself could authorize
+      // another purchase.
+      throw Object.assign(new TextProviderError('fixture merge rejected', true, 'upstream_error', 400),
+        { delivery: 'rejected' as const, responseTerminated: true })
+    }
+    return JSON.stringify(reply(input))
+  }
+  try {
+    const started = await app.inject({ method: 'POST', url: f.path, payload: {
+      model_id: 'fixture', source_updated_at: f.stamp, reset_extraction_recovery: true,
+      gap_confirmations: [{ task_key: exact.task_key, token: exact.token, round: exact.round }] } })
+    assert.equal(started.statusCode, 200, started.body)
+    const afterRound = await waitIdle(f.id)
+    const merge = afterRound.story_work!.tasks.find(task => task.key.startsWith('characters_merge:'))!
+    assert.ok(mergeCalls().length >= 1, 'the confirmed round dispatched the merge')
+    assert.equal(merge.result, undefined)
+    assert.ok(merge.failure, 'the merge settled with a failure')
+    calls = []
+    const stale = await app.inject({ method: 'POST', url: f.path, payload: {
+      model_id: 'fixture', source_updated_at: f.stamp, reset_extraction_recovery: true,
+      gap_confirmations: [{ task_key: exact.task_key, token: exact.token, round: exact.round }] } })
+    assert.equal(stale.statusCode, 409, stale.body)
+    assert.deepEqual(mergeCalls(), [], 'the spent token cannot buy another round')
+    // A fresh Fastify instance over the same isolated DB simulates a restart:
+    // the spent authorization is durable state, not in-memory permission.
+    const restarted = Fastify()
+    restarted.setErrorHandler((issue: Error & { statusCode?: number }, _request, reply) => reply.code(issue.statusCode || 500).send({ detail: issue.message }))
+    registerScriptSourceRoutes(restarted, { analysisConfiguration: () => configuration, generateText: (_project, _model, prompt: string) => provider(prompt) })
+    await restarted.ready()
+    let afterOrdinary: ScriptSourceAnalysis
+    try {
+      const ordinary = await restarted.inject({ method: 'POST', url: f.path, payload: { model_id: 'fixture', source_updated_at: f.stamp } })
+      assert.ok([200, 409].includes(ordinary.statusCode), ordinary.body)
+      afterOrdinary = await waitIdle(f.id)
+    } finally { await restarted.close() }
+    assert.deepEqual(mergeCalls(), [], 'ordinary continuation never inherits a spent merge confirmation')
+    const pending = (await app.inject({ method: 'GET', url: f.path })).json().story_progress.pending
+      .find((item: { key: string }) => item.key.startsWith('characters_merge:'))
+    assert.ok(pending?.confirmation, 'the spent merge stays visible as a fresh confirmation')
+    assert.ok(afterOrdinary.story_work!.tasks.some(task => task.key.startsWith('characters_merge:')))
+  } finally {
+    provider = async (prompt: string) => { const input = inputFrom(prompt); calls.push(input.part.key); return JSON.stringify(reply(input)) }
+    mergeRounds = 0
+  }
+})
+
+test('an unknown merge delivery is visible and never re-sent by ordinary continuation', async () => {
+  const { state, source } = await pausedState()
+  const f = install(state, source)
+  const exact = await confirmation(f)
+  calls = []
+  provider = async prompt => {
+    const input = inputFrom(prompt)
+    calls.push(input.part.key)
+    if (input.part.kind === 'characters_merge') throw new Error('fixture merge delivery unknown')
+    return JSON.stringify(reply(input))
+  }
+  try {
+    const started = await app.inject({ method: 'POST', url: f.path, payload: {
+      model_id: 'fixture', source_updated_at: f.stamp, reset_extraction_recovery: true,
+      gap_confirmations: [{ task_key: exact.task_key, token: exact.token, round: exact.round }] } })
+    assert.equal(started.statusCode, 200, started.body)
+    await waitIdle(f.id)
+    const sent = mergeCalls().length
+    assert.ok(sent >= 1)
+    const pending = (await app.inject({ method: 'GET', url: f.path })).json().story_progress.pending
+      .find((item: { key: string }) => item.key.startsWith('characters_merge:'))
+    assert.equal(pending?.status, 'unknown_response', 'the unknown delivery stays visible')
+    assert.equal(pending?.confirmation, undefined, 'an unknown delivery is not sold as a new confirmation')
+    calls = []
+    const ordinary = await app.inject({ method: 'POST', url: f.path, payload: { model_id: 'fixture', source_updated_at: f.stamp } })
+    assert.ok([200, 409].includes(ordinary.statusCode), ordinary.body)
+    await waitIdle(f.id)
+    assert.deepEqual(mergeCalls(), [], 'ordinary continuation never re-sends an unknown merge')
+    const after = readSnapshot(f.id)
+    const merge = after.story_work!.tasks.find(task => task.key.startsWith('characters_merge:'))!
+    assert.ok(merge.output_candidate?.checkpoint.initial_started || merge.failure, 'the unknown request evidence is retained')
+  } finally {
+    provider = async (prompt: string) => { const input = inputFrom(prompt); calls.push(input.part.key); return JSON.stringify(reply(input)) }
+  }
+})
+
 test('two simultaneous submissions of one confirmation buy at most one merge', async () => {
   const { state, source } = await pausedState()
   const f = install(state, source)
@@ -336,6 +430,7 @@ test('two simultaneous submissions of one confirmation buy at most one merge', a
   const [first, second] = await Promise.all([app.inject({ method: 'POST', url: f.path, payload }),
     app.inject({ method: 'POST', url: f.path, payload })])
   assert.ok([first.statusCode, second.statusCode].includes(200), `${first.body} ${second.body}`)
-  await waitIdle(f.id)
+  const after = await waitIdle(f.id)
+  assert.equal(after.automatic_recovery_round, 4, 'duplicate confirmation advances only one round')
   assert.ok(mergeCalls().length <= 1, 'duplicate confirmation is not a second purchase')
 })
