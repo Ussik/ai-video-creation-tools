@@ -491,7 +491,7 @@ test('storyboard plan, a different commit request id and canvas handoff are link
 })
 
 
-test('source counts use the task ledger as one authority and expose missing dispatch explicitly', () => {
+test('source attempts merge the task ledger with live correlation evidence and expose missing dispatch explicitly', () => {
   const p = project(), runId = 'source-count-run', stamp = now()
   db.prepare(`INSERT INTO source_revisions (id,project_id,source_ref,extracted_text,content_hash,parser_version,locator,extraction_quality,created_at)
     VALUES (?,?,?,?,?,?,?,?,?)`).run('source-revision-count', p, '{}', '正文', 'a'.repeat(64), 'v1', '{}', '{}', stamp)
@@ -507,12 +507,14 @@ test('source counts use the task ledger as one authority and expose missing disp
   recordOperationOutcome(root.id, { terminalState: 'running', termination: 'unknown' })
   recordOperationDispatch(root.id, { requestId: 'source-correlated-request' })
   const view = reconcileOperationCorrelation(root.id)!
-  assert.equal(view.model.attempt_count, 7)
-  assert.equal(view.model.dispatch_count, 1)
+  // Six ledger attempts plus the live dispatch that the ledger has no task
+  // for: identity merge keeps all seven ledger rows and adds the eighth.
+  assert.equal(view.model.attempt_count, 8)
+  assert.equal(view.model.dispatch_count, 2)
   assert.equal(view.model.unknown_dispatch_count, 6)
   assert.equal(view.model.auxiliary_dispatch_count, 0)
   assert.equal(view.model.model_success_count, 1)
-  assert.equal(view.attempts.length, 7)
+  assert.equal(view.attempts.length, 8)
   assert.ok(view.attempts.some(item => item.model_success))
   assert.ok(view.unknown_facts.includes('dispatch_evidence_missing'))
   assert.equal(view.terminal.state, 'failed')

@@ -151,6 +151,59 @@ test('replays, restarts and failures keep exactly one adoption link', async t =>
   assert.deepEqual(links(`storyboard-clip:${rejectedDesign}:commit`), [{ kind: 'storyboard_clip_adopt', to: 'replay-plan' }])
 })
 
+test('an operation id that no plan registered is missing evidence, not a candidate', async t => {
+  const f = await fixture(t, [{ titles: ['校验甲'] }], ['passed'])
+  const planned = await f.plan({}, 'identity-verified-plan')
+  const review = await api('POST', `/api/projects/${f.project.id}/storyboard/clip/review`,
+    { signature: planned.body!.signature, source_text: planned.body!.source_text, total_duration: planned.body!.total_duration,
+      instructions: planned.body!.instructions, shots: planned.body!.shots, model_id: f.model.id, plan_operation_id: 'identity-verified-plan' },
+    { 'x-ai-operation-id': 'identity-review-only' })
+  assert.equal(review.status, 200, JSON.stringify(review.body))
+  assert.ok(reconcileOperationCorrelation('identity-review-only'))
+  const design = randomUUID()
+  const commit = await f.commit(planned.body!, design, 'identity-unverified-commit', { plan_operation_id: 'identity-review-only' })
+  assert.equal(commit.status, 200, JSON.stringify(commit.body))
+  const view = reconcileOperationCorrelation(`storyboard-clip:${design}:commit`)!
+  assert.deepEqual(view.links, [])
+  assert.ok(view.unknown_facts.includes('clip_plan_key_unknown'))
+})
+
+test('a replay of a saved design with another plan identity never adopts the second candidate', async t => {
+  const f = await fixture(t, [{ titles: ['同镜甲'] }, { titles: ['同镜甲'] }])
+  const first = await f.plan({}, 'replay-cross-first'), second = await f.plan({}, 'replay-cross-second')
+  assert.equal(first.status, 200, JSON.stringify(first.body)); assert.equal(second.status, 200, JSON.stringify(second.body))
+  assert.equal(first.body!.plan_operation_id, 'replay-cross-first'); assert.equal(second.body!.plan_operation_id, 'replay-cross-second')
+  assert.deepEqual(first.body!.shots, second.body!.shots)
+  const design = randomUUID()
+  const saved = await f.commit(first.body!, design, 'replay-cross-commit')
+  assert.equal(saved.status, 200, JSON.stringify(saved.body)); assert.equal(saved.body!.replayed, false)
+  // Same design and identical content, but the page now claims the other plan.
+  // A replay writes nothing, so the adopted candidate remains the first plan.
+  const replay = await f.commit(second.body!, design, 'replay-cross-commit')
+  assert.equal(replay.status, 200, JSON.stringify(replay.body)); assert.equal(replay.body!.replayed, true)
+  assert.deepEqual(links(`storyboard-clip:${design}:commit`), [{ kind: 'storyboard_clip_adopt', to: 'replay-cross-first' }])
+  db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE project_id=?').run('previous-runtime', f.project.id)
+  assert.deepEqual(links(`storyboard-clip:${design}:commit`), [{ kind: 'storyboard_clip_adopt', to: 'replay-cross-first' }])
+})
+
+test('reverse-order reviews keep each adoption on its own candidate', async t => {
+  const f = await fixture(t, [{ titles: ['逆序甲'] }, { titles: ['逆序乙'] }])
+  const a = await f.plan({}, 'reverse-plan-a'), b = await f.plan({}, 'reverse-plan-b')
+  assert.equal(a.status, 200, JSON.stringify(a.body)); assert.equal(b.status, 200, JSON.stringify(b.body))
+  const review = (planned: Json, operation: string) => api('POST', `/api/projects/${f.project.id}/storyboard/clip/review`,
+    { signature: planned.signature, source_text: planned.source_text, total_duration: planned.total_duration,
+      instructions: planned.instructions, shots: planned.shots, model_id: f.model.id, plan_operation_id: planned.plan_operation_id },
+    { 'x-ai-operation-id': operation })
+  // 乙 is reviewed before 甲, then both are adopted in the opposite order.
+  assert.equal((await review(b.body!, 'reverse-review-b')).status, 200)
+  assert.equal((await review(a.body!, 'reverse-review-a')).status, 200)
+  const designB = randomUUID(), designA = randomUUID()
+  assert.equal((await f.commit(b.body!, designB, 'reverse-commit-b')).status, 200)
+  assert.equal((await f.commit(a.body!, designA, 'reverse-commit-a')).status, 200)
+  assert.deepEqual(links(`storyboard-clip:${designB}:commit`), [{ kind: 'storyboard_clip_adopt', to: 'reverse-plan-b' }])
+  assert.deepEqual(links(`storyboard-clip:${designA}:commit`), [{ kind: 'storyboard_clip_adopt', to: 'reverse-plan-a' }])
+})
+
 test('canvas handoff links the saved design and the export carries the same evidence', async t => {
   const f = await fixture(t, [{ titles: ['画布甲'] }])
   const planned = await f.plan({}, 'canvas-plan')

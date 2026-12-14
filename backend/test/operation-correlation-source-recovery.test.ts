@@ -106,9 +106,12 @@ test('a real local recovery route counts saved-answer reuse once, never as dispa
   assert.ok(rounds.length >= 1, 'the repeat is a recovery round, not a new paid operation')
   assert.ok(rounds.some(round => round.history_facts.includes('idempotent_receipt')), rounds.map(round => round.history_facts.join('+')).join('|'))
   for (const round of rounds) {
-    assert.equal(round.model.reuse_count, reusedTasks)
     assert.equal(round.model.dispatch_count, 0); assert.equal(round.model.model_success_count, 0)
   }
+  // Saved-answer work belongs to the business root once. A repeated prepare is
+  // an idempotent receipt, so summing root and rounds must not multiply it.
+  const roundReuse = rounds.reduce((sum, round) => sum + round.model.reuse_count, 0)
+  assert.equal(view.model.reuse_count + roundReuse, reusedTasks, 'root and recovery rounds count the saved work once')
   assert.equal(providerCalls, calls)
   // A restart reads the same persisted facts.
   db.prepare('UPDATE operation_correlations SET runtime_id=? WHERE project_id=?').run('previous-runtime', f.id)

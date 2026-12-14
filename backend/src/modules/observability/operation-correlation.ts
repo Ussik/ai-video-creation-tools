@@ -78,6 +78,39 @@ function safeJson(value: string | null | undefined): Record<string, unknown> | u
   catch { return undefined }
 }
 
+/** One attempt can be witnessed by both the analysis ledger and the live
+ * correlation ledger. Identity is the request id; the two rows describe the
+ * same provider request and must be merged, never added or maxed. Local reuse
+ * stays local even when the other witness saw a transport event. */
+function mergeAttemptViews(authoritative: OperationAttemptReconciliation[], observed: OperationAttemptReconciliation[]): OperationAttemptReconciliation[] {
+  const merged: OperationAttemptReconciliation[] = []
+  const positions = new Map<string, number>()
+  for (const item of [...authoritative, ...observed]) {
+    const position = positions.get(item.request_id)
+    if (position === undefined) { positions.set(item.request_id, merged.length); merged.push({ ...item }); continue }
+    const existing = merged[position]!
+    const resultReused = existing.result_reused || item.result_reused
+    const dispatch: OperationAttemptReconciliation['dispatch'] = resultReused ? 'not_dispatched'
+      : existing.dispatch === 'dispatched' || item.dispatch === 'dispatched' ? 'dispatched'
+        : existing.dispatch === 'unknown' || item.dispatch === 'unknown' ? 'unknown' : 'not_dispatched'
+    const settlement: OperationAttemptReconciliation['settlement'] = resultReused ? 'unknown'
+      : existing.settlement === 'settled' || item.settlement === 'settled' ? 'settled' : 'unknown'
+    const delivery = existing.delivery || item.delivery
+    const failure = existing.failure || item.failure
+    const modelTaskId = existing.model_task_id || item.model_task_id
+    const stage = existing.stage || item.stage
+    merged[position] = { request_id: item.request_id, ...(modelTaskId ? { model_task_id: modelTaskId } : {}), ...(stage ? { stage } : {}),
+      transport: existing.transport !== 'unknown' ? existing.transport : item.transport, dispatch, settlement,
+      ...(delivery ? { delivery } : {}), model_success: !resultReused && (existing.model_success || item.model_success),
+      metrics_only: dispatch === 'not_dispatched' && settlement === 'settled',
+      result_reused: resultReused, ...(failure ? { failure } : {}),
+      // The same identity owns one workload, so its counts are kept once.
+      result_count: existing.result_count || item.result_count, reuse_count: existing.reuse_count || item.reuse_count,
+      legacy: existing.legacy && item.legacy }
+  }
+  return merged
+}
+
 function hasTable(name: string) {
   return !!one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name)
 }
@@ -153,26 +186,28 @@ function sourceFacts(input: { analysisId?: string; projectId: string; operationI
     `SELECT m.id,m.status,m.trace_context,m.provider_request_id,m.source_request_key,m.response_key,m.delivery,m.contract_version,t.task_key
       FROM model_attempts m JOIN analysis_tasks t ON t.id=m.task_id WHERE t.run_id=?`, analysisId) : []
   const attemptTrace = attempts.map(item => traceFrom(safeJson(item.trace_context))).find((item): item is NonNullable<typeof item> => !!item?.trace_id)
-  const classified = attempts.map(item => sourceAttemptFact(item, analysisId))
+  // Two ledger rows can describe one provider request. Identity is the request
+  // id, so classify and count each attempt once.
+  const classified: ReturnType<typeof sourceAttemptFact>[] = []
+  const attemptViews: OperationAttemptReconciliation[] = []
+  const seenAttempts = new Set<string>()
+  for (const item of attempts.map(entry => sourceAttemptFact(entry, analysisId))) {
+    if (seenAttempts.has(item.view.request_id)) continue
+    seenAttempts.add(item.view.request_id); classified.push(item); attemptViews.push(item.view)
+  }
   const dispatch = classified.filter(item => item.dispatch).length
   const success = classified.filter(item => item.success).length
   const unknownDispatch = classified.filter(item => item.unknownDispatch).length
   const settled = classified.filter(item => item.settled).length
   const providerRejected = classified.some(item => item.rejected)
-  const attemptViews: OperationAttemptReconciliation[] = []
-  const seenAttempts = new Set<string>()
-  for (const item of classified) if (!seenAttempts.has(item.view.request_id)) { seenAttempts.add(item.view.request_id); attemptViews.push(item.view) }
   const artifacts = hasTable('analysis_artifacts') ? one<{ n: number }>('SELECT count(*) AS n FROM analysis_artifacts a JOIN analysis_tasks t ON t.id=a.task_id WHERE t.run_id=?', analysisId)?.n || 0 : 0
-  const reuse = attempts.filter(item => {
-    const context = safeJson(item.trace_context) as { local_replay?: unknown; replay?: unknown; legacy_checkpoint_replay?: unknown; local_projection?: unknown; completed_request_read?: unknown } | undefined
-    return context?.local_replay === true || context?.replay === true || context?.legacy_checkpoint_replay === true || context?.local_projection === true || context?.completed_request_read === true
-  }).length
+  const reuse = attemptViews.filter(item => item.result_reused).length
   const terminal = statusTerminal(run.status)?.terminal || 'unknown'
   const contracts = [...new Set(attempts.map(item => safeOperationVersion(item.contract_version)).filter((item): item is string => !!item))]
   return { terminal, trace: trace || attemptTrace, modelTaskIds: [`source:${analysisId}`],
     resultCount: artifacts, reuseCount: reuse, ...(contracts.length === 1 ? { contractVersion: contracts[0] } : {}),
     ...(sourceFingerprint ? { sourceFingerprint } : {}), inputFingerprint,
-    validationVersion: safeOperationVersion(run.validator_version), attemptCount: attempts.length, dispatchCount: dispatch,
+    validationVersion: safeOperationVersion(run.validator_version), attemptCount: attemptViews.length, dispatchCount: dispatch,
     settlementCount: settled, modelSuccessCount: success, auxiliaryDispatchCount: 0, unknownDispatchCount: unknownDispatch,
     attempts: attemptViews, unknown: providerRejected ? ['provider_rejected'] : [] }
 }
@@ -358,9 +393,18 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   const correlatedIds = new Set(correlated.attempts.map(item => item.request_id))
   const modelTaskIds = [...new Set([resolved.model_task_id, root.model_task_id, operation?.model_task_id, ...(domainFacts?.modelTaskIds || []), ...businessModelIds].filter((item): item is string => !!item))]
   const legacy = legacyModelFacts(modelTaskIds, correlatedIds, resolved.project_id)
-  const usesDomainAttempts = domainFacts?.attemptCount !== undefined
+  const hasDomainAttempts = domainFacts?.attemptCount !== undefined
   const domainAttemptViews = domainFacts?.attempts || []
-  const allAttempts = usesDomainAttempts ? domainAttemptViews : [...correlated.attempts.map(attemptView), ...legacy.attempts]
+  const allAttempts = [...mergeAttemptViews(domainAttemptViews, correlated.attempts.map(attemptView)),
+    ...(hasDomainAttempts ? [] : legacy.attempts)]
+  const evidenceAttempts = allAttempts.filter(item => !item.legacy)
+  const dispatch = evidenceAttempts.filter(item => item.dispatch === 'dispatched').length
+  const settlement = evidenceAttempts.filter(item => item.settlement === 'settled').length
+  const modelSuccess = evidenceAttempts.filter(item => item.model_success).length
+  const metricsOnly = evidenceAttempts.filter(item => item.metrics_only).length
+  const auxiliaryDispatch = evidenceAttempts.filter(item => item.dispatch === 'dispatched' && !['text', 'unknown'].includes(item.transport)).length
+  const unknownDispatch = allAttempts.filter(item => item.dispatch === 'unknown').length
+  const attemptReuse = evidenceAttempts.reduce((sum, item) => sum + item.reuse_count, 0)
   let terminal = resolved.terminal_state, terminalSource: OperationTerminalSource = resolved.terminal_source || 'correlation'
   if (resolved.persistence_state === 'failed' || resolved.confirmation_state === 'failed') { terminal = 'failed'; terminalSource = 'correlation' }
   else if (terminal === 'running' || terminal === 'unknown' && resolved.terminal_at === 0) {
@@ -394,18 +438,15 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
   if (resolved.environment === 'unknown') unknown.push('environment_unknown')
   if (resolved.build_version === 'unknown') unknown.push('build_version_unknown')
   if (!resolved.package_version) unknown.push('package_version_unknown')
-  if (legacy.count && !usesDomainAttempts) unknown.push('dispatch_evidence_missing')
-  if (domainFacts?.unknownDispatchCount) unknown.push('dispatch_evidence_missing')
+  if (legacy.count && !hasDomainAttempts) unknown.push('dispatch_evidence_missing')
+  if (unknownDispatch) unknown.push('dispatch_evidence_missing')
   // Local reuse is real evidence of how a result was obtained, so a ready
   // business result with reused work is not a zero-dispatch success.
-  const evidenceReuse = Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0)
+  const evidenceReuse = resolved.reuse_count || domainFacts?.reuseCount || attemptReuse
   if (terminal === 'succeeded' && resolved.model_expected === 1 && evidenceReuse === 0
-    && correlated.dispatch === 0 && lineageDispatch === 0 && !domainFacts?.dispatchCount) unknown.push('zero_dispatch_success')
+    && dispatch === 0 && lineageDispatch === 0) unknown.push('zero_dispatch_success')
   if (terminal === 'interrupted' && resolved.runtime_id !== runtimeId) unknown.push('restart_unknown_outcome')
   if (terminal === 'partial') unknown.push('partial_result')
-  const modelSuccess = domainFacts?.modelSuccessCount ?? correlated.success
-  const dispatch = domainFacts?.dispatchCount ?? correlated.dispatch
-  const settlement = domainFacts?.settlementCount ?? correlated.settlement
   let managedUnknownFacts: string[] = []
   if (domainFacts) {
     // Domain evidence and gaps belong to the persisted record as well as the
@@ -421,7 +462,7 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
     recordOperationFacts(resolved.id, { contractVersion: domainFacts.contractVersion, validationVersion: domainFacts.validationVersion,
       sourceFingerprint: domainFacts.sourceFingerprint, inputFingerprint: domainFacts.inputFingerprint,
       resultCount: domainFacts.resultCount, reuseCount: domainFacts.reuseCount, replaceUnknownFacts: managedUnknownFacts,
-      unknownFacts: [...persistentDomainFacts, ...(domainFacts.unknownDispatchCount ? ['dispatch_evidence_missing'] : [])] })
+      unknownFacts: [...persistentDomainFacts, ...(unknownDispatch ? ['dispatch_evidence_missing'] : [])] })
     if (domainFacts.trace?.trace_id && resolved.trace_state !== 'present') {
       recordOperationTrace(resolved.id, { trace_state: 'present', trace_id: domainFacts.trace.trace_id, root_span_id: domainFacts.trace.root_span_id })
     }
@@ -447,11 +488,11 @@ export function reconcileOperationCorrelation(value: string): OperationReconcili
       business_success: terminal === 'succeeded' && resolved.confirmation_state !== 'failed' && resolved.persistence_state !== 'failed' },
     confirmation: resolved.confirmation_state, persistence: resolved.persistence_state,
     model: { attempt_count: allAttempts.length, dispatch_count: dispatch, settlement_count: settlement,
-      model_success_count: modelSuccess, metrics_only_count: correlated.metricsOnly,
-      auxiliary_dispatch_count: domainFacts?.auxiliaryDispatchCount ?? correlated.auxiliary,
-      unknown_dispatch_count: domainFacts?.unknownDispatchCount ?? legacy.attempts.filter(item => item.dispatch === 'unknown').length,
+      model_success_count: modelSuccess, metrics_only_count: metricsOnly,
+      auxiliary_dispatch_count: auxiliaryDispatch,
+      unknown_dispatch_count: unknownDispatch,
       legacy_attempt_count: legacy.count, legacy_settled_count: legacy.settled,
-      result_count: Math.max(resolved.result_count, domainFacts?.resultCount || 0), reuse_count: Math.max(resolved.reuse_count, domainFacts?.reuseCount || 0) },
+      result_count: persisted.result_count, reuse_count: persisted.reuse_count || attemptReuse },
     attempts: allAttempts, links: operationCorrelationLinks(resolved.id), unknown_facts: visibleUnknown,
     history_facts: mergeOperationFacts(persisted.historical_facts), created_at: resolved.created_at, updated_at: persisted.updated_at }
 }
@@ -699,7 +740,7 @@ function stableCanvasKey(keys: StableKeys): string | undefined {
   if (keys.shotIds?.length) return `shots:${keys.shotIds.join(',')}`
 }
 type StableLinkGaps = { clipPlanMissing?: boolean; clipPlanAmbiguous?: boolean }
-function recordStableLinks(target: OperationCorrelationRow, route: string, keys: StableKeys): StableLinkGaps {
+function recordStableLinks(target: OperationCorrelationRow, route: string, keys: StableKeys, options: { replayed?: boolean } = {}): StableLinkGaps {
   const path = route.split('?')[0] || '', gaps: StableLinkGaps = {}
   if (keys.signature) {
     const commit = /\/script\/storyboard\/commit$/.test(path)
@@ -726,16 +767,20 @@ function recordStableLinks(target: OperationCorrelationRow, route: string, keys:
     // even when an older response did not echo it.
     recordOperationKey(target.id, 'storyboard_clip_plan', keys.clipPlanOperationId || target.id)
   } else if (/\/storyboard\/clip\/(?:review|commit)$/.test(path)) {
-    const planId = keys.clipPlanOperationId
+    const planId = keys.clipPlanOperationId, commit = /\/commit$/.test(path)
     if (!planId) gaps.clipPlanMissing = true
-    else {
+    else if (commit && options.replayed) {
+      // A replay writes nothing: the saved design keeps the candidate it
+      // adopted, and the plan echoed by this page is only a receipt.
+      if (!operationCorrelationLinks(target.id).some(link => link.kind === 'storyboard_clip_adopt')) gaps.clipPlanMissing = true
+    } else {
+      // Only a plan that actually registered this operation id may be the
+      // candidate source; resolving an arbitrary operation id is a guess.
       const sources = operationCorrelationsByKey(target.project_id, 'storyboard_clip_plan', planId)
+        .filter(id => resolveOperationCorrelation(id)?.project_id === target.project_id)
       if (sources.length > 1) gaps.clipPlanAmbiguous = true
-      else {
-        const source = sources[0] || (resolveOperationCorrelation(planId)?.project_id === target.project_id ? planId : undefined)
-        if (!source) gaps.clipPlanMissing = true
-        else recordOperationLink(target.id, source, /\/review$/.test(path) ? 'storyboard_clip_review' : 'storyboard_clip_adopt', planId)
-      }
+      else if (!sources.length) gaps.clipPlanMissing = true
+      else recordOperationLink(target.id, sources[0], commit ? 'storyboard_clip_adopt' : 'storyboard_clip_review', planId)
     }
   }
   if (keys.clipId) {
@@ -1071,11 +1116,12 @@ export function registerOperationCorrelation(app: FastifyInstance) {
         }
         const route = request.routeOptions.url || request.url
         const stableKeys = { ...requestStableKeys.get(request), ...stableKeysFrom(parsed) }
+        const replayed = parsed.replayed === true || parsed.cache_hit === true || parsed.local_reuse === true
         // Only a successful response may become a candidate source. A rejected
         // or aborted plan keeps its failure row but must not be linked from a
         // later commit/review.
         const stableGaps: StableLinkGaps = {}
-        if (reply.statusCode < 400) Object.assign(stableGaps, recordStableLinks(target, route, stableKeys))
+        if (reply.statusCode < 400) Object.assign(stableGaps, recordStableLinks(target, route, stableKeys, { replayed }))
         const discardedAction = parsed.discarded === true && /\/script\/director\/(?:generation-progress|resolutions\/[^/]+)\/discard$/.test(route)
         const outcome = directorDiscardConclusion(route, parsed)
           || clipCanvasConclusion(route, parsed)
@@ -1111,8 +1157,14 @@ export function registerOperationCorrelation(app: FastifyInstance) {
           const idempotentReceipt = sourceLocal && parsed.reused === true
           const recovery = parsed.recovery && typeof parsed.recovery === 'object' ? parsed.recovery as Record<string, unknown> : undefined
           const noModelStarted = sourceLocal && recovery?.model_requests_started === false
-          const reuseCount = Math.max(target.reuse_count, localValidationCount ?? payloadReuse(parsed) ?? 0)
-          const replayed = parsed.replayed === true || parsed.cache_hit === true || parsed.local_reuse === true
+          // Saved-answer work is a business fact of the operation root. A
+          // recovery round is a request receipt: repeating prepare must not add
+          // another unit when root and rounds are summed.
+          const reuseEvidence = localValidationCount ?? payloadReuse(parsed) ?? 0
+          const reuseOwner = sourceLocal && target.round_kind !== 'business' && target.parent_id
+            ? resolveOperationCorrelation(target.parent_id) : undefined
+          if (reuseOwner && reuseEvidence > 0) recordOperationFacts(reuseOwner.id, { reuseCount: reuseEvidence })
+          const reuseCount = reuseOwner ? 0 : reuseEvidence
           const propagate = semantics.prepare ? ['failed', 'cancelled'].includes(outcome.terminal) : semantics.propagate
           if (receiptResultCount !== undefined) recordOperationFacts(target.id, { replaceUnknownFacts: ['result_count_unknown'] })
           recordOperationOutcome(target.id, { terminalState: outcome.terminal, termination: outcome.termination,
